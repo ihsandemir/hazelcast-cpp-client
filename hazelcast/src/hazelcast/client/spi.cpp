@@ -1812,8 +1812,8 @@ ClientInvocation::deliver(
         return;
     }
     auto result = result_;
-    deliver_to_result([result, response](bool run_continuations) {
-        return result->set_value(*response, run_continuations);
+    deliver_to_result([result, response](bool may_block) {
+        return result->set_value(*response, may_block);
     });
 }
 
@@ -1825,8 +1825,8 @@ ClientInvocation::deliver(boost::exception_ptr exception)
         return;
     }
     auto result = result_;
-    deliver_to_result([result, exception](bool run_continuations) {
-        return result->set_exception(exception, run_continuations);
+    deliver_to_result([result, exception](bool may_block) {
+        return result->set_exception(exception, may_block);
     });
 }
 

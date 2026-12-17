@@ -29,11 +29,10 @@ namespace impl {
 /**
  * The receiver of the outcome of one invocation.
  *
- * The thread which reads the response from the socket delivers the outcome. If
- * user code is attached to the result as a continuation, that thread must not
- * run it, since the code may block. Both methods then return false and do
- * nothing, and the caller repeats the call on a user executor thread with
- * run_continuations set.
+ * The thread which reads the response from the socket delivers the outcome.
+ * That thread must not run code which may block, such as a continuation of the
+ * user. If there is such code to run, both methods return false and do nothing,
+ * and the caller repeats the call on a user executor thread with may_block set.
  */
 class invocation_result
 {
@@ -41,10 +40,10 @@ public:
     virtual ~invocation_result() = default;
 
     virtual bool set_value(protocol::ClientMessage& response,
-                           bool run_continuations) = 0;
+                           bool may_block) = 0;
 
     virtual bool set_exception(const boost::exception_ptr& exception,
-                               bool run_continuations) = 0;
+                               bool may_block) = 0;
 };
 
 /**
@@ -56,8 +55,13 @@ template<typename T, typename Decoder>
 class decoded_invocation_result : public invocation_result
 {
 public:
-    explicit decoded_invocation_result(Decoder decoder)
+    /**
+     * @param decoder_may_block true if the decoder runs code of the user or
+     * waits for another response.
+     */
+    decoded_invocation_result(Decoder decoder, bool decoder_may_block)
       : decoder_(std::move(decoder))
+      , decoder_may_block_(decoder_may_block)
     {
     }
 
@@ -69,26 +73,25 @@ public:
         return future;
     }
 
-    bool set_value(protocol::ClientMessage& response,
-                   bool run_continuations) override
+    bool set_value(protocol::ClientMessage& response, bool may_block) override
     {
-        if (!run_continuations && has_continuation()) {
+        if (!may_block && (decoder_may_block_ || has_continuation())) {
             return false;
         }
         try {
             response.wrap_for_read();
             state_->set_value_deferred(decoder_(response));
         } catch (...) {
-            return set_exception(boost::current_exception(), run_continuations);
+            return set_exception(boost::current_exception(), may_block);
         }
-        return finish(run_continuations);
+        return finish(may_block);
     }
 
     bool set_exception(const boost::exception_ptr& exception,
-                       bool run_continuations) override
+                       bool may_block) override
     {
         state_->set_exception_deferred(exception);
-        return finish(run_continuations);
+        return finish(may_block);
     }
 
 private:
@@ -98,7 +101,7 @@ private:
         return !state_->continuations.empty();
     }
 
-    bool finish(bool run_continuations)
+    bool finish(bool may_block)
     {
         boost::unique_lock<boost::mutex> lock(state_->mutex);
         if (state_->continuations.empty() && state_->external_waiters.empty()) {
@@ -109,7 +112,7 @@ private:
             state_->waiters.notify_all();
             return true;
         }
-        if (!run_continuations && !state_->continuations.empty()) {
+        if (!may_block && !state_->continuations.empty()) {
             // If the repeated call never comes, the destructor of the promise
             // has to report a broken promise.
             state_->is_constructed = false;
@@ -120,6 +123,7 @@ private:
     }
 
     Decoder decoder_;
+    bool decoder_may_block_;
     boost::promise<T> promise_;
     boost::shared_ptr<boost::detail::shared_state<T>> state_;
 };

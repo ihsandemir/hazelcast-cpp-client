@@ -288,10 +288,12 @@ protected:
             written = send_now(socket_, batch_buffers_, ec);
         }
         std::size_t done = 0;
-        while (done < batch_buffers_.size() && written >= batch_buffers_[done].size()) {
+        while (done < batch_buffers_.size() &&
+               written >= batch_buffers_[done].size()) {
             written -= batch_buffers_[done++].size();
         }
-        batch_buffers_.erase(batch_buffers_.begin(), batch_buffers_.begin() + done);
+        batch_buffers_.erase(batch_buffers_.begin(),
+                             batch_buffers_.begin() + done);
         if (!batch_buffers_.empty()) {
             batch_buffers_.front() += written;
             return false;

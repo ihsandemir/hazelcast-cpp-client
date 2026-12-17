@@ -375,10 +375,16 @@ protected:
             return to_object<T>(response.get_first_optional_var_sized_field<
                                 serialization::pimpl::data>());
         };
+        // Other types are read by a serializer of the user, or may need a
+        // compact schema from the cluster.
+        constexpr bool may_block =
+          !std::is_base_of<serialization::builtin_serializer,
+                           serialization::hz_serializer<T>>::value &&
+          !std::is_same<T, typed_data>::value;
         auto result = std::make_shared<
           spi::impl::decoded_invocation_result<boost::optional<T>,
                                                decltype(decoder)>>(
-          std::move(decoder));
+          std::move(decoder), may_block);
         auto future = result->get_future();
         invoke_on_key_owner(request, key, std::move(result));
         return future;

@@ -3795,6 +3795,33 @@ TEST_F(DataInputTest, testReadByteArray)
     ASSERT_EQ(actualDataBytes, *readBytes);
 }
 
+TEST_F(DataInputTest, read_byte_array_advances_the_position)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x02, 0x12, 0x34, 0x56 };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_EQ((std::vector<byte>{ 0x12, 0x34 }),
+              input.read<std::vector<byte>>().value());
+    ASSERT_EQ(0x56, input.read<byte>());
+}
+
+TEST_F(DataInputTest, read_signed_byte_array)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x02, 0x7F, 0xFF };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_EQ((std::vector<int8_t>{ 127, -1 }),
+              input.read<std::vector<int8_t>>().value());
+}
+
+TEST_F(DataInputTest, read_byte_array_longer_than_the_buffer_fails)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x03, 0x12, 0x34 };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_THROW(input.read<std::vector<byte>>(), exception::io);
+}
+
 TEST_F(DataInputTest, testReadBooleanArray)
 {
     std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x02, 0x00, 0x01 };

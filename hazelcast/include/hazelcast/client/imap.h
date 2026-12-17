@@ -139,8 +139,8 @@ public:
         if (is_near_cached()) {
             return to_object<R>(put_internal(key_data, value_data, ttl));
         }
-        return invoke_and_get_object<R>(
-          put_request(key_data, value_data, ttl), key_data);
+        return invoke_and_get_object<R>(put_request(key_data, value_data, ttl),
+                                        key_data);
     }
 
     /**

@@ -245,8 +245,8 @@ private:
     void deliver(boost::exception_ptr exception);
 
     /**
-     * @param set called with run_continuations, returns false if it has to be
-     * repeated on the user executor with run_continuations set
+     * @param set called with may_block, returns false if it has to be
+     * repeated on the user executor with may_block set
      */
     template<typename F>
     void deliver_to_result(F set);

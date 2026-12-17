@@ -4343,6 +4343,345 @@ TEST_F(
     client.shutdown().get();
 }
 
+/**
+ * Completes a result the way the client does, without a member.
+ */
+class decoded_invocation_result_test : public ::testing::Test
+{
+protected:
+    using decoder_t = std::function<int(protocol::ClientMessage&)>;
+    using result_t = spi::impl::decoded_invocation_result<int, decoder_t>;
+
+    protocol::ClientMessage response_{ protocol::codec::client_ping_encode() };
+};
+
+TEST_F(decoded_invocation_result_test, completes_a_future_without_continuation)
+{
+    result_t result([](protocol::ClientMessage&) { return 7; }, false);
+    auto future = result.get_future();
+
+    ASSERT_TRUE(result.set_value(response_, false));
+
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_EQ(7, future.get());
+}
+
+TEST_F(decoded_invocation_result_test, does_not_run_a_continuation_unless_asked)
+{
+    result_t result([](protocol::ClientMessage&) { return 7; }, false);
+    std::atomic<int> calls{ 0 };
+    auto future =
+      result.get_future().then(boost::launch::sync, [&](boost::future<int> f) {
+          ++calls;
+          return f.get() + 1;
+      });
+
+    ASSERT_FALSE(result.set_value(response_, false));
+    ASSERT_EQ(0, calls);
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(result.set_value(response_, true));
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(8, future.get());
+}
+
+TEST_F(decoded_invocation_result_test,
+       does_not_run_a_continuation_attached_while_decoding)
+{
+    boost::future<int> future;
+    boost::future<void> continuation;
+    std::atomic<int> calls{ 0 };
+    result_t result(
+      [&](protocol::ClientMessage&) {
+          if (future.valid()) {
+              continuation = future.then(boost::launch::sync,
+                                         [&](boost::future<int>) { ++calls; });
+          }
+          return 7;
+      },
+      false);
+    future = result.get_future();
+
+    ASSERT_FALSE(result.set_value(response_, false));
+    ASSERT_EQ(0, calls);
+
+    ASSERT_TRUE(result.set_value(response_, true));
+    ASSERT_EQ(1, calls);
+}
+
+TEST_F(decoded_invocation_result_test,
+       does_not_run_a_decoder_which_may_block_unless_asked)
+{
+    int calls = 0;
+    result_t result([&](protocol::ClientMessage&) { return ++calls; }, true);
+    auto future = result.get_future();
+
+    ASSERT_FALSE(result.set_value(response_, false));
+    ASSERT_EQ(0, calls);
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(result.set_value(response_, true));
+    ASSERT_EQ(1, future.get());
+}
+
+TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
+{
+    result_t result(
+      [](protocol::ClientMessage&) -> int {
+          BOOST_THROW_EXCEPTION(
+            exception::hazelcast_serialization("decoder", "bad response"));
+      },
+      false);
+    auto future = result.get_future();
+
+    ASSERT_TRUE(result.set_value(response_, false));
+
+    ASSERT_THROW(future.get(), exception::hazelcast_serialization);
+}
+
+TEST_F(decoded_invocation_result_test,
+       does_not_run_a_continuation_for_an_exception_unless_asked)
+{
+    result_t result([](protocol::ClientMessage&) { return 7; }, false);
+    std::atomic<int> calls{ 0 };
+    auto future =
+      result.get_future().then(boost::launch::sync, [&](boost::future<int> f) {
+          ++calls;
+          return f.get();
+      });
+    auto exception = boost::copy_exception(std::runtime_error("failed"));
+
+    ASSERT_FALSE(result.set_exception(exception, false));
+    ASSERT_EQ(0, calls);
+
+    ASSERT_TRUE(result.set_exception(exception, true));
+    ASSERT_EQ(1, calls);
+    ASSERT_THROW(future.get(), std::runtime_error);
+}
+
+/**
+ * Deserialized by user code, which the test provides.
+ */
+struct user_deserialized
+{
+    static std::function<void()> on_read;
+};
+
+std::function<void()> user_deserialized::on_read;
+
+struct without_serializer
+{};
+
+} // namespace test
+
+namespace serialization {
+template<>
+struct hz_serializer<test::user_deserialized> : custom_serializer
+{
+    static constexpr int32_t get_type_id() noexcept { return 1499; }
+
+    static void write(const test::user_deserialized&, object_data_output& out)
+    {
+        out.write<byte>(1);
+    }
+
+    static test::user_deserialized read(object_data_input&)
+    {
+        test::user_deserialized::on_read();
+        return {};
+    }
+};
+} // namespace serialization
+
+namespace test {
+
+/**
+ * The parameter is the number of response threads. A single IO thread makes
+ * every response depend on that thread.
+ */
+class map_response_processing_test
+  : public ClientTest
+  , public ::testing::WithParamInterface<int>
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        member_ = new HazelcastServer{ default_server_factory() };
+        second_member_ = new HazelcastServer{ default_server_factory() };
+    }
+
+    static void TearDownTestSuite()
+    {
+        delete second_member_;
+        second_member_ = nullptr;
+        delete member_;
+        member_ = nullptr;
+    }
+
+    void SetUp() override
+    {
+        auto config = get_config();
+        config.set_property(client_properties::IO_THREAD_COUNT, "1");
+        config.set_property(client_properties::RESPONSE_THREAD_COUNT,
+                            std::to_string(GetParam()));
+        client_ = std::unique_ptr<hazelcast_client>(
+          new hazelcast_client(new_client(std::move(config)).get()));
+        map_ = client_->get_map(get_test_name()).get();
+        map_->put<int, std::string>(1, "one").get();
+        map_->put<int, std::string>(2, "two").get();
+    }
+
+    void TearDown() override
+    {
+        map_->destroy().get();
+        map_.reset();
+        client_->shutdown().get();
+        client_.reset();
+    }
+
+    static HazelcastServer* member_;
+    static HazelcastServer* second_member_;
+    std::unique_ptr<hazelcast_client> client_;
+    std::shared_ptr<imap> map_;
+};
+
+HazelcastServer* map_response_processing_test::member_ = nullptr;
+HazelcastServer* map_response_processing_test::second_member_ = nullptr;
+
+TEST_P(map_response_processing_test, continuation_can_wait_for_another_response)
+{
+    for (int i = 0; i < 1000; ++i) {
+        auto future = map_->get<int, std::string>(1).then(
+          boost::launch::sync,
+          [this](boost::future<boost::optional<std::string>> f) {
+              auto previous = map_->put<int, std::string>(2, "two").get();
+              return f.get().value() + previous.value();
+          });
+        ASSERT_EQ(boost::future_status::ready,
+                  future.wait_for(boost::chrono::seconds(30)))
+          << "iteration " << i;
+        ASSERT_EQ("onetwo", future.get());
+    }
+}
+
+TEST_P(map_response_processing_test, blocked_continuation_does_not_block_others)
+{
+    boost::latch release{ 1 };
+    boost::latch blocked{ 1 };
+    // The continuation runs on the attaching thread if the response is already
+    // there, so this thread must not attach it.
+    std::thread caller([&]() {
+        map_->get<int, std::string>(1)
+          .then(boost::launch::sync,
+                [&](boost::future<boost::optional<std::string>>) {
+                    blocked.count_down();
+                    release.wait();
+                })
+          .get();
+    });
+    ASSERT_OPEN_EVENTUALLY(blocked);
+
+    for (int i = 0; i < 100; ++i) {
+        auto get = map_->get<int, std::string>(2);
+        auto status = get.wait_for(boost::chrono::seconds(30));
+        if (status != boost::future_status::ready) {
+            ADD_FAILURE() << "no response at iteration " << i;
+            break;
+        }
+    }
+    release.count_down();
+    caller.join();
+}
+
+TEST_P(map_response_processing_test, deserializer_can_wait_for_a_response)
+{
+    map_->put<int, user_deserialized>(3, {}).get();
+    std::atomic<int> failures{ 0 };
+    user_deserialized::on_read = [&]() {
+        auto get = map_->get<int, std::string>(1);
+        if (get.wait_for(boost::chrono::seconds(10)) !=
+            boost::future_status::ready) {
+            ++failures;
+        }
+    };
+
+    for (int i = 0; i < 20 && failures == 0; ++i) {
+        ASSERT_TRUE((map_->get<int, user_deserialized>(3).get().has_value()));
+    }
+
+    ASSERT_EQ(0, failures);
+}
+
+TEST_P(map_response_processing_test, deserialization_failure_reaches_the_caller)
+{
+    auto future = map_->get<int, without_serializer>(1);
+
+    ASSERT_THROW(future.get(), exception::hazelcast_serialization);
+    ASSERT_EQ("one", (map_->get<int, std::string>(1).get().value()));
+}
+
+TEST_P(map_response_processing_test, values_larger_than_the_socket_buffers)
+{
+    constexpr int thread_count = 8;
+    std::vector<std::thread> threads;
+    std::atomic<int> failures{ 0 };
+    for (int t = 0; t < thread_count; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < 20; ++i) {
+                auto key = 100 + t;
+                std::vector<byte> value((i % 5) * 700 * 1024 + 1,
+                                        static_cast<byte>(t * 20 + i));
+                try {
+                    map_->put<int, std::vector<byte>>(key, value).get();
+                    auto read = map_->get<int, std::vector<byte>>(key).get();
+                    if (!read || *read != value) {
+                        ++failures;
+                    }
+                } catch (...) {
+                    ++failures;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    ASSERT_EQ(0, failures);
+}
+
+TEST_P(map_response_processing_test, every_concurrent_caller_gets_its_response)
+{
+    constexpr int thread_count = 16;
+    constexpr int keys_per_thread = 200;
+    std::vector<std::thread> threads;
+    std::atomic<int> failures{ 0 };
+    for (int t = 0; t < thread_count; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < keys_per_thread; ++i) {
+                auto key = 1000 + t * keys_per_thread + i;
+                try {
+                    map_->put<int, int>(key, key).get();
+                    auto previous = map_->put<int, int>(key, -key).get();
+                    auto current = map_->get<int, int>(key).get();
+                    if (previous != key || current != -key) {
+                        ++failures;
+                    }
+                } catch (...) {
+                    ++failures;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    ASSERT_EQ(0, failures);
+}
+
+INSTANTIATE_TEST_SUITE_P(response_thread_counts,
+                         map_response_processing_test,
+                         ::testing::Values(0, 2));
+
 } // namespace test
 } // namespace client
 } // namespace hazelcast
