@@ -210,10 +210,14 @@ public:
     static const std::string IO_THREAD_COUNT_DEFAULT;
 
     /**
-     * Number of response threads for processing invocation completions.
-     * Response threads offload promise completion from IO threads,
-     * preventing IO thread blocking during future notification.
-     * This mirrors Java client's response thread architecture.
+     * Number of threads which process the responses of invocations. The default
+     * is 0: the IO thread which reads a response also processes it. This gives
+     * the best latency and throughput since it avoids a switch to another
+     * thread.
+     * Set it to a positive number to offload the processing from the IO threads,
+     * for example when the deserialization of the responses is expensive.
+     * Continuations attached to a future never run on the IO threads or the
+     * response threads, regardless of this setting.
      */
     static const std::string RESPONSE_THREAD_COUNT;
     static const std::string RESPONSE_THREAD_COUNT_DEFAULT;

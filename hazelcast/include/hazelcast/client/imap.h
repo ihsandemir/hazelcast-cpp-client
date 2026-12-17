@@ -97,7 +97,11 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> get(const K& key)
     {
-        return to_object<V>(get_internal(to_data(key)));
+        auto key_data = to_data(key);
+        if (is_near_cached()) {
+            return to_object<V>(get_internal(key_data));
+        }
+        return invoke_and_get_object<V>(get_request(key_data), key_data);
     }
 
     /**
@@ -130,7 +134,13 @@ public:
                                           const V& value,
                                           std::chrono::milliseconds ttl)
     {
-        return to_object<R>(put_internal(to_data(key), to_data(value), ttl));
+        auto key_data = to_data(key);
+        auto value_data = to_data(value);
+        if (is_near_cached()) {
+            return to_object<R>(put_internal(key_data, value_data, ttl));
+        }
+        return invoke_and_get_object<R>(
+          put_request(key_data, value_data, ttl), key_data);
     }
 
     /**
@@ -1132,6 +1142,11 @@ protected:
     static const std::chrono::milliseconds UNSET;
 
     monitor::impl::LocalMapStatsImpl local_map_stats_;
+
+    /**
+     * @return true if get_internal and put_internal do more than an invocation
+     */
+    virtual bool is_near_cached() const { return false; }
 
     virtual boost::future<boost::optional<serialization::pimpl::data>>
     get_internal(const serialization::pimpl::data& key_data)

@@ -59,6 +59,7 @@ namespace impl {
 class ClientClusterServiceImpl;
 class ClientInvocationServiceImpl;
 class ClientExecutionServiceImpl;
+class invocation_result;
 
 namespace sequence {
 class CallIdSequence;
@@ -114,6 +115,11 @@ public:
       boost::uuids::uuid uuid);
 
     boost::future<protocol::ClientMessage> invoke();
+
+    /**
+     * Delivers the outcome to the given result instead of a future.
+     */
+    void invoke(std::shared_ptr<invocation_result> result);
 
     boost::future<protocol::ClientMessage> invoke_urgent();
 
@@ -181,6 +187,11 @@ private:
     std::shared_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
     std::atomic<int64_t> invoke_count_;
     boost::promise<protocol::ClientMessage> invocation_promise_;
+    /**
+     * Receives the outcome instead of invocation_promise_, if it is set.
+     */
+    std::shared_ptr<invocation_result> result_;
+    std::atomic_bool result_delivered_{ false };
     bool urgent_;
     bool smart_routing_;
 
@@ -218,6 +229,23 @@ private:
       boost::uuids::uuid uuid = boost::uuids::nil_uuid());
 
     void invoke_on_selection();
+
+    void start_invocation();
+
+    /**
+     * Deliver the outcome to invocation_promise_ or to result_.
+     * @throws boost::promise_already_satisfied if it is already delivered
+     */
+    void deliver(const std::shared_ptr<protocol::ClientMessage>& response);
+
+    void deliver(boost::exception_ptr exception);
+
+    /**
+     * @param set called with run_continuations, returns false if it has to be
+     * repeated on the user executor with run_continuations set
+     */
+    template<typename F>
+    void deliver_to_result(F set);
 
     bool is_bind_to_single_connection() const;
 

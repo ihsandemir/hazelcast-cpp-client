@@ -105,6 +105,12 @@ protected:
 
     boost::future<bool> contains_value(const serialization::pimpl::data& value);
 
+    protocol::ClientMessage get_request(const serialization::pimpl::data& key);
+
+    protocol::ClientMessage put_request(const serialization::pimpl::data& key,
+                                        const serialization::pimpl::data& value,
+                                        std::chrono::milliseconds ttl);
+
     boost::future<boost::optional<serialization::pimpl::data>> get_data(
       const serialization::pimpl::data& key);
 

@@ -21,6 +21,7 @@
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/client/entry_view.h"
+#include "hazelcast/client/spi/impl/invocation_result.h"
 
 namespace hazelcast {
 namespace client {
@@ -69,6 +70,11 @@ protected:
     boost::future<protocol::ClientMessage> invoke_on_key_owner(
       protocol::ClientMessage& request,
       const serialization::pimpl::data& key_data);
+
+    void invoke_on_key_owner(
+      protocol::ClientMessage& request,
+      const serialization::pimpl::data& key_data,
+      std::shared_ptr<spi::impl::invocation_result> result);
 
     boost::future<protocol::ClientMessage> invoke_on_member(
       protocol::ClientMessage& request,
@@ -356,6 +362,28 @@ protected:
     }
 
 protected:
+    /**
+     * Invokes the request whose response is a nullable serialized object, and
+     * deserializes the response directly into the returned future.
+     */
+    template<typename T>
+    boost::future<boost::optional<T>> invoke_and_get_object(
+      protocol::ClientMessage request,
+      const serialization::pimpl::data& key)
+    {
+        auto decoder = [this](protocol::ClientMessage& response) {
+            return to_object<T>(response.get_first_optional_var_sized_field<
+                                serialization::pimpl::data>());
+        };
+        auto result = std::make_shared<
+          spi::impl::decoded_invocation_result<boost::optional<T>,
+                                               decltype(decoder)>>(
+          std::move(decoder));
+        auto future = result->get_future();
+        invoke_on_key_owner(request, key, std::move(result));
+        return future;
+    }
+
     template<typename T>
     static boost::future<boost::optional<T>> decode_optional_var_sized(
       boost::future<protocol::ClientMessage> f)

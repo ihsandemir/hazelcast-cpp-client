@@ -1594,6 +1594,24 @@ SerializingProxy::invoke_on_key_owner(
     }
 }
 
+void
+SerializingProxy::invoke_on_key_owner(
+  protocol::ClientMessage& request,
+  const serialization::pimpl::data& key_data,
+  std::shared_ptr<spi::impl::invocation_result> result)
+{
+    try {
+        spi::impl::ClientInvocation::create(
+          client_context_,
+          std::make_shared<protocol::ClientMessage>(std::move(request)),
+          object_name_,
+          get_partition_id(key_data))
+          ->invoke(std::move(result));
+    } catch (exception::iexception&) {
+        util::exception_util::rethrow(std::current_exception());
+    }
+}
+
 boost::future<protocol::ClientMessage>
 SerializingProxy::invoke_on_member(protocol::ClientMessage& request,
                                    boost::uuids::uuid uuid)
@@ -1685,11 +1703,26 @@ IMapImpl::contains_value(const serialization::pimpl::data& value)
     return invoke_and_get_future<bool>(request);
 }
 
+protocol::ClientMessage
+IMapImpl::get_request(const serialization::pimpl::data& key)
+{
+    return protocol::codec::map_get_encode(
+      get_name(), key, util::get_current_thread_id());
+}
+
+protocol::ClientMessage
+IMapImpl::put_request(const serialization::pimpl::data& key,
+                      const serialization::pimpl::data& value,
+                      std::chrono::milliseconds ttl)
+{
+    return protocol::codec::map_put_encode(
+      get_name(), key, value, util::get_current_thread_id(), ttl.count());
+}
+
 boost::future<boost::optional<serialization::pimpl::data>>
 IMapImpl::get_data(const serialization::pimpl::data& key)
 {
-    auto request = protocol::codec::map_get_encode(
-      get_name(), key, util::get_current_thread_id());
+    auto request = get_request(key);
     return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
       request, key);
 }
@@ -1768,12 +1801,7 @@ IMapImpl::put_data(const serialization::pimpl::data& key,
                    const serialization::pimpl::data& value,
                    std::chrono::milliseconds ttl)
 {
-    auto request = protocol::codec::map_put_encode(
-      get_name(),
-      key,
-      value,
-      util::get_current_thread_id(),
-      std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
+    auto request = put_request(key, value, ttl);
     return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
       request, key);
 }

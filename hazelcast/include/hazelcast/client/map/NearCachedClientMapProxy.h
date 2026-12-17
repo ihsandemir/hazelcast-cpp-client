@@ -134,6 +134,8 @@ protected:
         return imap::contains_key_internal(*key);
     }
 
+    bool is_near_cached() const override { return true; }
+
     boost::future<boost::optional<serialization::pimpl::data>> get_internal(
       const serialization::pimpl::data& key_data) override
     {

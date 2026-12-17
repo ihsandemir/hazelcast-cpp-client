@@ -986,9 +986,9 @@ ClientResponseHandler::ClientResponseHandler(
   , logger_(lg)
   , thread_count_(thread_count)
 {
-    util::Preconditions::check_positive(
+    util::Preconditions::check_not_negative(
       thread_count_,
-      client_properties::RESPONSE_THREAD_COUNT + " must be positive");
+      client_properties::RESPONSE_THREAD_COUNT + " must not be negative");
 }
 
 void
@@ -1026,6 +1026,10 @@ void
 ClientResponseHandler::accept(std::shared_ptr<protocol::ClientMessage> message)
 {
     auto correlation_id = message->get_correlation_id();
+    if (queues_.empty()) {
+        process_response(ResponseEntry{ correlation_id, std::move(message) });
+        return;
+    }
     // AbstractCallIdSequence::next() monotonically increases.
     // if it goes beyond int64_t MAX, it will wrap to negative number.
     auto index = std::abs(correlation_id) % queues_.size();
@@ -1714,10 +1718,7 @@ ClientInvocation::invoke()
     auto self = shared_from_this();
 
     auto actual_work = [this]() {
-        // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
-        auto correlation_id = call_id_sequence_->next();
-        client_message_.load()->get()->set_correlation_id(correlation_id);
-        invoke_on_selection();
+        start_invocation();
         return complete_call_id_sequence();
     };
 
@@ -1737,6 +1738,89 @@ ClientInvocation::invoke()
     }
 
     return actual_work();
+}
+
+void
+ClientInvocation::invoke(std::shared_ptr<invocation_result> result)
+{
+    result_ = std::move(result);
+
+    const auto& schemas =
+      (*(client_message_.load()))->schemas_will_be_replicated();
+    if (schemas.empty()) {
+        start_invocation();
+        return;
+    }
+
+    auto self = shared_from_this();
+    replicate_schemas(schemas).then(
+      boost::launch::sync, [self](boost::future<void> replication) {
+          try {
+              replication.get();
+              self->start_invocation();
+          } catch (...) {
+              self->result_->set_exception(boost::current_exception(), true);
+          }
+      });
+}
+
+void
+ClientInvocation::start_invocation()
+{
+    // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
+    auto correlation_id = call_id_sequence_->next();
+    client_message_.load()->get()->set_correlation_id(correlation_id);
+    invoke_on_selection();
+}
+
+template<typename F>
+void
+ClientInvocation::deliver_to_result(F set)
+{
+    if (result_delivered_.exchange(true)) {
+        BOOST_THROW_EXCEPTION(boost::promise_already_satisfied());
+    }
+    // The slot has to be free before the user can see the outcome and start the
+    // next invocation.
+    call_id_sequence_->complete();
+
+    if (set(false)) {
+        return;
+    }
+    auto& user_executor = execution_service_->get_user_executor();
+    if (user_executor.closed()) {
+        set(true);
+    } else {
+        boost::asio::post(user_executor.get_executor(),
+                          [set]() mutable { set(true); });
+    }
+}
+
+void
+ClientInvocation::deliver(
+  const std::shared_ptr<protocol::ClientMessage>& response)
+{
+    if (!result_) {
+        invocation_promise_.set_value(*response);
+        return;
+    }
+    auto result = result_;
+    deliver_to_result([result, response](bool run_continuations) {
+        return result->set_value(*response, run_continuations);
+    });
+}
+
+void
+ClientInvocation::deliver(boost::exception_ptr exception)
+{
+    if (!result_) {
+        invocation_promise_.set_exception(std::move(exception));
+        return;
+    }
+    auto result = result_;
+    deliver_to_result([result, exception](bool run_continuations) {
+        return result->set_exception(exception, run_continuations);
+    });
 }
 
 boost::future<protocol::ClientMessage>
@@ -1874,7 +1958,7 @@ ClientInvocation::set_exception(const std::exception& e,
     try {
         auto call_id = client_message_.load()->get()->get_correlation_id();
         invocation_service_.deregister_invocation(call_id);
-        invocation_promise_.set_exception(std::move(exception_ptr));
+        deliver(std::move(exception_ptr));
     } catch (boost::promise_already_satisfied& se) {
         if (!event_handler_) {
             HZ_LOG(logger_,
@@ -2125,8 +2209,7 @@ ClientInvocation::complete(const std::shared_ptr<protocol::ClientMessage>& msg,
                            bool erase)
 {
     try {
-        // TODO: move msg content here?
-        this->invocation_promise_.set_value(*msg);
+        deliver(msg);
     } catch (boost::promise_already_satisfied& e) {
         // The promise is already satisfied. This is an expected, benign race
         // between notify_response() (primary response) and notify_backup() (the
