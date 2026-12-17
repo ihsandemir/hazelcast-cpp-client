@@ -36,7 +36,7 @@ namespace pimpl {
 class HAZELCAST_API data_output
 {
 public:
-    static constexpr const size_t DEFAULT_SIZE = 4 * 1024;
+    static constexpr const size_t DEFAULT_SIZE = 256;
 
     data_output(boost::endian::order byte_order, bool dont_write = false);
 
@@ -44,7 +44,12 @@ public:
      *
      * @return reference to the internal byte buffer.
      */
-    inline const std::vector<byte>& to_byte_array() const;
+    inline const std::vector<byte>& to_byte_array() const&;
+
+    /**
+     * Moves the internal byte buffer out.
+     */
+    inline std::vector<byte> to_byte_array() &&;
 
     /**
      *
@@ -145,6 +150,25 @@ public:
     void write(int32_t value, boost::endian::order byte_order);
 
 protected:
+    template<typename T>
+    void write_elements(const std::vector<T>& values)
+    {
+        for (typename std::vector<T>::const_reference item : values) {
+            write<T>(item);
+        }
+    }
+
+    void write_elements(const std::vector<byte>& values)
+    {
+        append_bytes(values);
+    }
+
+    void write_elements(const std::vector<int8_t>& values)
+    {
+        output_stream_.insert(
+          output_stream_.end(), values.begin(), values.end());
+    }
+
     boost::endian::order byte_order_;
     bool is_no_write_;
     std::vector<byte> output_stream_;
@@ -205,9 +229,15 @@ protected:
 };
 
 const std::vector<byte>&
-data_output::to_byte_array() const
+data_output::to_byte_array() const&
 {
     return output_stream_;
+}
+
+std::vector<byte>
+data_output::to_byte_array() &&
+{
+    return std::move(output_stream_);
 }
 
 void
@@ -339,11 +369,7 @@ data_output::write(const T& value)
     }
     int32_t len = (int32_t)value.size();
     write<int32_t>(len);
-    if (len > 0) {
-        for (typename T::const_reference item : value) {
-            write<typename T::value_type>(item);
-        }
-    }
+    write_elements(value);
 }
 
 template<typename T>

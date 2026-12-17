@@ -186,7 +186,11 @@ private:
       send_connection_;
     std::shared_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
     std::atomic<int64_t> invoke_count_;
-    boost::promise<protocol::ClientMessage> invocation_promise_;
+    /**
+     * Created when it is first needed, since it is not used if result_ is set.
+     */
+    boost::optional<boost::promise<protocol::ClientMessage>>
+      invocation_promise_;
     /**
      * Receives the outcome instead of invocation_promise_, if it is set.
      */

@@ -44,7 +44,7 @@ public:
         bool isCompleted = false;
 
         if (!message_) {
-            message_.reset(new ClientMessage());
+            message_ = std::make_shared<ClientMessage>();
             is_final_frame_ = false;
             remaining_frame_bytes_ = 0;
         }
@@ -61,7 +61,9 @@ public:
                 if (message_->is_flag_set(
                       ClientMessage::UNFRAGMENTED_MESSAGE)) {
                     // MESSAGE IS COMPLETE HERE
-                    message_handler_.handle_client_message(std::move(message_));
+                    std::shared_ptr<ClientMessage> message;
+                    message.swap(message_);
+                    message_handler_.handle_client_message(message);
                 } else {
                     message_->rd_ptr(ClientMessage::FRAGMENTATION_ID_OFFSET);
                     auto fragmentation_id = message_->get<int64_t>();
@@ -89,7 +91,7 @@ public:
 
 private:
     void add_to_partial_messages(int64_t fragmentation_id,
-                                 std::unique_ptr<ClientMessage>& message)
+                                 std::shared_ptr<ClientMessage>& message)
     {
         partial_messages_[fragmentation_id] = std::move(message);
     }
@@ -98,7 +100,7 @@ private:
      * @returns true if message is completed, false otherwise
      */
     bool append_existing_partial_message(int64_t fragmentation_id,
-                                         std::unique_ptr<ClientMessage>& msg,
+                                         std::shared_ptr<ClientMessage>& msg,
                                          bool is_end_fragment)
     {
         bool result = false;
@@ -130,7 +132,7 @@ private:
 
     MessageMap partial_messages_;
 
-    std::unique_ptr<ClientMessage> message_;
+    std::shared_ptr<ClientMessage> message_;
     MessageHandler& message_handler_;
 
     bool is_final_frame_;

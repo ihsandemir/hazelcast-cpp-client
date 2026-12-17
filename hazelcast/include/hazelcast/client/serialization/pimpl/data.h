@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <memory>
 #include <functional>
@@ -73,8 +74,35 @@ public:
     friend bool HAZELCAST_API operator==(const data& lhs, const data& rhs);
 
 private:
+    /**
+     * Calculated when it is first needed, since it is never needed for most of
+     * the values. Threads which calculate it at the same time store the same
+     * hash.
+     */
+    class lazy_hash
+    {
+    public:
+        lazy_hash() = default;
+
+        lazy_hash(const lazy_hash& rhs)
+          : value_(rhs.value_.load(std::memory_order_relaxed))
+        {
+        }
+
+        lazy_hash& operator=(const lazy_hash& rhs)
+        {
+            value_.store(rhs.value_.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+            return *this;
+        }
+
+        static constexpr int64_t NOT_CALCULATED = INT64_MIN;
+
+        std::atomic<int64_t> value_{ NOT_CALCULATED };
+    };
+
     std::vector<byte> data_;
-    int cached_hash_value_;
+    mutable lazy_hash hash_;
     schemas_t schemas_will_be_replicated_;
 
     inline int calculate_hash() const;

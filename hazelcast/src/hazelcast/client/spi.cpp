@@ -886,6 +886,12 @@ ClientInvocationServiceImpl::get_client_context()
     return client_;
 }
 
+size_t
+ClientInvocationServiceImpl::get_in_flight_count() const
+{
+    return invocations_.size();
+}
+
 ClientResponseHandler&
 ClientInvocationServiceImpl::get_response_handler()
 {
@@ -1714,6 +1720,7 @@ boost::future<protocol::ClientMessage>
 ClientInvocation::invoke()
 {
     assert(client_message_.load());
+    get_promise();
 
     auto self = shared_from_this();
 
@@ -1801,7 +1808,7 @@ ClientInvocation::deliver(
   const std::shared_ptr<protocol::ClientMessage>& response)
 {
     if (!result_) {
-        invocation_promise_.set_value(*response);
+        get_promise().set_value(*response);
         return;
     }
     auto result = result_;
@@ -1814,7 +1821,7 @@ void
 ClientInvocation::deliver(boost::exception_ptr exception)
 {
     if (!result_) {
-        invocation_promise_.set_exception(std::move(exception));
+        get_promise().set_exception(std::move(exception));
         return;
     }
     auto result = result_;
@@ -1827,6 +1834,7 @@ boost::future<protocol::ClientMessage>
 ClientInvocation::invoke_urgent()
 {
     assert(client_message_.load());
+    get_promise();
     urgent_ = true;
 
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.forceNext())
@@ -2185,8 +2193,9 @@ void
 ClientInvocation::set_send_connection(
   const std::shared_ptr<connection::Connection>& conn)
 {
-    send_connection_.store(
-      boost::make_shared<std::weak_ptr<connection::Connection>>(conn));
+    static const auto no_connection =
+      boost::make_shared<std::weak_ptr<connection::Connection>>();
+    send_connection_.store(conn ? conn->get_weak_reference() : no_connection);
     invoked_or_exception_set_.store(true);
 }
 
@@ -2312,7 +2321,10 @@ ClientInvocation::copy_message()
 boost::promise<protocol::ClientMessage>&
 ClientInvocation::get_promise()
 {
-    return invocation_promise_;
+    if (!invocation_promise_) {
+        invocation_promise_.emplace();
+    }
+    return *invocation_promise_;
 }
 
 void
@@ -2553,14 +2565,14 @@ ClientInvocation::complete_call_id_sequence()
     auto self = shared_from_this();
     auto& user_executor = execution_service_->get_user_executor();
     if (user_executor.closed()) {
-        return invocation_promise_.get_future().then(
+        return get_promise().get_future().then(
           boost::launch::sync,
           [self, id_seq](boost::future<protocol::ClientMessage> f) {
               id_seq->complete();
               return f.get();
           });
     } else {
-        return invocation_promise_.get_future().then(
+        return get_promise().get_future().then(
           user_executor,
           [self, id_seq](boost::future<protocol::ClientMessage> f) {
               id_seq->complete();

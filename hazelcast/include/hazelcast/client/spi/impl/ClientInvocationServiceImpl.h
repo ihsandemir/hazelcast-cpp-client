@@ -86,6 +86,9 @@ public:
 
     ClientResponseHandler& get_response_handler();
 
+    /// The number of invocations which wait for a response
+    size_t get_in_flight_count() const;
+
     void notify_connection_closed(
       const std::shared_ptr<connection::Connection>& connection,
       const std::string& reason);

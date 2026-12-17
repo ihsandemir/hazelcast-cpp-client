@@ -1205,13 +1205,12 @@ unsigned int data::DATA_OFFSET =
 unsigned int data::DATA_OVERHEAD = data::DATA_OFFSET;
 
 data::data()
-  : cached_hash_value_(-1)
 {
+    hash_.value_.store(-1, std::memory_order_relaxed);
 }
 
 data::data(std::vector<byte> buffer, schemas_t s)
   : data_(std::move(buffer))
-  , cached_hash_value_(-1)
   , schemas_will_be_replicated_{ std::move(s) }
 {
     size_t size = data_.size();
@@ -1223,8 +1222,6 @@ data::data(std::vector<byte> buffer, schemas_t s)
               << data::DATA_OVERHEAD << " bytes! Provided buffer size:" << size)
           .build();
     }
-
-    cached_hash_value_ = calculate_hash();
 }
 
 size_t
@@ -1243,7 +1240,7 @@ data::total_size() const
 int
 data::get_partition_hash() const
 {
-    return cached_hash_value_;
+    return hash();
 }
 
 bool
@@ -1281,7 +1278,12 @@ data::schemas_will_be_replicated() const
 int
 data::hash() const
 {
-    return cached_hash_value_;
+    auto value = hash_.value_.load(std::memory_order_relaxed);
+    if (value == lazy_hash::NOT_CALCULATED) {
+        value = calculate_hash();
+        hash_.value_.store(value, std::memory_order_relaxed);
+    }
+    return static_cast<int>(value);
 }
 
 int
@@ -1305,7 +1307,7 @@ data::calculate_hash() const
 bool
 data::operator<(const data& rhs) const
 {
-    return cached_hash_value_ < rhs.cached_hash_value_;
+    return hash() < rhs.hash();
 }
 
 bool

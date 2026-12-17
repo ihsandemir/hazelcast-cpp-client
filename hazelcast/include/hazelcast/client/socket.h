@@ -42,7 +42,8 @@ public:
 
     virtual void enqueue_write(
       const std::shared_ptr<connection::Connection> connection,
-      internal::socket::OutboundEntry* entry) = 0;
+      internal::socket::OutboundEntry* entry,
+      bool write_through) = 0;
 
     virtual void close() = 0;
 

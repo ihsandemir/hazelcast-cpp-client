@@ -75,30 +75,20 @@ public:
         if (!run_continuations && has_continuation()) {
             return false;
         }
-        boost::optional<T> value;
         try {
             response.wrap_for_read();
-            value.emplace(decoder_(response));
+            state_->set_value_deferred(decoder_(response));
         } catch (...) {
             return set_exception(boost::current_exception(), run_continuations);
         }
-        boost::unique_lock<boost::mutex> lock(state_->mutex);
-        if (!run_continuations && !state_->continuations.empty()) {
-            return false;
-        }
-        state_->mark_finished_with_result_internal(std::move(*value), lock);
-        return true;
+        return finish(run_continuations);
     }
 
     bool set_exception(const boost::exception_ptr& exception,
                        bool run_continuations) override
     {
-        boost::unique_lock<boost::mutex> lock(state_->mutex);
-        if (!run_continuations && !state_->continuations.empty()) {
-            return false;
-        }
-        state_->mark_exceptional_finish_internal(exception, lock);
-        return true;
+        state_->set_exception_deferred(exception);
+        return finish(run_continuations);
     }
 
 private:
@@ -106,6 +96,27 @@ private:
     {
         boost::lock_guard<boost::mutex> guard(state_->mutex);
         return !state_->continuations.empty();
+    }
+
+    bool finish(bool run_continuations)
+    {
+        boost::unique_lock<boost::mutex> lock(state_->mutex);
+        if (state_->continuations.empty() && state_->external_waiters.empty()) {
+            // Notify without the lock. Otherwise the thread which wakes up
+            // blocks again right away, on the lock.
+            state_->done = true;
+            lock.unlock();
+            state_->waiters.notify_all();
+            return true;
+        }
+        if (!run_continuations && !state_->continuations.empty()) {
+            // If the repeated call never comes, the destructor of the promise
+            // has to report a broken promise.
+            state_->is_constructed = false;
+            return false;
+        }
+        state_->mark_finished_internal(lock);
+        return true;
     }
 
     Decoder decoder_;

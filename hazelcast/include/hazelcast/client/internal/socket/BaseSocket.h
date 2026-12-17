@@ -93,6 +93,12 @@ public:
     }
 #endif // HZ_BUILD_WITH_SSL
 
+    ~BaseSocket() override
+    {
+        clear_batch();
+        delete_queued_entries();
+    }
+
     void connect(
       const std::shared_ptr<connection::Connection> connection) override
     {
@@ -128,17 +134,22 @@ public:
             throw;
         }
 
-        socket_.lowest_layer().native_non_blocking(true);
+        socket_.lowest_layer().non_blocking(true);
         do_read(std::move(connection));
     }
 
     void enqueue_write(const std::shared_ptr<connection::Connection> connection,
-                       OutboundEntry* entry) override
+                       OutboundEntry* entry,
+                       bool write_through) override
     {
         write_queue_.push(entry);
-        // Always post a flush to the strand. The strand serializes execution
-        // and flush_write_queue is cheap when the queue is empty or a write
-        // is already in progress.
+        if (writing_.exchange(true)) {
+            // The current writer checks the queue again before it stops.
+            return;
+        }
+        if (write_through && write_on_this_thread(connection)) {
+            return;
+        }
         boost::asio::post(socket_strand_, [this, connection]() {
             flush_write_queue(connection);
         });
@@ -148,13 +159,13 @@ public:
     void close() override
     {
         boost::system::error_code ignored;
-        socket_.lowest_layer().close(ignored);
+        {
+            std::lock_guard<std::mutex> guard(close_mutex_);
+            socket_.lowest_layer().close(ignored);
+        }
 
         // Drain write queue to prevent memory leaks
-        OutboundEntry* e;
-        while (write_queue_.pop(e)) {
-            delete e;
-        }
+        delete_queued_entries();
     }
 
     address get_address() const override
@@ -255,39 +266,98 @@ protected:
             }));
     }
 
-    // Called on strand: drain lock-free queue, batch into scatter-gather
-    // buffers, single async_write syscall
-    void flush_write_queue(
+    // @return true if there is nothing left to do for the writer
+    bool stop_writing()
+    {
+        // An exchange and not a store, so that the entries pushed before a
+        // failed attempt to become the writer are visible to empty().
+        writing_.exchange(false);
+        return write_queue_.empty() || writing_.exchange(true);
+    }
+
+    // Called by the writer on the thread of the caller. Writes as much as the
+    // socket accepts. @return false if the strand has to continue the write.
+    bool write_on_this_thread(
       const std::shared_ptr<connection::Connection>& connection)
     {
-        if (write_in_progress_) {
-            return; // completion handler will re-trigger flush
+        fill_batch();
+        boost::system::error_code ec;
+        std::size_t written = 0;
+        {
+            std::lock_guard<std::mutex> guard(close_mutex_);
+            written = send_now(socket_, batch_buffers_, ec);
         }
+        std::size_t done = 0;
+        while (done < batch_buffers_.size() && written >= batch_buffers_[done].size()) {
+            written -= batch_buffers_[done++].size();
+        }
+        batch_buffers_.erase(batch_buffers_.begin(), batch_buffers_.begin() + done);
+        if (!batch_buffers_.empty()) {
+            batch_buffers_.front() += written;
+            return false;
+        }
+        clear_batch();
+        connection->last_write_time(std::chrono::steady_clock::now());
+        return stop_writing();
+    }
 
-        // Drain queue into batch
+    static std::size_t send_now(
+      boost::asio::ip::tcp::socket& s,
+      const std::vector<boost::asio::const_buffer>& buffers,
+      boost::system::error_code& ec)
+    {
+        return s.write_some(buffers, ec);
+    }
+
+    template<typename S>
+    static std::size_t send_now(S&,
+                                const std::vector<boost::asio::const_buffer>&,
+                                boost::system::error_code&)
+    {
+        return 0;
+    }
+
+    void clear_batch()
+    {
+        for (auto* entry : drain_batch_) {
+            delete entry;
+        }
         drain_batch_.clear();
         batch_buffers_.clear();
+    }
 
+    // Called by the writer: drain lock-free queue, batch into scatter-gather
+    // buffers
+    void fill_batch()
+    {
         OutboundEntry* e;
         while (write_queue_.pop(e)) {
             drain_batch_.push_back(e);
         }
 
-        if (drain_batch_.empty()) {
-            return;
-        }
-
         // Correlation IDs already set and registered in global map by
         // caller thread (in invoke() + send()), matching Java client pattern.
         // Build scatter-gather buffers for batch write.
+        batch_buffers_.clear();
         for (auto* entry : drain_batch_) {
             auto& datas = entry->message->get_buffer();
             for (const auto& data : datas) {
                 batch_buffers_.emplace_back(boost::asio::buffer(data));
             }
         }
+    }
 
-        write_in_progress_ = true;
+    // Called by the writer on the strand
+    void flush_write_queue(
+      const std::shared_ptr<connection::Connection>& connection)
+    {
+        while (batch_buffers_.empty()) {
+            fill_batch();
+            if (batch_buffers_.empty() && stop_writing()) {
+                return;
+            }
+        }
+
         boost::asio::async_write(
           socket_,
           batch_buffers_,
@@ -295,14 +365,7 @@ protected:
             socket_strand_,
             [this, connection](const boost::system::error_code& ec,
                                std::size_t /* bytes_written */) {
-                write_in_progress_ = false;
-
-                // Clean up batch entries
-                for (auto* entry : drain_batch_) {
-                    delete entry;
-                }
-                drain_batch_.clear();
-                batch_buffers_.clear();
+                clear_batch();
 
                 if (ec) {
                     connection->close(
@@ -310,30 +373,27 @@ protected:
                          "Error %1% during batch write on connection %2%") %
                        ec % *connection)
                         .str());
-                    fail_queued_writes();
+                    do {
+                        delete_queued_entries();
+                    } while (!stop_writing());
                     return;
                 }
 
                 connection->last_write_time(std::chrono::steady_clock::now());
 
-                // Check for more entries that arrived during write
-                if (!write_queue_.empty()) {
+                if (!stop_writing()) {
                     flush_write_queue(connection);
                 }
             }));
     }
 
-    // Always called from within the socket_strand_
-    void fail_queued_writes()
+    // The invocations of the entries are notified by the connection
+    void delete_queued_entries()
     {
         OutboundEntry* e;
         while (write_queue_.pop(e)) {
             delete e;
         }
-        for (auto* entry : drain_batch_) {
-            delete entry;
-        }
-        drain_batch_.clear();
     }
 
     virtual void post_connect() {}
@@ -350,7 +410,8 @@ protected:
     boost::lockfree::queue<OutboundEntry*> write_queue_;
 
     // Strand-only state for batch writing
-    bool write_in_progress_{ false };
+    std::atomic<bool> writing_{ false };
+    std::mutex close_mutex_;
     std::vector<OutboundEntry*> drain_batch_;
     std::vector<boost::asio::const_buffer> batch_buffers_;
 };

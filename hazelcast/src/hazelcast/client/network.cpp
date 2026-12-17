@@ -1269,6 +1269,8 @@ Connection::~Connection() = default;
 void
 Connection::connect()
 {
+    weak_reference_ =
+      boost::make_shared<std::weak_ptr<Connection>>(shared_from_this());
     socket_->connect(shared_from_this());
 }
 
@@ -1320,6 +1322,8 @@ Connection::close(const std::string& reason, std::exception_ptr cause)
       thisConnection, close_reason_);
 }
 
+constexpr size_t Connection::MAX_IN_FLIGHT_FOR_WRITE_THROUGH;
+
 void
 Connection::write(
   const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation)
@@ -1329,7 +1333,10 @@ Connection::write(
     auto* entry = new internal::socket::OutboundEntry{ correlation_id,
                                                        message,
                                                        client_invocation };
-    socket_->enqueue_write(shared_from_this(), entry);
+    auto write_through =
+      client_context_.get_invocation_service().get_in_flight_count() <=
+      MAX_IN_FLIGHT_FOR_WRITE_THROUGH;
+    socket_->enqueue_write(shared_from_this(), entry, write_through);
 }
 
 const boost::optional<address>&
@@ -1366,6 +1373,12 @@ int32_t
 Connection::get_connection_id() const
 {
     return connection_id_;
+}
+
+const boost::shared_ptr<std::weak_ptr<Connection>>&
+Connection::get_weak_reference() const
+{
+    return weak_reference_;
 }
 
 bool

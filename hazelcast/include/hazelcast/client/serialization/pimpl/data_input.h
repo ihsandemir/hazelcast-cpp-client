@@ -237,11 +237,8 @@ public:
         }
 
         T values;
-        values.reserve(len);
-        for (int32_t i = 0; i < len; i++) {
-            values.push_back(read<typename T::value_type>());
-        }
-        return boost::make_optional(values);
+        read_elements(values, len);
+        return boost::make_optional(std::move(values));
     }
 
     int position() { return pos_; }
@@ -255,6 +252,33 @@ public:
     }
 
 private:
+    template<typename T>
+    void read_elements(std::vector<T>& values, int32_t len)
+    {
+        values.reserve(len);
+        for (int32_t i = 0; i < len; i++) {
+            values.push_back(read<T>());
+        }
+    }
+
+    void read_elements(std::vector<byte>& values, int32_t len)
+    {
+        read_bytes(values, len);
+    }
+
+    void read_elements(std::vector<int8_t>& values, int32_t len)
+    {
+        read_bytes(values, len);
+    }
+
+    template<typename T>
+    void read_bytes(std::vector<T>& values, int32_t len)
+    {
+        check_available(len);
+        values.assign(buffer_.begin() + pos_, buffer_.begin() + pos_ + len);
+        pos_ += len;
+    }
+
     boost::endian::order byte_order_;
     const Container& buffer_;
     int pos_;
