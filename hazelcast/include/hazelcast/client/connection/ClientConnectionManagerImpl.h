@@ -24,6 +24,7 @@
 #include <mutex>
 #include <boost/asio.hpp>
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
+#include <boost/unordered/concurrent_flat_map.hpp>
 
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/util/ConcurrentSet.h"
@@ -192,6 +193,67 @@ public:
                                                   client_state);
 
 private:
+    /**
+     * The connections by member. Every invocation reads it, so readers must
+     * not share a lock: the map gives each thread its own.
+     */
+    class connection_map
+    {
+        using map_type =
+          boost::concurrent_flat_map<boost::uuids::uuid,
+                                     std::shared_ptr<Connection>,
+                                     boost::hash<boost::uuids::uuid>>;
+
+    public:
+        using value_type = map_type::value_type;
+
+        std::shared_ptr<Connection> get(boost::uuids::uuid uuid) const
+        {
+            std::shared_ptr<Connection> connection;
+            map_.cvisit(uuid,
+                        [&](const value_type& e) { connection = e.second; });
+            return connection;
+        }
+
+        void put(boost::uuids::uuid uuid,
+                 const std::shared_ptr<Connection>& connection)
+        {
+            map_.insert_or_assign(uuid, connection);
+        }
+
+        /// Removes the entry only if it holds this connection
+        bool remove(boost::uuids::uuid uuid,
+                    const std::shared_ptr<Connection>& connection)
+        {
+            return map_.erase_if(uuid, [&](const value_type& e) {
+                return e.second == connection ||
+                       (e.second && connection && *e.second == *connection);
+            }) > 0;
+        }
+
+        std::vector<std::shared_ptr<Connection>> values() const
+        {
+            std::vector<std::shared_ptr<Connection>> result;
+            map_.cvisit_all(
+              [&](const value_type& e) { result.push_back(e.second); });
+            return result;
+        }
+
+        std::vector<value_type> entry_set() const
+        {
+            std::vector<value_type> result;
+            map_.cvisit_all([&](const value_type& e) { result.push_back(e); });
+            return result;
+        }
+
+        bool empty() const { return map_.empty(); }
+
+        void clear() { map_.clear(); }
+
+    private:
+        map_type map_;
+    };
+
     static constexpr size_t EXECUTOR_CORE_POOL_SIZE = 10;
     static constexpr int32_t CLIENT = 1;
     static const endpoint_qualifier PUBLIC_ENDPOINT_QUALIFIER;
@@ -314,10 +376,7 @@ private:
 
     // following fields are updated inside synchronized(clientStateMutex)
     mutable std::recursive_mutex client_state_mutex_;
-    util::SynchronizedMap<boost::uuids::uuid,
-                          Connection,
-                          boost::hash<boost::uuids::uuid>>
-      active_connections_;
+    connection_map active_connections_;
     util::SynchronizedMap<int32_t, Connection> active_connection_ids_;
 #ifdef __linux__
     // default support for 16 byte atomics is missing for linux

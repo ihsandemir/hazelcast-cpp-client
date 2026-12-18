@@ -2717,9 +2717,25 @@ ClientPartitionServiceImpl::ClientPartitionServiceImpl(ClientContext& client)
   : client_(client)
   , logger_(client.get_logger())
   , partition_count_(0)
-  , partition_table_(
-      boost::shared_ptr<partition_table>(new partition_table{ 0, -1 }))
+  , table_generation_(0)
 {
+    publish(boost::make_shared<partition_table>(partition_table{ 0, -1 }));
+}
+
+namespace {
+uint64_t
+next_table_generation()
+{
+    static std::atomic<uint64_t> last{ 0 };
+    return ++last;
+}
+} // namespace
+
+void
+ClientPartitionServiceImpl::publish(boost::shared_ptr<partition_table> table)
+{
+    partition_table_.store(std::move(table));
+    table_generation_.store(next_table_generation(), std::memory_order_release);
 }
 
 void
@@ -2741,10 +2757,11 @@ ClientPartitionServiceImpl::handle_event(
         if (!should_be_applied(connection_id, version, partitions, *current)) {
             return;
         }
-        if (partition_table_.compare_exchange_strong(
-              current,
-              boost::shared_ptr<partition_table>(new partition_table{
-                connection_id, version, convert_to_map(partitions) }))) {
+        auto table = boost::make_shared<partition_table>(partition_table{
+          connection_id, version, convert_to_map(partitions) });
+        if (partition_table_.compare_exchange_strong(current, table)) {
+            table_generation_.store(next_table_generation(),
+                                    std::memory_order_release);
             HZ_LOG(
               logger_,
               finest,
@@ -2760,9 +2777,22 @@ ClientPartitionServiceImpl::handle_event(
 boost::uuids::uuid
 ClientPartitionServiceImpl::get_partition_owner(int32_t partition_id)
 {
-    auto table_ptr = partition_table_.load();
-    auto it = table_ptr->partitions.find(partition_id);
-    if (it != table_ptr->partitions.end()) {
+    struct cached_table
+    {
+        uint64_t generation = 0;
+        boost::shared_ptr<partition_table> table;
+    };
+    // Holds one table of a client after the client is gone, until the thread
+    // ends or reads another client's table.
+    thread_local cached_table cache;
+    auto generation = table_generation_.load(std::memory_order_acquire);
+    if (cache.generation != generation) {
+        cache.table = partition_table_.load();
+        cache.generation = generation;
+    }
+    auto& partitions = cache.table->partitions;
+    auto it = partitions.find(partition_id);
+    if (it != partitions.end()) {
         return it->second;
     }
     return boost::uuids::nil_uuid();
@@ -2875,7 +2905,7 @@ ClientPartitionServiceImpl::log_failure(
 void
 ClientPartitionServiceImpl::reset()
 {
-    partition_table_.store(nullptr);
+    publish(boost::make_shared<partition_table>(partition_table{ 0, -1 }));
 }
 
 std::unordered_map<int32_t, boost::uuids::uuid>

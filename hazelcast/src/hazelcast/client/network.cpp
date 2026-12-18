@@ -1035,7 +1035,7 @@ ClientConnectionManagerImpl::check_invocation_allowed()
 {
     client_state state = client_state_;
     if (state == client_state::INITIALIZED_ON_CLUSTER &&
-        active_connections_.size() > 0) {
+        !active_connections_.empty()) {
         return;
     }
 

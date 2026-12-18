@@ -18,6 +18,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <ostream>
 #include <regex>
 #include <string>
@@ -56,6 +57,7 @@
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientInvocation.h>
 #include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientPartitionServiceImpl.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
@@ -4722,6 +4724,48 @@ INSTANTIATE_TEST_SUITE_P(response_threads,
                          ::testing::Values(std::make_tuple(0, true),
                                            std::make_tuple(2, false),
                                            std::make_tuple(2, true)));
+
+class partition_owner_test : public ClientTest
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        member_ = new HazelcastServer{ default_server_factory() };
+        client_ = new hazelcast_client{ new_client(get_config()).get() };
+    }
+
+    static void TearDownTestSuite()
+    {
+        delete client_;
+        client_ = nullptr;
+        delete member_;
+        member_ = nullptr;
+    }
+
+    static HazelcastServer* member_;
+    static hazelcast_client* client_;
+};
+
+HazelcastServer* partition_owner_test::member_ = nullptr;
+hazelcast_client* partition_owner_test::client_ = nullptr;
+
+TEST_F(partition_owner_test, the_owner_follows_each_new_partition_table)
+{
+    auto& partitions = spi::ClientContext(*client_).get_partition_service();
+    client_->get_map(get_test_name()).get()->put<int, int>(1, 1).get();
+    ASSERT_TRUE_EVENTUALLY(!partitions.get_partition_owner(0).is_nil());
+
+    auto other_owner = boost::uuids::nil_uuid();
+    *other_owner.begin() = 1;
+    std::vector<int> ids(partitions.get_partition_count());
+    std::iota(ids.begin(), ids.end(), 0);
+    // A connection id no real connection has, so that the table is applied
+    partitions.handle_event(-1, 1, { { other_owner, ids } });
+    ASSERT_EQ(other_owner, partitions.get_partition_owner(0));
+
+    partitions.reset();
+    ASSERT_TRUE(partitions.get_partition_owner(0).is_nil());
+}
 
 } // namespace test
 } // namespace client
