@@ -63,6 +63,7 @@
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/AddressUtil.h>
 #include <hazelcast/util/HashUtil.h>
+#include <hazelcast/util/concurrency_detection.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
 
@@ -3821,6 +3822,40 @@ TEST_F(DataInputTest, read_byte_array_longer_than_the_buffer_fails)
     serialization::pimpl::data_input<std::vector<byte>> input(
       boost::endian::order::big, bytes);
     ASSERT_THROW(input.read<std::vector<byte>>(), exception::io);
+}
+
+TEST(concurrency_detection_test, is_not_detected_before_any_detection)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::milliseconds(100));
+    ASSERT_FALSE(detection.is_detected());
+}
+
+TEST(concurrency_detection_test, is_detected_within_the_window)
+{
+    hazelcast::util::concurrency_detection detection(std::chrono::seconds(60));
+    detection.on_detected();
+    ASSERT_TRUE(detection.is_detected());
+}
+
+TEST(concurrency_detection_test, is_not_detected_after_the_window)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::milliseconds(1));
+    detection.on_detected();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_FALSE(detection.is_detected());
+}
+
+TEST(concurrency_detection_test, a_new_detection_extends_the_window)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::milliseconds(200));
+    detection.on_detected();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    detection.on_detected();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    ASSERT_TRUE(detection.is_detected());
 }
 
 TEST(HashUtilTest, hash_to_index_is_the_absolute_hash_modulo_the_length)

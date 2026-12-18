@@ -1322,8 +1322,6 @@ Connection::close(const std::string& reason, std::exception_ptr cause)
       thisConnection, close_reason_);
 }
 
-constexpr size_t Connection::MAX_IN_FLIGHT_FOR_WRITE_THROUGH;
-
 void
 Connection::write(
   const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation)
@@ -1333,10 +1331,14 @@ Connection::write(
     auto* entry = new internal::socket::OutboundEntry{ correlation_id,
                                                        message,
                                                        client_invocation };
-    auto write_through =
-      client_context_.get_invocation_service().get_in_flight_count() <=
-      MAX_IN_FLIGHT_FOR_WRITE_THROUGH;
-    socket_->enqueue_write(shared_from_this(), entry, write_through);
+    // Mirrors the Java client: a thread writes only while the client is not
+    // used concurrently, so that busy threads do not wait for each other.
+    auto& detection =
+      client_context_.get_invocation_service().get_concurrency_detection();
+    if (socket_->enqueue_write(
+          shared_from_this(), entry, !detection.is_detected())) {
+        detection.on_detected();
+    }
 }
 
 const boost::optional<address>&

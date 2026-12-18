@@ -138,21 +138,22 @@ public:
         do_read(std::move(connection));
     }
 
-    void enqueue_write(const std::shared_ptr<connection::Connection> connection,
+    bool enqueue_write(const std::shared_ptr<connection::Connection> connection,
                        OutboundEntry* entry,
                        bool write_through) override
     {
         write_queue_.push(entry);
         if (writing_.exchange(true)) {
             // The current writer checks the queue again before it stops.
-            return;
+            return true;
         }
         if (write_through && write_on_this_thread(connection)) {
-            return;
+            return false;
         }
         boost::asio::post(socket_strand_, [this, connection]() {
             flush_write_queue(connection);
         });
+        return false;
     }
 
     // always called from within the socket_strand_

@@ -55,6 +55,7 @@
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientInvocation.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
@@ -4496,12 +4497,12 @@ struct hz_serializer<test::user_deserialized> : custom_serializer
 namespace test {
 
 /**
- * The parameter is the number of response threads. A single IO thread makes
- * every response depend on that thread.
+ * The parameters are the number of response threads and whether they are
+ * dynamic. A single IO thread makes every response depend on that thread.
  */
 class map_response_processing_test
   : public ClientTest
-  , public ::testing::WithParamInterface<int>
+  , public ::testing::WithParamInterface<std::tuple<int, bool>>
 {
 protected:
     static void SetUpTestSuite()
@@ -4523,7 +4524,9 @@ protected:
         auto config = get_config();
         config.set_property(client_properties::IO_THREAD_COUNT, "1");
         config.set_property(client_properties::RESPONSE_THREAD_COUNT,
-                            std::to_string(GetParam()));
+                            std::to_string(std::get<0>(GetParam())));
+        config.set_property(client_properties::RESPONSE_THREAD_DYNAMIC,
+                            std::get<1>(GetParam()) ? "true" : "false");
         client_ = std::unique_ptr<hazelcast_client>(
           new hazelcast_client(new_client(std::move(config)).get()));
         map_ = client_->get_map(get_test_name()).get();
@@ -4537,6 +4540,13 @@ protected:
         map_.reset();
         client_->shutdown().get();
         client_.reset();
+    }
+
+    util::concurrency_detection& detection()
+    {
+        return spi::ClientContext(*client_)
+          .get_invocation_service()
+          .get_concurrency_detection();
     }
 
     static HazelcastServer* member_;
@@ -4678,9 +4688,40 @@ TEST_P(map_response_processing_test, every_concurrent_caller_gets_its_response)
     ASSERT_EQ(0, failures);
 }
 
-INSTANTIATE_TEST_SUITE_P(response_thread_counts,
+TEST_P(map_response_processing_test, sequential_use_is_not_detected)
+{
+    for (int i = 0; i < 100; ++i) {
+        auto value = map_->get<int, std::string>(1).get();
+        ASSERT_EQ("one", value.value());
+    }
+    ASSERT_FALSE(detection().is_detected());
+}
+
+TEST_P(map_response_processing_test, concurrent_use_is_detected)
+{
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([this]() {
+            std::vector<boost::future<boost::optional<std::string>>> futures;
+            for (int i = 0; i < 500; ++i) {
+                futures.push_back(map_->get<int, std::string>(1));
+            }
+            for (auto& f : futures) {
+                f.get();
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    ASSERT_TRUE(detection().is_detected());
+}
+
+INSTANTIATE_TEST_SUITE_P(response_threads,
                          map_response_processing_test,
-                         ::testing::Values(0, 2));
+                         ::testing::Values(std::make_tuple(0, true),
+                                           std::make_tuple(2, false),
+                                           std::make_tuple(2, true)));
 
 } // namespace test
 } // namespace client

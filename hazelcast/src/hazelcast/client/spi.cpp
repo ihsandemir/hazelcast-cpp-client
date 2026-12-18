@@ -734,8 +734,11 @@ ClientInvocationServiceImpl::start_response_handler()
     auto& props = client_.get_client_properties();
     int response_thread_count =
       props.get_integer(props.get_response_thread_count());
+    bool dynamic = props.get_boolean(
+      client_property(client_properties::RESPONSE_THREAD_DYNAMIC,
+                      client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT));
     response_handler_ = std::make_unique<ClientResponseHandler>(
-      *this, logger_, response_thread_count);
+      *this, logger_, response_thread_count, dynamic, concurrency_detection_);
     response_handler_->start();
 }
 
@@ -886,10 +889,10 @@ ClientInvocationServiceImpl::get_client_context()
     return client_;
 }
 
-size_t
-ClientInvocationServiceImpl::get_in_flight_count() const
+util::concurrency_detection&
+ClientInvocationServiceImpl::get_concurrency_detection()
 {
-    return invocations_.size();
+    return concurrency_detection_;
 }
 
 ClientResponseHandler&
@@ -987,10 +990,14 @@ ClientInvocationServiceImpl::invoke(
 ClientResponseHandler::ClientResponseHandler(
   ClientInvocationServiceImpl& invocation_service,
   logger& lg,
-  int thread_count)
+  int thread_count,
+  bool dynamic,
+  const util::concurrency_detection& detection)
   : invocation_service_(invocation_service)
   , logger_(lg)
   , thread_count_(thread_count)
+  , dynamic_(dynamic)
+  , detection_(detection)
 {
     util::Preconditions::check_not_negative(
       thread_count_,
@@ -1032,7 +1039,7 @@ void
 ClientResponseHandler::accept(std::shared_ptr<protocol::ClientMessage> message)
 {
     auto correlation_id = message->get_correlation_id();
-    if (queues_.empty()) {
+    if (queues_.empty() || (dynamic_ && !detection_.is_detected())) {
         process_response(ResponseEntry{ correlation_id, std::move(message) });
         return;
     }

@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "hazelcast/util/concurrency_detection.h"
 #include "hazelcast/util/export.h"
 
 namespace hazelcast {
@@ -45,16 +46,22 @@ struct ResponseEntry
 class HAZELCAST_API ClientResponseHandler
 {
 public:
+    /**
+     * @param dynamic process a response on the IO thread unless concurrency
+     * is detected
+     */
     ClientResponseHandler(ClientInvocationServiceImpl& invocation_service,
                           logger& lg,
-                          int thread_count);
+                          int thread_count,
+                          bool dynamic,
+                          const util::concurrency_detection& detection);
 
     void start();
 
     void shutdown();
 
-    /// Called by IO thread to enqueue a response for async processing.
-    /// Distributes across response threads by correlation_id % thread_count.
+    /// Called by the IO thread. Processes the response on this thread, or
+    /// queues it to the response thread correlation_id % thread_count.
     void accept(std::shared_ptr<protocol::ClientMessage> message);
 
 private:
@@ -72,6 +79,8 @@ private:
     ClientInvocationServiceImpl& invocation_service_;
     logger& logger_;
     int thread_count_;
+    bool dynamic_;
+    const util::concurrency_detection& detection_;
     std::vector<std::unique_ptr<ResponseQueue>> queues_;
     std::vector<std::thread> threads_;
     std::atomic<bool> running_{ false };

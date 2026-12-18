@@ -22,6 +22,7 @@
 
 #include <boost/unordered/concurrent_flat_map.hpp>
 
+#include "hazelcast/util/concurrency_detection.h"
 #include "hazelcast/util/export.h"
 
 namespace hazelcast {
@@ -86,8 +87,7 @@ public:
 
     ClientResponseHandler& get_response_handler();
 
-    /// The number of invocations which wait for a response
-    size_t get_in_flight_count() const;
+    util::concurrency_detection& get_concurrency_detection();
 
     void notify_connection_closed(
       const std::shared_ptr<connection::Connection>& connection,
@@ -130,6 +130,10 @@ private:
     std::chrono::milliseconds backup_timeout_;
     boost::concurrent_flat_map<int64_t, std::shared_ptr<ClientInvocation>>
       invocations_;
+    // The window of the Java client's hazelcast.client.concurrent.window.ms
+    util::concurrency_detection concurrency_detection_{
+        std::chrono::milliseconds(100)
+    };
     std::unique_ptr<ClientResponseHandler> response_handler_;
 
     static void write_to_connection(

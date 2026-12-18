@@ -211,16 +211,23 @@ public:
 
     /**
      * Number of threads which process the responses of invocations. The default
-     * is 0: the IO thread which reads a response also processes it. This gives
-     * the best latency and throughput since it avoids a switch to another
-     * thread.
-     * Set it to a positive number to offload the processing from the IO
-     * threads, for example when the deserialization of the responses is
-     * expensive. Continuations attached to a future never run on the IO threads
-     * or the response threads, regardless of this setting.
+     * is 2. With 0 the IO thread which reads a response also processes it.
+     * Continuations attached to a future never run on the IO threads or the
+     * response threads, regardless of this setting.
      */
     static const std::string RESPONSE_THREAD_COUNT;
     static const std::string RESPONSE_THREAD_COUNT_DEFAULT;
+
+    /**
+     * If true, which is the default, the IO thread processes a response itself
+     * unless several threads used the client at the same time in the last 100
+     * milliseconds; only then do the response threads process the responses.
+     * A thread switch costs more than it saves when the client is not busy.
+     * If false, the response threads process every response. Has no effect when
+     * hazelcast.client.response.thread.count is 0.
+     */
+    static const std::string RESPONSE_THREAD_DYNAMIC;
+    static const std::string RESPONSE_THREAD_DYNAMIC_DEFAULT;
 
     /**
      * Number of threads which replicate compact schemas to the cluster.

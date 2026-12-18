@@ -169,14 +169,6 @@ private:
     logger& logger_;
     std::atomic_bool alive_;
     std::atomic<std::chrono::steady_clock::duration> last_write_time_;
-    /**
-     * Up to this many invocations in flight, the calling thread writes the
-     * request to the socket itself, which saves the switch to the IO thread.
-     * With more invocations it is better to let the IO thread write many
-     * requests with one system call.
-     */
-    static constexpr size_t MAX_IN_FLIGHT_FOR_WRITE_THROUGH = 16;
-
     spi::impl::ClientResponseHandler& response_handler_;
     boost::shared_ptr<std::weak_ptr<Connection>> weak_reference_;
     boost::concurrent_flat_map<
