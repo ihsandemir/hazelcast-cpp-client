@@ -239,6 +239,7 @@ hazelcast_client_instance_impl::hazelcast_client_instance_impl(
 hazelcast_client_instance_impl::~hazelcast_client_instance_impl()
 {
     shutdown();
+    lifetime_guard_->close();
 }
 
 void

@@ -267,6 +267,12 @@ ClientContext::get_call_id_sequence() const
     return hazelcast_client_.call_id_sequence_;
 }
 
+const std::shared_ptr<util::lifetime_guard>&
+ClientContext::get_lifetime_guard() const
+{
+    return hazelcast_client_.lifetime_guard_;
+}
+
 const protocol::ClientExceptionFactory&
 ClientContext::get_client_exception_factory() const
 {
@@ -1859,7 +1865,7 @@ ClientInvocation::deliver(
     }
     auto result = result_;
     deliver_to_result([result, response](bool may_block) {
-        return result->set_value(*response, may_block);
+        return result->set_value(response, may_block);
     });
 }
 

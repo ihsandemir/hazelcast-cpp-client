@@ -65,6 +65,7 @@
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
+#include <hazelcast/util/lifetime_guard.h>
 
 #include "ClientTest.h"
 #include "HazelcastServer.h"
@@ -4356,12 +4357,57 @@ protected:
     using decoder_t = std::function<int(protocol::ClientMessage&)>;
     using result_t = spi::impl::decoded_invocation_result<int, decoder_t>;
 
-    protocol::ClientMessage response_{ protocol::codec::client_ping_encode() };
+    std::shared_ptr<util::lifetime_guard> guard_ =
+      std::make_shared<util::lifetime_guard>();
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
 };
+
+TEST_F(decoded_invocation_result_test,
+       decodes_on_the_thread_which_reads_the_value)
+{
+    int calls = 0;
+    result_t result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = result.get_future();
+
+    ASSERT_TRUE(result.set_value(response_, false));
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_EQ(0, calls);
+
+    ASSERT_EQ(1, future.get());
+}
+
+TEST_F(decoded_invocation_result_test, decodes_a_shared_future_once)
+{
+    int calls = 0;
+    result_t result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = result.get_future().share();
+
+    ASSERT_TRUE(result.set_value(response_, false));
+
+    ASSERT_EQ(1, future.get());
+    ASSERT_EQ(1, future.get());
+    ASSERT_EQ(1, calls);
+}
+
+TEST_F(decoded_invocation_result_test,
+       does_not_decode_a_value_read_after_the_client_is_gone)
+{
+    int calls = 0;
+    result_t result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = result.get_future();
+    ASSERT_TRUE(result.set_value(response_, false));
+
+    guard_->close();
+
+    ASSERT_THROW(future.get(), exception::hazelcast_client_not_active);
+    ASSERT_EQ(0, calls);
+}
 
 TEST_F(decoded_invocation_result_test, completes_a_future_without_continuation)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, false);
+    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
     auto future = result.get_future();
 
     ASSERT_TRUE(result.set_value(response_, false));
@@ -4372,7 +4418,7 @@ TEST_F(decoded_invocation_result_test, completes_a_future_without_continuation)
 
 TEST_F(decoded_invocation_result_test, does_not_run_a_continuation_unless_asked)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, false);
+    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
     std::atomic<int> calls{ 0 };
     auto future =
       result.get_future().then(boost::launch::sync, [&](boost::future<int> f) {
@@ -4389,45 +4435,6 @@ TEST_F(decoded_invocation_result_test, does_not_run_a_continuation_unless_asked)
     ASSERT_EQ(8, future.get());
 }
 
-TEST_F(decoded_invocation_result_test,
-       does_not_run_a_continuation_attached_while_decoding)
-{
-    boost::future<int> future;
-    boost::future<void> continuation;
-    std::atomic<int> calls{ 0 };
-    result_t result(
-      [&](protocol::ClientMessage&) {
-          if (future.valid()) {
-              continuation = future.then(boost::launch::sync,
-                                         [&](boost::future<int>) { ++calls; });
-          }
-          return 7;
-      },
-      false);
-    future = result.get_future();
-
-    ASSERT_FALSE(result.set_value(response_, false));
-    ASSERT_EQ(0, calls);
-
-    ASSERT_TRUE(result.set_value(response_, true));
-    ASSERT_EQ(1, calls);
-}
-
-TEST_F(decoded_invocation_result_test,
-       does_not_run_a_decoder_which_may_block_unless_asked)
-{
-    int calls = 0;
-    result_t result([&](protocol::ClientMessage&) { return ++calls; }, true);
-    auto future = result.get_future();
-
-    ASSERT_FALSE(result.set_value(response_, false));
-    ASSERT_EQ(0, calls);
-    ASSERT_FALSE(future.is_ready());
-
-    ASSERT_TRUE(result.set_value(response_, true));
-    ASSERT_EQ(1, future.get());
-}
-
 TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
 {
     result_t result(
@@ -4435,7 +4442,7 @@ TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
           BOOST_THROW_EXCEPTION(
             exception::hazelcast_serialization("decoder", "bad response"));
       },
-      false);
+      guard_);
     auto future = result.get_future();
 
     ASSERT_TRUE(result.set_value(response_, false));
@@ -4446,7 +4453,7 @@ TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
 TEST_F(decoded_invocation_result_test,
        does_not_run_a_continuation_for_an_exception_unless_asked)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, false);
+    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
     std::atomic<int> calls{ 0 };
     auto future =
       result.get_future().then(boost::launch::sync, [&](boost::future<int> f) {
@@ -4539,10 +4546,14 @@ protected:
 
     void TearDown() override
     {
-        map_->destroy().get();
-        map_.reset();
-        client_->shutdown().get();
-        client_.reset();
+        if (map_) {
+            map_->destroy().get();
+            map_.reset();
+        }
+        if (client_) {
+            client_->shutdown().get();
+            client_.reset();
+        }
     }
 
     /// Reads key 1 with a request of its own
@@ -4557,7 +4568,7 @@ protected:
         };
         auto result = std::make_shared<spi::impl::decoded_invocation_result<
           boost::optional<serialization::pimpl::data>,
-          decltype(decoder)>>(decoder, false);
+          decltype(decoder)>>(decoder, context.get_lifetime_guard());
         auto future = result->get_future();
         auto request = protocol::codec::map_get_encode(
           map_->get_name(), key, util::get_current_thread_id());
@@ -4586,6 +4597,30 @@ protected:
 
 HazelcastServer* map_response_processing_test::member_ = nullptr;
 HazelcastServer* map_response_processing_test::second_member_ = nullptr;
+
+TEST_P(map_response_processing_test, a_value_read_after_shutdown_is_returned)
+{
+    auto future = map_->get<int, std::string>(1);
+    future.wait();
+
+    client_->shutdown().get();
+
+    ASSERT_EQ(std::string("one"), future.get());
+}
+
+TEST_P(map_response_processing_test,
+       a_value_read_after_the_client_is_destroyed_fails)
+{
+    auto future = map_->get<int, std::string>(1);
+    future.wait();
+
+    map_->destroy().get();
+    map_.reset();
+    client_->shutdown().get();
+    client_.reset();
+
+    ASSERT_THROW(future.get(), exception::hazelcast_client_not_active);
+}
 
 TEST_P(map_response_processing_test, continuation_can_wait_for_another_response)
 {

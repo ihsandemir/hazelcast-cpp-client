@@ -371,20 +371,19 @@ protected:
       protocol::ClientMessage request,
       const serialization::pimpl::data& key)
     {
-        auto decoder = [this](protocol::ClientMessage& response) {
-            return to_object<T>(response.get_first_optional_var_sized_field<
-                                serialization::pimpl::data>());
-        };
-        // Other types are read by a serializer of the user, or may need a
-        // compact schema from the cluster.
-        constexpr bool may_block =
-          !std::is_base_of<serialization::builtin_serializer,
-                           serialization::hz_serializer<T>>::value &&
-          !std::is_same<T, typed_data>::value;
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto decoder =
+          [&serialization_service](protocol::ClientMessage& response) {
+              auto value = response.get_first_optional_var_sized_field<
+                serialization::pimpl::data>();
+              return value ? serialization_service.template to_object<T>(*value)
+                           : boost::none;
+          };
         auto result = std::make_shared<
           spi::impl::decoded_invocation_result<boost::optional<T>,
                                                decltype(decoder)>>(
-          std::move(decoder), may_block);
+          std::move(decoder), lifetime_guard_);
         auto future = result->get_future();
         invoke_on_key_owner(request, key, std::move(result));
         return future;
@@ -427,6 +426,7 @@ protected:
     spi::impl::ClientPartitionServiceImpl& partition_service_;
     std::string object_name_;
     spi::ClientContext& client_context_;
+    std::shared_ptr<util::lifetime_guard> lifetime_guard_;
 
 private:
     template<typename T>

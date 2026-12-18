@@ -23,6 +23,9 @@
 
 namespace hazelcast {
 class logger;
+namespace util {
+class lifetime_guard;
+}
 
 namespace cp {
 namespace internal {
@@ -124,6 +127,9 @@ public:
 
     std::shared_ptr<impl::sequence::CallIdSequence>& get_call_id_sequence()
       const;
+
+    /// Closed before the services of the client are destroyed
+    const std::shared_ptr<util::lifetime_guard>& get_lifetime_guard() const;
 
     const protocol::ClientExceptionFactory& get_client_exception_factory()
       const;
