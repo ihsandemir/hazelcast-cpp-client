@@ -2088,6 +2088,15 @@ operator<<(std::ostream& os, const ClientInvocation& invocation)
     return os;
 }
 
+struct ClientInvocation::make_shared_enabler : ClientInvocation
+{
+    template<typename... Args>
+    explicit make_shared_enabler(Args&&... args)
+      : ClientInvocation(std::forward<Args>(args)...)
+    {
+    }
+};
+
 std::shared_ptr<ClientInvocation>
 ClientInvocation::create(
   spi::ClientContext& client_context,
@@ -2095,8 +2104,8 @@ ClientInvocation::create(
   const std::string& object_name,
   int partition_id)
 {
-    return std::shared_ptr<ClientInvocation>(new ClientInvocation(
-      client_context, std::move(client_message), object_name, partition_id));
+    return std::make_shared<make_shared_enabler>(
+      client_context, std::move(client_message), object_name, partition_id);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2106,12 +2115,11 @@ ClientInvocation::create(
   const std::string& object_name,
   const std::shared_ptr<connection::Connection>& connection)
 {
-    return std::shared_ptr<ClientInvocation>(
-      new ClientInvocation(client_context,
-                           std::move(client_message),
-                           object_name,
-                           UNASSIGNED_PARTITION,
-                           connection));
+    return std::make_shared<make_shared_enabler>(client_context,
+                                                 std::move(client_message),
+                                                 object_name,
+                                                 UNASSIGNED_PARTITION,
+                                                 connection);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2121,13 +2129,13 @@ ClientInvocation::create(
   const std::string& object_name,
   boost::uuids::uuid uuid)
 {
-    return std::shared_ptr<ClientInvocation>(
-      new ClientInvocation(client_context,
-                           std::move(client_message),
-                           object_name,
-                           UNASSIGNED_PARTITION,
-                           nullptr,
-                           uuid));
+    return std::make_shared<make_shared_enabler>(
+      client_context,
+      std::move(client_message),
+      object_name,
+      UNASSIGNED_PARTITION,
+      std::shared_ptr<connection::Connection>(),
+      uuid);
 }
 
 std::shared_ptr<ClientInvocation>

@@ -224,6 +224,10 @@ private:
 
     std::shared_ptr<boost::asio::steady_timer> retry_timer_;
 
+    // Lets std::make_shared reach the private constructor, so that the
+    // invocation and its reference count take one allocation.
+    struct make_shared_enabler;
+
     ClientInvocation(
       spi::ClientContext& client_context,
       std::shared_ptr<protocol::ClientMessage>&& message,

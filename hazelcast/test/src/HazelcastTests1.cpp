@@ -62,6 +62,7 @@
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/AddressUtil.h>
+#include <hazelcast/util/HashUtil.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
 
@@ -3820,6 +3821,21 @@ TEST_F(DataInputTest, read_byte_array_longer_than_the_buffer_fails)
     serialization::pimpl::data_input<std::vector<byte>> input(
       boost::endian::order::big, bytes);
     ASSERT_THROW(input.read<std::vector<byte>>(), exception::io);
+}
+
+TEST(HashUtilTest, hash_to_index_is_the_absolute_hash_modulo_the_length)
+{
+    ASSERT_EQ(3, hazelcast::util::HashUtil::hash_to_index(13, 5));
+    ASSERT_EQ(3, hazelcast::util::HashUtil::hash_to_index(-13, 5));
+    ASSERT_EQ(0, hazelcast::util::HashUtil::hash_to_index(INT_MIN, 5));
+}
+
+TEST(HashUtilTest, hash_to_index_rejects_a_length_which_is_not_positive)
+{
+    ASSERT_THROW(hazelcast::util::HashUtil::hash_to_index(13, 0),
+                 exception::illegal_argument);
+    ASSERT_THROW(hazelcast::util::HashUtil::hash_to_index(13, -1),
+                 exception::illegal_argument);
 }
 
 TEST_F(DataInputTest, testReadBooleanArray)

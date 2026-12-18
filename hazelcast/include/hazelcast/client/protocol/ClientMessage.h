@@ -26,6 +26,7 @@
 #include <iterator>
 #include <algorithm>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/endian/arithmetic.hpp>
 #include <boost/endian/conversion.hpp>
 #include <boost/optional.hpp>
@@ -275,10 +276,11 @@ public:
     explicit ClientMessage(size_t initial_frame_size,
                            bool is_fingle_frame = false);
 
-    const std::vector<std::vector<byte>>& get_buffer() const
-    {
-        return data_buffer_;
-    }
+    // Most messages fit in one block, which then needs no allocation of its
+    // own besides the bytes.
+    using buffer_type = boost::container::small_vector<std::vector<byte>, 1>;
+
+    const buffer_type& get_buffer() const { return data_buffer_; }
 
     void wrap_for_read();
 
@@ -1596,7 +1598,7 @@ private:
     bool retryable_;
     std::string operation_name_;
 
-    std::vector<std::vector<byte>> data_buffer_;
+    buffer_type data_buffer_;
     size_t buffer_index_{ 0 };
     size_t offset_{ 0 };
     bool contains_serialized_data_in_request_;
