@@ -153,6 +153,7 @@ public:
                                     const ClientInvocation& invocation);
 
     friend class ::hazelcast::client::test::client_invocation_test;
+    friend class ClientInvocationServiceImpl;
 
     boost::promise<protocol::ClientMessage>& get_promise();
 

@@ -56,6 +56,7 @@
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientInvocation.h>
+#include <hazelcast/client/spi/impl/invocation_result.h>
 #include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
 #include <hazelcast/client/spi/impl/ClientPartitionServiceImpl.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
@@ -4544,6 +4545,32 @@ protected:
         client_.reset();
     }
 
+    /// Reads key 1 with a request of its own
+    boost::future<boost::optional<serialization::pimpl::data>> invoke_get(
+      std::weak_ptr<spi::impl::ClientInvocation>& invocation)
+    {
+        spi::ClientContext context(*client_);
+        auto key = context.get_serialization_service().to_data<int>(1);
+        auto decoder = [](protocol::ClientMessage& response) {
+            return response
+              .get_first_optional_var_sized_field<serialization::pimpl::data>();
+        };
+        auto result = std::make_shared<spi::impl::decoded_invocation_result<
+          boost::optional<serialization::pimpl::data>,
+          decltype(decoder)>>(decoder, false);
+        auto future = result->get_future();
+        auto request = protocol::codec::map_get_encode(
+          map_->get_name(), key, util::get_current_thread_id());
+        auto created = spi::impl::ClientInvocation::create(
+          context,
+          request,
+          map_->get_name(),
+          context.get_partition_service().get_partition_id(key));
+        invocation = created;
+        created->invoke(std::move(result));
+        return future;
+    }
+
     util::concurrency_detection& detection()
     {
         return spi::ClientContext(*client_)
@@ -4717,6 +4744,28 @@ TEST_P(map_response_processing_test, concurrent_use_is_detected)
         t.join();
     }
     ASSERT_TRUE(detection().is_detected());
+}
+
+// The caller allocated the invocation, so the caller should free it: freeing
+// memory on another thread is slow with many allocators.
+TEST_P(map_response_processing_test, the_future_keeps_its_invocation)
+{
+    std::weak_ptr<spi::impl::ClientInvocation> invocation;
+    auto future = invoke_get(invocation);
+    future.wait();
+
+    ASSERT_TRUE_ALL_THE_TIME(!invocation.expired(), 1);
+
+    future = {};
+    ASSERT_TRUE_EVENTUALLY(invocation.expired());
+}
+
+TEST_P(map_response_processing_test, a_dropped_future_frees_its_invocation)
+{
+    std::weak_ptr<spi::impl::ClientInvocation> invocation;
+    invoke_get(invocation);
+
+    ASSERT_TRUE_EVENTUALLY(invocation.expired());
 }
 
 INSTANTIATE_TEST_SUITE_P(response_threads,

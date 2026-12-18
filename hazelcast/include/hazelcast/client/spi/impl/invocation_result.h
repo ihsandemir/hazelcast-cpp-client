@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <memory>
 #include <utility>
 
 #include <boost/thread/future.hpp>
@@ -38,6 +39,13 @@ class invocation_result
 {
 public:
     virtual ~invocation_result() = default;
+
+    /**
+     * Keeps the owner alive until the outcome is no longer needed. The thread
+     * which drops the outcome last frees the owner, and that is usually the
+     * thread which allocated it.
+     */
+    virtual void set_owner(std::shared_ptr<void> owner) = 0;
 
     virtual bool set_value(protocol::ClientMessage& response,
                            bool may_block) = 0;
@@ -65,67 +73,103 @@ public:
     {
     }
 
+    ~decoded_invocation_result() override
+    {
+        auto state = state_.lock();
+        if (!state) {
+            return;
+        }
+        boost::unique_lock<boost::mutex> lock(state->mutex);
+        if (!state->done && !state->is_constructed) {
+            state->mark_exceptional_finish_internal(
+              boost::copy_exception(boost::broken_promise()), lock);
+        }
+    }
+
     /// Can be called only once.
     boost::future<T> get_future()
     {
-        auto future = promise_.get_future();
-        state_ = future.future_;
+        auto state = boost::make_shared<owning_state>();
+        state_ = state;
+        boost::future<T> future;
+        future.future_ = std::move(state);
         return future;
+    }
+
+    void set_owner(std::shared_ptr<void> owner) override
+    {
+        if (auto state = state_.lock()) {
+            state->owner = std::move(owner);
+        }
     }
 
     bool set_value(protocol::ClientMessage& response, bool may_block) override
     {
-        if (!may_block && (decoder_may_block_ || has_continuation())) {
+        auto state = state_.lock();
+        if (!state) {
+            // Nobody waits for the outcome
+            return true;
+        }
+        if (!may_block && (decoder_may_block_ || has_continuation(*state))) {
             return false;
         }
         try {
             response.wrap_for_read();
-            state_->set_value_deferred(decoder_(response));
+            state->set_value_deferred(decoder_(response));
         } catch (...) {
             return set_exception(boost::current_exception(), may_block);
         }
-        return finish(may_block);
+        return finish(*state, may_block);
     }
 
     bool set_exception(const boost::exception_ptr& exception,
                        bool may_block) override
     {
-        state_->set_exception_deferred(exception);
-        return finish(may_block);
+        auto state = state_.lock();
+        if (!state) {
+            return true;
+        }
+        state->set_exception_deferred(exception);
+        return finish(*state, may_block);
     }
 
 private:
-    bool has_continuation()
+    /// The future holds the owner, and the owner holds this result.
+    struct owning_state : boost::detail::shared_state<T>
     {
-        boost::lock_guard<boost::mutex> guard(state_->mutex);
-        return !state_->continuations.empty();
+        std::shared_ptr<void> owner;
+    };
+
+    static bool has_continuation(owning_state& state)
+    {
+        boost::lock_guard<boost::mutex> guard(state.mutex);
+        return !state.continuations.empty();
     }
 
-    bool finish(bool may_block)
+    static bool finish(owning_state& state, bool may_block)
     {
-        boost::unique_lock<boost::mutex> lock(state_->mutex);
-        if (state_->continuations.empty() && state_->external_waiters.empty()) {
+        boost::unique_lock<boost::mutex> lock(state.mutex);
+        if (state.continuations.empty() && state.external_waiters.empty()) {
             // Notify without the lock. Otherwise the thread which wakes up
             // blocks again right away, on the lock.
-            state_->done = true;
+            state.done = true;
             lock.unlock();
-            state_->waiters.notify_all();
+            state.waiters.notify_all();
             return true;
         }
-        if (!may_block && !state_->continuations.empty()) {
-            // If the repeated call never comes, the destructor of the promise
-            // has to report a broken promise.
-            state_->is_constructed = false;
+        if (!may_block && !state.continuations.empty()) {
+            // If the repeated call never comes, the destructor has to report a
+            // broken promise.
+            state.is_constructed = false;
             return false;
         }
-        state_->mark_finished_internal(lock);
+        state.mark_finished_internal(lock);
         return true;
     }
 
     Decoder decoder_;
     bool decoder_may_block_;
-    boost::promise<T> promise_;
-    boost::shared_ptr<boost::detail::shared_state<T>> state_;
+    boost::weak_ptr<owning_state> state_;
 };
 
 } // namespace impl

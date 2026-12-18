@@ -779,6 +779,19 @@ ClientInvocationServiceImpl::shutdown()
     if (response_handler_) {
         response_handler_->shutdown();
     }
+
+    // The connections are closed at this point. The future of an invocation
+    // keeps the invocation, so the invocation has to fail here.
+    std::vector<std::shared_ptr<ClientInvocation>> invocations;
+    invocations_.cvisit_all(
+      [&](const auto& entry) { invocations.push_back(entry.second); });
+    for (auto& invocation : invocations) {
+        invocation->notify_exception_with_owned_permission(
+          std::make_exception_ptr(boost::enable_current_exception(
+            exception::hazelcast_client_not_active(
+              "ClientInvocationServiceImpl::shutdown",
+              "Client is shutting down"))));
+    }
 }
 
 std::chrono::milliseconds
@@ -1795,6 +1808,7 @@ void
 ClientInvocation::invoke(std::shared_ptr<invocation_result> result)
 {
     result_ = std::move(result);
+    result_->set_owner(shared_from_this());
 
     const auto& schemas =
       (*(client_message_.load()))->schemas_will_be_replicated();
