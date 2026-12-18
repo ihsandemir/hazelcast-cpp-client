@@ -1261,7 +1261,6 @@ Connection::Connection(
   , alive_(true)
   , last_write_time_(std::chrono::steady_clock::now().time_since_epoch())
   , response_handler_(response_handler)
-  , io_(io)
 {
     (void)client_connection_manager;
     socket_ =
@@ -1388,7 +1387,7 @@ void
 Connection::end_read()
 {
     if (!offloaded_responses_.empty()) {
-        response_handler_.enqueue(offloaded_responses_, io_);
+        response_handler_.enqueue(offloaded_responses_);
     }
 }
 

@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <atomic>
+#include <deque>
 #include <unordered_map>
 
 #include "hazelcast/client/protocol/ClientMessage.h"
@@ -44,7 +46,7 @@ public:
         bool isCompleted = false;
 
         if (!message_) {
-            message_ = std::make_shared<ClientMessage>();
+            message_ = next_message();
             is_final_frame_ = false;
             remaining_frame_bytes_ = 0;
         }
@@ -63,6 +65,10 @@ public:
                     // MESSAGE IS COMPLETE HERE
                     std::shared_ptr<ClientMessage> message;
                     message.swap(message_);
+                    handed_out_.push_back(message);
+                    if (handed_out_.size() > MAX_HANDED_OUT) {
+                        handed_out_.pop_front();
+                    }
                     message_handler_.handle_client_message(message);
                 } else {
                     message_->rd_ptr(ClientMessage::FRAGMENTATION_ID_OFFSET);
@@ -90,6 +96,31 @@ public:
     }
 
 private:
+    // The messages handed to the handler are kept, and read into again once
+    // nobody else holds them: the threads that process a message then free
+    // nothing, and reading one allocates nothing. A response stays held as
+    // long as its future, so the list keeps more messages than a connection
+    // usually has in flight. A message past the bound is freed as usual.
+    static constexpr size_t MAX_HANDED_OUT = 1024;
+
+    std::shared_ptr<ClientMessage> next_message()
+    {
+        if (!handed_out_.empty()) {
+            auto oldest = std::move(handed_out_.front());
+            handed_out_.pop_front();
+            if (oldest.use_count() == 1) {
+                // The last other holder released it, maybe on another thread:
+                // its use of the message happens before this reuse.
+                std::atomic_thread_fence(std::memory_order_acquire);
+                oldest->clear();
+                return oldest;
+            }
+            // Still held: look at it again after the others
+            handed_out_.push_back(std::move(oldest));
+        }
+        return std::make_shared<ClientMessage>();
+    }
+
     void add_to_partial_messages(int64_t fragmentation_id,
                                  std::shared_ptr<ClientMessage>& message)
     {
@@ -133,6 +164,7 @@ private:
     MessageMap partial_messages_;
 
     std::shared_ptr<ClientMessage> message_;
+    std::deque<std::shared_ptr<ClientMessage>> handed_out_;
     MessageHandler& message_handler_;
 
     bool is_final_frame_;

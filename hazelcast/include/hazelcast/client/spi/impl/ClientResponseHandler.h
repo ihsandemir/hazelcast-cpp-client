@@ -25,12 +25,6 @@
 #include "hazelcast/util/concurrency_detection.h"
 #include "hazelcast/util/export.h"
 
-namespace boost {
-namespace asio {
-class io_context;
-}
-} // namespace boost
-
 namespace hazelcast {
 class logger;
 
@@ -46,8 +40,6 @@ struct ResponseEntry
 {
     int64_t correlation_id;
     std::shared_ptr<protocol::ClientMessage> message;
-    // The IO thread that read the message frees it
-    boost::asio::io_context* io;
 };
 
 class HAZELCAST_API ClientResponseHandler
@@ -78,8 +70,7 @@ public:
      * thread_count, with one lock and one wake-up per thread, and clears them.
      */
     void enqueue(
-      std::vector<std::shared_ptr<protocol::ClientMessage>>& messages,
-      boost::asio::io_context& io);
+      std::vector<std::shared_ptr<protocol::ClientMessage>>& messages);
 
 private:
     struct ResponseQueue
@@ -92,7 +83,6 @@ private:
     void run(int thread_index);
 
     void process_response(const ResponseEntry& entry);
-    static void release(std::vector<ResponseEntry>& batch);
 
     ClientInvocationServiceImpl& invocation_service_;
     logger& logger_;

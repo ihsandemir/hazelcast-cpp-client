@@ -284,6 +284,12 @@ public:
 
     void wrap_for_read();
 
+    /**
+     * Empties the message to be read into again. It keeps the memory of its
+     * first block unless that block is large.
+     */
+    void clear();
+
     inline byte* wr_ptr(size_t requested_bytes)
     {
         return wr_ptr(requested_bytes, requested_bytes);

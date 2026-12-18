@@ -2298,6 +2298,55 @@ struct BufferedMessageHandler
 };
 } // namespace
 
+class ClientMessageBuilderTest : public ::testing::Test
+{
+protected:
+    /// Reads a whole message with this correlation id through the builder
+    std::shared_ptr<protocol::ClientMessage> read(int64_t correlation_id)
+    {
+        protocol::ClientMessage message(
+          protocol::ClientMessage::REQUEST_HEADER_LEN, true);
+        message.set_correlation_id(correlation_id);
+        auto bytes = message.get_buffer()[0];
+        util::ByteBuffer buffer(reinterpret_cast<char*>(bytes.data()),
+                                bytes.size());
+        handler_.msg.reset();
+        while (buffer.has_remaining() && builder_.on_data(buffer)) {
+        }
+        auto read = std::move(handler_.msg);
+        read->wrap_for_read();
+        return read;
+    }
+
+    BufferedMessageHandler handler_;
+    protocol::ClientMessageBuilder<BufferedMessageHandler> builder_{ handler_ };
+};
+
+// Reading a message into one nobody holds any more allocates nothing
+TEST_F(ClientMessageBuilderTest, a_released_message_is_read_into_again)
+{
+    auto first = read(1);
+    auto* address = first.get();
+    first.reset();
+
+    auto second = read(2);
+
+    ASSERT_EQ(address, second.get());
+    ASSERT_EQ(2, second->get_correlation_id());
+    ASSERT_EQ(protocol::ClientMessage::REQUEST_HEADER_LEN, second->size());
+}
+
+TEST_F(ClientMessageBuilderTest, a_held_message_is_not_read_into)
+{
+    auto first = read(1);
+
+    auto second = read(2);
+
+    ASSERT_NE(first.get(), second.get());
+    ASSERT_EQ(1, first->get_correlation_id());
+    ASSERT_EQ(2, second->get_correlation_id());
+}
+
 TEST(ClientMessageTest, testOperationNameGetSet)
 {
     protocol::ClientMessage message(8);

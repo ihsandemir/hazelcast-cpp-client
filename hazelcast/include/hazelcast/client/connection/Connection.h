@@ -180,7 +180,6 @@ private:
     // one read go to the response threads together.
     bool offload_responses_ = false;
     std::vector<std::shared_ptr<protocol::ClientMessage>> offloaded_responses_;
-    boost::asio::io_context& io_;
     boost::shared_ptr<std::weak_ptr<Connection>> weak_reference_;
     boost::concurrent_flat_map<
       int64_t,

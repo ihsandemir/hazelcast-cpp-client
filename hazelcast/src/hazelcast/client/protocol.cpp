@@ -80,6 +80,24 @@ ClientMessage::wrap_for_read()
     offset_ = 0;
 }
 
+void
+ClientMessage::clear()
+{
+    if (!data_buffer_.empty() &&
+        data_buffer_[0].capacity() <= 8 * EXPECTED_DATA_BLOCK_SIZE) {
+        data_buffer_.erase(data_buffer_.begin() + 1, data_buffer_.end());
+        data_buffer_[0].clear();
+    } else {
+        data_buffer_.clear();
+    }
+    buffer_index_ = 0;
+    offset_ = 0;
+    retryable_ = false;
+    contains_serialized_data_in_request_ = false;
+    operation_name_.clear();
+    schemas_will_be_replicated_.clear();
+}
+
 //----- Setter methods begin --------------------------------------
 void
 ClientMessage::set_message_type(int32_t type)
