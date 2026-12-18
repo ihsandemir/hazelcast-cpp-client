@@ -105,6 +105,7 @@
             * [7.8.2.4. Near Cache Expiration](#7824-near-cache-expiration)
             * [7.8.2.5. Near Cache Invalidation](#7825-near-cache-invalidation)
          * [7.8.3. Pipelining](#783-pipelining)
+         * [7.8.4. Memory Allocator](#784-memory-allocator)
       * [7.9. Monitoring and Logging](#79-monitoring-and-logging)
          * [7.9.1. Enabling Client Statistics](#791-enabling-client-statistics)
          * [7.9.2. Logging Configuration](#792-logging-configuration)
@@ -2758,6 +2759,18 @@ as long as the pipeline is referenced. So if you want to process a huge number o
 thousand calls wait for the pipelining results and just create a new instance.
 
 Note that the pipelines are not thread-safe. They must be used by a single thread.
+
+### 7.8.4. Memory Allocator
+
+The client allocates memory for each request and response on one thread and often releases it on another: the thread that calls the API builds the request, and an IO thread reads the response. The default allocator of glibc on Linux is slow at releasing memory on a thread other than the one that allocated it. Under a high load of concurrent operations, for example many asynchronous calls in flight, the allocator then takes a large part of the time of the client.
+
+An allocator built for multithreaded programs, such as [jemalloc](https://jemalloc.net) or [tcmalloc](https://github.com/google/tcmalloc), avoids this cost. In our measurements of `IMap` `get` and `put` with many asynchronous calls in flight, it nearly doubled the throughput of the client and cut its CPU time per operation by more than a third. Link your application with the allocator, or load it when the application starts, for example:
+
+```sh
+LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 ./your_application
+```
+
+The allocator replaces `malloc` for the whole process, so measure your application with it before you use it in production.
 
 ## 7.9. Monitoring and Logging
 
