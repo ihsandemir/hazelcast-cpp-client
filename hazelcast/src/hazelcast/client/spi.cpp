@@ -1055,18 +1055,6 @@ ClientResponseHandler::offloads() const
 }
 
 void
-ClientResponseHandler::accept(std::shared_ptr<protocol::ClientMessage> message)
-{
-    if (!offloads()) {
-        process(std::move(message));
-        return;
-    }
-    std::vector<std::shared_ptr<protocol::ClientMessage>> messages{ std::move(
-      message) };
-    enqueue(messages);
-}
-
-void
 ClientResponseHandler::process(std::shared_ptr<protocol::ClientMessage> message)
 {
     auto correlation_id = message->get_correlation_id();

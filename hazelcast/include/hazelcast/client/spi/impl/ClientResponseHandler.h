@@ -59,10 +59,6 @@ public:
 
     void shutdown();
 
-    /// Called by the IO thread. Processes the response on this thread, or
-    /// queues it to the response thread correlation_id % thread_count.
-    void accept(std::shared_ptr<protocol::ClientMessage> message);
-
     /// True if the response threads process the responses now
     bool offloads() const;
 
@@ -70,8 +66,8 @@ public:
     void process(std::shared_ptr<protocol::ClientMessage> message);
 
     /**
-     * Queues the responses to the response threads, with one lock and one
-     * wake-up per thread, and clears them.
+     * Queues each response to the response thread correlation_id %
+     * thread_count, with one lock and one wake-up per thread, and clears them.
      */
     void enqueue(
       std::vector<std::shared_ptr<protocol::ClientMessage>>& messages);

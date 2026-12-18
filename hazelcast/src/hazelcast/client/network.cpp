@@ -1360,11 +1360,12 @@ void
 Connection::handle_client_message(
   const std::shared_ptr<protocol::ClientMessage>& message)
 {
-    if (message->is_flag_set(message->get_header_flags(),
-                             protocol::ClientMessage::BACKUP_EVENT_FLAG)) {
-        response_handler_.accept(message);
-    } else if (message->is_flag_set(message->get_header_flags(),
-                                    protocol::ClientMessage::IS_EVENT_FLAG)) {
+    auto flags = message->get_header_flags();
+    // A backup event acknowledges a backup of an invocation, so it goes where
+    // the responses go.
+    if (message->is_flag_set(flags, protocol::ClientMessage::IS_EVENT_FLAG) &&
+        !message->is_flag_set(flags,
+                              protocol::ClientMessage::BACKUP_EVENT_FLAG)) {
         auto correlation_id = message->get_correlation_id();
         auto handler = get_event_handler(correlation_id);
         auto& listener_service = client_context_.get_client_listener_service();
