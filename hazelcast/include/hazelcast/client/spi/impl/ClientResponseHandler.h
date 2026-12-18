@@ -17,7 +17,6 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -64,12 +63,25 @@ public:
     /// queues it to the response thread correlation_id % thread_count.
     void accept(std::shared_ptr<protocol::ClientMessage> message);
 
+    /// True if the response threads process the responses now
+    bool offloads() const;
+
+    /// Processes the response on the calling thread
+    void process(std::shared_ptr<protocol::ClientMessage> message);
+
+    /**
+     * Queues the responses to the response threads, with one lock and one
+     * wake-up per thread, and clears them.
+     */
+    void enqueue(
+      std::vector<std::shared_ptr<protocol::ClientMessage>>& messages);
+
 private:
     struct ResponseQueue
     {
         std::mutex mutex;
         std::condition_variable cv;
-        std::deque<ResponseEntry> entries;
+        std::vector<ResponseEntry> entries;
     };
 
     void run(int thread_index);

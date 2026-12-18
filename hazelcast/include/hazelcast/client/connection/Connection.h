@@ -99,6 +99,12 @@ public:
     void handle_client_message(
       const std::shared_ptr<protocol::ClientMessage>& message);
 
+    /// Called by the IO thread before it handles the messages of one read
+    void start_read();
+
+    /// Called by the IO thread after it handled the messages of one read
+    void end_read();
+
     int get_connection_id() const;
 
     bool is_alive() const;
@@ -170,6 +176,10 @@ private:
     std::atomic_bool alive_;
     std::atomic<std::chrono::steady_clock::duration> last_write_time_;
     spi::impl::ClientResponseHandler& response_handler_;
+    // Only the IO thread of the connection uses these two: the responses of
+    // one read go to the response threads together.
+    bool offload_responses_ = false;
+    std::vector<std::shared_ptr<protocol::ClientMessage>> offloaded_responses_;
     boost::shared_ptr<std::weak_ptr<Connection>> weak_reference_;
     boost::concurrent_flat_map<
       int64_t,

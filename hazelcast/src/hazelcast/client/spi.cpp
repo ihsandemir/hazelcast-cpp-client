@@ -1035,48 +1035,85 @@ ClientResponseHandler::shutdown()
     queues_.clear();
 }
 
+bool
+ClientResponseHandler::offloads() const
+{
+    return !queues_.empty() && (!dynamic_ || detection_.is_detected());
+}
+
 void
 ClientResponseHandler::accept(std::shared_ptr<protocol::ClientMessage> message)
 {
-    auto correlation_id = message->get_correlation_id();
-    if (queues_.empty() || (dynamic_ && !detection_.is_detected())) {
-        process_response(ResponseEntry{ correlation_id, std::move(message) });
+    if (!offloads()) {
+        process(std::move(message));
         return;
     }
-    // AbstractCallIdSequence::next() monotonically increases.
-    // if it goes beyond int64_t MAX, it will wrap to negative number.
-    auto index = std::abs(correlation_id) % queues_.size();
-    auto& q = *queues_[index];
-    {
-        std::lock_guard<std::mutex> lock(q.mutex);
-        q.entries.push_back(
-          ResponseEntry{ correlation_id, std::move(message) });
+    std::vector<std::shared_ptr<protocol::ClientMessage>> messages{ std::move(
+      message) };
+    enqueue(messages);
+}
+
+void
+ClientResponseHandler::process(std::shared_ptr<protocol::ClientMessage> message)
+{
+    auto correlation_id = message->get_correlation_id();
+    process_response(ResponseEntry{ correlation_id, std::move(message) });
+}
+
+void
+ClientResponseHandler::enqueue(
+  std::vector<std::shared_ptr<protocol::ClientMessage>>& messages)
+{
+    for (size_t index = 0; index < queues_.size(); ++index) {
+        auto& q = *queues_[index];
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lock(q.mutex);
+            for (auto& message : messages) {
+                if (!message) {
+                    // An earlier queue took it
+                    continue;
+                }
+                // AbstractCallIdSequence::next() monotonically increases.
+                // if it goes beyond int64_t MAX, it will wrap to negative
+                // number.
+                auto correlation_id = message->get_correlation_id();
+                if (static_cast<size_t>(std::abs(correlation_id) %
+                                        queues_.size()) == index) {
+                    q.entries.push_back(
+                      ResponseEntry{ correlation_id, std::move(message) });
+                    queued = true;
+                }
+            }
+        }
+        if (queued) {
+            q.cv.notify_one();
+        }
     }
-    q.cv.notify_one();
+    messages.clear();
 }
 
 void
 ClientResponseHandler::run(int thread_index)
 {
     auto& q = *queues_[thread_index];
-    while (running_.load()) {
-        ResponseEntry entry;
+    std::vector<ResponseEntry> batch;
+    while (true) {
         {
             std::unique_lock<std::mutex> lock(q.mutex);
             q.cv.wait(lock,
                       [&]() { return !q.entries.empty() || !running_.load(); });
-            if (!running_.load() && q.entries.empty()) {
+            if (q.entries.empty()) {
+                // Not running and nothing left
                 return;
             }
-            entry = std::move(q.entries.front());
-            q.entries.pop_front();
+            // The queue gets back the capacity of the processed batch
+            batch.swap(q.entries);
         }
-        process_response(entry);
-    }
-    // Drain remaining entries on shutdown
-    std::lock_guard<std::mutex> lock(q.mutex);
-    for (auto& e : q.entries) {
-        process_response(e);
+        for (auto& entry : batch) {
+            process_response(entry);
+        }
+        batch.clear();
     }
 }
 

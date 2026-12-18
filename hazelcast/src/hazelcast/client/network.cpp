@@ -1189,6 +1189,7 @@ ClientConnectionManagerImpl::connection_for_sql(
 ReadHandler::ReadHandler(Connection& connection, size_t buffer_size)
   : buffer(new char[buffer_size])
   , byte_buffer(buffer, buffer_size)
+  , connection_(connection)
   , builder_(connection)
   , last_read_time_(std::chrono::steady_clock::now().time_since_epoch())
 {
@@ -1212,8 +1213,10 @@ ReadHandler::handle()
     // it is important to check the on_data return value since there may be left
     // data less than a message header size, and this may cause an infinite
     // loop.
+    connection_.start_read();
     while (byte_buffer.has_remaining() && builder_.on_data(byte_buffer)) {
     }
+    connection_.end_read();
 
     if (byte_buffer.has_remaining()) {
         byte_buffer.compact();
@@ -1366,8 +1369,24 @@ Connection::handle_client_message(
         auto handler = get_event_handler(correlation_id);
         auto& listener_service = client_context_.get_client_listener_service();
         listener_service.handle_client_message(std::move(handler), message);
+    } else if (offload_responses_) {
+        offloaded_responses_.push_back(message);
     } else {
-        response_handler_.accept(message);
+        response_handler_.process(message);
+    }
+}
+
+void
+Connection::start_read()
+{
+    offload_responses_ = response_handler_.offloads();
+}
+
+void
+Connection::end_read()
+{
+    if (!offloaded_responses_.empty()) {
+        response_handler_.enqueue(offloaded_responses_);
     }
 }
 
