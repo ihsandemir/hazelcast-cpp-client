@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <utility>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/uuid/uuid_hash.hpp>
 #include <boost/functional/hash.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -1063,7 +1066,8 @@ ClientResponseHandler::process(std::shared_ptr<protocol::ClientMessage> message)
 
 void
 ClientResponseHandler::enqueue(
-  std::vector<std::shared_ptr<protocol::ClientMessage>>& messages)
+  std::vector<std::shared_ptr<protocol::ClientMessage>>& messages,
+  boost::asio::io_context& io)
 {
     for (size_t index = 0; index < queues_.size(); ++index) {
         auto& q = *queues_[index];
@@ -1082,7 +1086,7 @@ ClientResponseHandler::enqueue(
                 if (static_cast<size_t>(std::abs(correlation_id) %
                                         queues_.size()) == index) {
                     q.entries.push_back(
-                      ResponseEntry{ correlation_id, std::move(message) });
+                      ResponseEntry{ correlation_id, std::move(message), &io });
                     queued = true;
                 }
             }
@@ -1114,7 +1118,29 @@ ClientResponseHandler::run(int thread_index)
         for (auto& entry : batch) {
             process_response(entry);
         }
-        batch.clear();
+        release(batch);
+    }
+}
+
+void
+ClientResponseHandler::release(std::vector<ResponseEntry>& batch)
+{
+    // The IO thread allocated the messages. A free on this thread contends
+    // for the lock of that thread's memory with glibc malloc, so the IO thread
+    // drops them, together for each IO thread.
+    while (!batch.empty()) {
+        auto io = batch.front().io;
+        auto others = std::partition(
+          batch.begin(), batch.end(), [io](const ResponseEntry& entry) {
+              return entry.io != io;
+          });
+        std::vector<std::shared_ptr<protocol::ClientMessage>> messages;
+        messages.reserve(batch.end() - others);
+        for (auto it = others; it != batch.end(); ++it) {
+            messages.push_back(std::move(it->message));
+        }
+        batch.erase(others, batch.end());
+        boost::asio::post(*io, [messages = std::move(messages)]() {});
     }
 }
 

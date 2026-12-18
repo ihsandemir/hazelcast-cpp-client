@@ -44,6 +44,7 @@
 #include <hazelcast/client/hazelcast_json_value.h>
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
+#include <hazelcast/client/spi/impl/ClientResponseHandler.h>
 #include <hazelcast/client/initial_membership_event.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
 #include <hazelcast/client/internal/socket/SSLSocket.h>
@@ -4814,6 +4815,49 @@ TEST_F(partition_owner_test, the_owner_follows_each_new_partition_table)
 
     partitions.reset();
     ASSERT_TRUE(partitions.get_partition_owner(0).is_nil());
+}
+
+class response_handler_test : public partition_owner_test
+{
+protected:
+    void TearDown() override
+    {
+        if (handler_) {
+            handler_->shutdown();
+        }
+    }
+
+    std::unique_ptr<spi::impl::ClientResponseHandler> handler_;
+};
+
+// The IO thread allocated the response, so the IO thread should free it:
+// freeing memory on another thread is slow with many allocators.
+TEST_F(response_handler_test, the_io_thread_frees_an_offloaded_response)
+{
+    spi::ClientContext context(*client_);
+    auto& invocation_service = context.get_invocation_service();
+    handler_.reset(new spi::impl::ClientResponseHandler(
+      invocation_service,
+      context.get_logger(),
+      1,
+      false,
+      invocation_service.get_concurrency_detection()));
+    handler_->start();
+    boost::asio::io_context io;
+
+    auto message = std::make_shared<protocol::ClientMessage>(
+      protocol::ClientMessage::RESPONSE_HEADER_LEN, true);
+    // No invocation has it, so the response is dropped
+    message->set_correlation_id(std::numeric_limits<int64_t>::max());
+    message->wrap_for_read();
+    std::weak_ptr<protocol::ClientMessage> response = message;
+    std::vector<std::shared_ptr<protocol::ClientMessage>> messages{ std::move(
+      message) };
+    handler_->enqueue(messages, io);
+
+    ASSERT_TRUE_ALL_THE_TIME(!response.expired(), 1);
+    io.poll();
+    ASSERT_TRUE(response.expired());
 }
 
 } // namespace test
