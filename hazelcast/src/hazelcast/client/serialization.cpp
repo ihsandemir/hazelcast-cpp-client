@@ -381,6 +381,24 @@ object_data_input::object_data_input(
   pimpl::compact_stream_serializer& compact_ser,
   pimpl::DataSerializer& data_ser,
   std::shared_ptr<serialization::global_serializer> global_serializer)
+  : object_data_input(byte_order,
+                      boost::span<const byte>(buffer.data(), buffer.size()),
+                      offset,
+                      portable_ser,
+                      compact_ser,
+                      data_ser,
+                      std::move(global_serializer))
+{
+}
+
+object_data_input::object_data_input(
+  boost::endian::order byte_order,
+  boost::span<const byte> buffer,
+  int offset,
+  pimpl::PortableSerializer& portable_ser,
+  pimpl::compact_stream_serializer& compact_ser,
+  pimpl::DataSerializer& data_ser,
+  std::shared_ptr<serialization::global_serializer> global_serializer)
   : pimpl::data_input<std::vector<byte>>(byte_order, buffer, offset)
   , portable_serializer_(portable_ser)
   , compact_serializer_(compact_ser)

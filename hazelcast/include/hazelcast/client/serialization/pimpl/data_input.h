@@ -24,6 +24,7 @@
 #include <memory>
 #include <stdint.h>
 #include <boost/endian/conversion.hpp>
+#include <boost/core/span.hpp>
 
 namespace hazelcast {
 namespace util {
@@ -41,14 +42,24 @@ class data_input
 {
 public:
     explicit data_input(boost::endian::order byte_order, const Container& buf)
-      : byte_order_(byte_order)
-      , buffer_(buf)
-      , pos_(0)
+      : data_input(byte_order, buf, 0)
     {
     }
 
     data_input(boost::endian::order byte_order,
                const Container& buf,
+               int offset)
+      : data_input(byte_order,
+                   boost::span<const byte>(buf.data(), buf.size()),
+                   offset)
+    {
+    }
+
+    /**
+     * Reads the bytes where they are: they must outlive the input.
+     */
+    data_input(boost::endian::order byte_order,
+               boost::span<const byte> buf,
                int offset)
       : byte_order_(byte_order)
       , buffer_(buf)
@@ -280,7 +291,7 @@ private:
     }
 
     boost::endian::order byte_order_;
-    const Container& buffer_;
+    boost::span<const byte> buffer_;
     int pos_;
 
     void inline check_available(size_t requested_length)

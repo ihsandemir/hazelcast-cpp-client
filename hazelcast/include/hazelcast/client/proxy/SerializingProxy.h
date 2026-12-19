@@ -375,8 +375,7 @@ protected:
         auto& serialization_service = serialization_service_;
         auto decoder =
           [&serialization_service](protocol::ClientMessage& response) {
-              auto value = response.get_first_optional_var_sized_field<
-                serialization::pimpl::data>();
+              auto value = response.get_first_optional_var_sized_bytes();
               return value ? serialization_service.template to_object<T>(*value)
                            : boost::none;
           };

@@ -2442,6 +2442,28 @@ TEST(ClientMessageTest, test_encode_sql_query_id)
     EXPECT_EQ(expected_bytes, actual_bytes);
 }
 
+TEST(ClientMessageTest, reads_the_first_var_sized_field_in_place)
+{
+    std::vector<byte> bytes{ 0, 0, 0, 7, 255, 255, 255, 251, 1, 2, 3, 4 };
+    protocol::ClientMessage msg(protocol::ClientMessage::REQUEST_HEADER_LEN);
+    msg.set(serialization::pimpl::data(bytes), true);
+    msg.wrap_for_read();
+
+    auto field = msg.get_first_optional_var_sized_bytes();
+
+    ASSERT_TRUE(field);
+    EXPECT_EQ(bytes, std::vector<byte>(field->begin(), field->end()));
+}
+
+TEST(ClientMessageTest, reads_a_null_first_var_sized_field_as_none)
+{
+    protocol::ClientMessage msg(protocol::ClientMessage::REQUEST_HEADER_LEN);
+    msg.set(static_cast<const serialization::pimpl::data*>(nullptr), true);
+    msg.wrap_for_read();
+
+    EXPECT_FALSE(msg.get_first_optional_var_sized_bytes());
+}
+
 TEST(ClientMessageTest, test_decode_sql_column_metadata)
 {
     const unsigned char bytes[] = {

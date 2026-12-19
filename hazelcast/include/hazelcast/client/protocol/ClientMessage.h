@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cassert>
+#include <boost/core/span.hpp>
 #include <memory>
 #include <iosfwd>
 #include <string>
@@ -1130,6 +1131,26 @@ public:
         assert(buffer_index_ == 0 && offset_ == 0);
         skip_frame();
         return get_nullable<T>();
+    }
+
+    /**
+     * The bytes of the first var-sized field where they are in the message,
+     * none for a null field. They are valid as long as the message.
+     */
+    boost::optional<boost::span<const byte>>
+    get_first_optional_var_sized_bytes()
+    {
+        assert(buffer_index_ == 0 && offset_ == 0);
+        skip_frame();
+        if (next_frame_is_null_frame()) {
+            rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+            return boost::none;
+        }
+        auto f = reinterpret_cast<frame_header_type*>(
+          rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS));
+        auto size = static_cast<size_t>(static_cast<int32_t>(f->frame_len) -
+                                        SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+        return boost::span<const byte>(rd_ptr(size), size);
     }
     //----- Getter methods end --------------------------
 

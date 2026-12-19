@@ -774,6 +774,19 @@ public:
       std::shared_ptr<serialization::global_serializer> global_serializer);
 
     /**
+     * Internal API. Constructor which reads the bytes where they are: they
+     * must outlive the input.
+     */
+    object_data_input(
+      boost::endian::order byte_order,
+      boost::span<const byte> buffer,
+      int offset,
+      pimpl::PortableSerializer& portable_ser,
+      pimpl::compact_stream_serializer& compact_ser,
+      pimpl::DataSerializer& data_ser,
+      std::shared_ptr<serialization::global_serializer> global_serializer);
+
+    /**
      * @return the object read
      * @throws io if it reaches end of file before finish reading
      */
@@ -1899,23 +1912,54 @@ public:
         std::is_same<T, typed_data>::value),
       boost::optional<T>>::type inline to_object(const data& data)
     {
-        if (is_null_data(data)) {
+        return to_object<T>(boost::span<const byte>(data.to_byte_array()));
+    }
+
+    /**
+     * Reads an object from the bytes of a data without copying them into
+     * one.
+     */
+    template<typename T>
+    typename std::enable_if<
+      !(std::is_same<T, const char*>::value ||
+        std::is_same<T, const char*>::value ||
+        std::is_same<T, typed_data>::value),
+      boost::optional<T>>::type inline to_object(boost::span<const byte> bytes)
+    {
+        // The layout of data: the partition hash, the type id, then the
+        // object. Constant 4 is data::TYPE_OFFSET and 8 is data::DATA_OFFSET.
+        // Windows DLL export does not let usage of static member.
+        if (bytes.size() < 8) {
+            return boost::none;
+        }
+        auto type_id = static_cast<int32_t>(
+          boost::endian::
+            endian_load<boost::uint32_t, 4, boost::endian::order::big>(
+              bytes.data() + 4));
+        if (bytes.size() == 8 &&
+            type_id == static_cast<int32_t>(
+                         serialization_constants::CONSTANT_TYPE_NULL)) {
             return boost::none;
         }
 
-        int32_t typeId = data.get_type();
-
-        // Constant 8 is Data::DATA_OFFSET. Windows DLL export does not
-        // let usage of static member.
         object_data_input objectDataInput(
           serialization_config_.get_byte_order(),
-          data.to_byte_array(),
+          bytes,
           8,
           portable_serializer_,
           compact_serializer_,
           data_serializer_,
           serialization_config_.get_global_serializer());
-        return objectDataInput.read_object<T>(typeId);
+        return objectDataInput.read_object<T>(type_id);
+    }
+
+    template<typename T>
+    typename std::enable_if<
+      std::is_same<T, typed_data>::value,
+      boost::optional<T>>::type inline to_object(boost::span<const byte> bytes)
+    {
+        return to_object<T>(
+          data(std::vector<byte>(bytes.begin(), bytes.end())));
     }
 
     template<typename T>

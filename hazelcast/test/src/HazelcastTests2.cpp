@@ -1350,6 +1350,33 @@ TEST_F(ClientSerializationTest, testDifferentVersions)
     ASSERT_EQ(123, t1->k);
 }
 
+TEST_F(ClientSerializationTest, reads_an_object_from_bytes_it_does_not_own)
+{
+    serialization_config config;
+    serialization::pimpl::SerializationService service(config,
+                                                       get_schema_service());
+    TestNamedPortable portable{ "name", 5 };
+    std::string text("text");
+    int number = 3;
+    auto portable_data = service.to_data(portable);
+    auto text_data = service.to_data(text);
+    auto number_data = service.to_data(number);
+    auto null_data = service.to_data<TestNamedPortable>(nullptr);
+
+    using bytes = boost::span<const byte>;
+    auto read_portable = service.to_object<TestNamedPortable>(
+      bytes(portable_data.to_byte_array()));
+    ASSERT_TRUE(read_portable);
+    EXPECT_EQ(portable, *read_portable);
+    EXPECT_EQ(text,
+              service.to_object<std::string>(bytes(text_data.to_byte_array())));
+    EXPECT_EQ(number,
+              service.to_object<int>(bytes(number_data.to_byte_array())));
+    EXPECT_FALSE(
+      service.to_object<TestNamedPortable>(bytes(null_data.to_byte_array())));
+    EXPECT_FALSE(service.to_object<TestNamedPortable>(bytes()));
+}
+
 TEST_F(ClientSerializationTest, testBasicFunctionality)
 {
     serialization_config serializationConfig;
