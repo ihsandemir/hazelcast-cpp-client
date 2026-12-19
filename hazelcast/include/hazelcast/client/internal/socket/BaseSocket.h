@@ -62,6 +62,7 @@ public:
       , remote_endpoint_(addr)
       , io_(io)
       , socket_strand_(io)
+      , write_strand_(io)
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
       , socket_(io)
@@ -85,6 +86,7 @@ public:
       , remote_endpoint_(addr)
       , io_(io)
       , socket_strand_(io)
+      , write_strand_(io)
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
       , socket_(io, context)
@@ -150,7 +152,7 @@ public:
         if (write_through && write_on_this_thread(connection)) {
             return false;
         }
-        boost::asio::post(socket_strand_, [this, connection]() {
+        boost::asio::post(write_strand(), [this, connection]() {
             flush_write_queue(connection);
         });
         return false;
@@ -288,6 +290,17 @@ protected:
             std::lock_guard<std::mutex> guard(close_mutex_);
             written = send_now(socket_, batch_buffers_, ec);
         }
+        if (!consume(written)) {
+            return false;
+        }
+        clear_batch();
+        connection->last_write_time(std::chrono::steady_clock::now());
+        return stop_writing();
+    }
+
+    // Drops the written bytes from the batch. @return true if all are written
+    bool consume(std::size_t written)
+    {
         std::size_t done = 0;
         while (done < batch_buffers_.size() &&
                written >= batch_buffers_[done].size()) {
@@ -299,9 +312,17 @@ protected:
             batch_buffers_.front() += written;
             return false;
         }
-        clear_batch();
-        connection->last_write_time(std::chrono::steady_clock::now());
-        return stop_writing();
+        return true;
+    }
+
+    // A plain socket is written on a strand of its own, so that the end of a
+    // write does not wait behind the reads queued on the socket strand. A TLS
+    // stream needs all its operations on one strand.
+    boost::asio::io_context::strand& write_strand()
+    {
+        return std::is_same<T, boost::asio::ip::tcp::socket>::value
+                 ? write_strand_
+                 : socket_strand_;
     }
 
     static std::size_t send_now(
@@ -361,16 +382,20 @@ protected:
             }
         }
 
-        boost::asio::async_write(
-          socket_,
+        write_batch(connection);
+    }
+
+    // Called by the writer on the write strand
+    void write_batch(const std::shared_ptr<connection::Connection>& connection)
+    {
+        socket_.async_write_some(
           batch_buffers_,
           boost::asio::bind_executor(
-            socket_strand_,
+            write_strand(),
             [this, connection](const boost::system::error_code& ec,
-                               std::size_t /* bytes_written */) {
-                clear_batch();
-
+                               std::size_t bytes_written) {
                 if (ec) {
+                    clear_batch();
                     connection->close(
                       (boost::format(
                          "Error %1% during batch write on connection %2%") %
@@ -382,6 +407,11 @@ protected:
                     return;
                 }
 
+                if (!consume(bytes_written)) {
+                    write_batch(connection);
+                    return;
+                }
+                clear_batch();
                 connection->last_write_time(std::chrono::steady_clock::now());
 
                 if (!stop_writing()) {
@@ -405,6 +435,7 @@ protected:
     address remote_endpoint_;
     boost::asio::io_context& io_;
     boost::asio::io_context::strand socket_strand_;
+    boost::asio::io_context::strand write_strand_;
     std::chrono::milliseconds connect_timeout_;
     boost::asio::ip::tcp::resolver& resolver_;
     T socket_;
