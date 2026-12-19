@@ -221,7 +221,8 @@ ClientMessage::fill_message_from(util::ByteBuffer& byte_buff,
     auto remaining = byte_buff.remaining();
     if (remaining_bytes_in_frame) {
         size_t bytes_to_read = (std::min)(remaining_bytes_in_frame, remaining);
-        byte_buff.read_bytes(wr_ptr(bytes_to_read), bytes_to_read);
+        append(static_cast<byte*>(byte_buff.ix()), bytes_to_read);
+        byte_buff.safe_increment_position(bytes_to_read);
         remaining_bytes_in_frame -= bytes_to_read;
         if (remaining_bytes_in_frame > 0 || is_final) {
             return;
@@ -241,8 +242,8 @@ ClientMessage::fill_message_from(util::ByteBuffer& byte_buff,
         is_final =
           ClientMessage::is_flag_set(f->flags, ClientMessage::IS_FINAL_FLAG);
         auto actual_bytes_to_read = (std::min)(frame_len, remaining);
-        byte_buff.read_bytes(wr_ptr(frame_len, actual_bytes_to_read),
-                             actual_bytes_to_read);
+        append(read_ptr, actual_bytes_to_read, frame_len);
+        byte_buff.safe_increment_position(actual_bytes_to_read);
         remaining_bytes_in_frame = frame_len - actual_bytes_to_read;
     }
 }

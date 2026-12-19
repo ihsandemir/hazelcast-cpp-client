@@ -298,21 +298,41 @@ public:
     inline byte* wr_ptr(size_t bytes_to_reserve, size_t actual_number_of_bytes)
     {
         assert(bytes_to_reserve >= actual_number_of_bytes);
-        size_t max_available_bytes = 0;
-        auto b = data_buffer_.rbegin();
-        if (b != data_buffer_.rend()) {
-            max_available_bytes = b->capacity() - b->size();
-        }
-        if (max_available_bytes < bytes_to_reserve) {
+        auto& b = buffer_with_room_for(bytes_to_reserve);
+        auto position = b.size();
+        b.insert(b.end(), actual_number_of_bytes, 0);
+        return &b[position];
+    }
+
+    /**
+     * Copies the bytes in, which wr_ptr followed by a copy would do in two
+     * passes: wr_ptr fills the space with zeros first.
+     */
+    inline void append(const byte* bytes,
+                       size_t number_of_bytes,
+                       size_t bytes_to_reserve)
+    {
+        assert(bytes_to_reserve >= number_of_bytes);
+        auto& b = buffer_with_room_for(bytes_to_reserve);
+        b.insert(b.end(), bytes, bytes + number_of_bytes);
+    }
+
+    inline void append(const byte* bytes, size_t number_of_bytes)
+    {
+        append(bytes, number_of_bytes, number_of_bytes);
+    }
+
+    inline std::vector<byte>& buffer_with_room_for(size_t bytes_to_reserve)
+    {
+        if (data_buffer_.empty() ||
+            data_buffer_.back().capacity() - data_buffer_.back().size() <
+              bytes_to_reserve) {
             // add a new buffer enough size to hold the minimum requested bytes
             data_buffer_.emplace_back();
-            b = data_buffer_.rbegin();
-            b->reserve((std::max)(EXPECTED_DATA_BLOCK_SIZE, bytes_to_reserve));
+            data_buffer_.back().reserve(
+              (std::max)(EXPECTED_DATA_BLOCK_SIZE, bytes_to_reserve));
         }
-
-        auto position = b->size();
-        b->insert(b->end(), actual_number_of_bytes, 0);
-        return &(*b)[position];
+        return data_buffer_.back();
     }
 
     inline byte* rd_ptr(size_t requested_bytes)
@@ -801,9 +821,8 @@ public:
         auto data_size =
           static_cast<int32_t>(f->frame_len) - SIZE_OF_FRAME_LENGTH_AND_FLAGS;
         auto mem_ptr = rd_ptr(data_size);
-        std::vector<byte> bytes(data_size);
-        std::memcpy(&bytes[0], mem_ptr, data_size);
-        return serialization::pimpl::data(std::move(bytes));
+        return serialization::pimpl::data(
+          std::vector<byte>(mem_ptr, mem_ptr + data_size));
     }
 
     template<typename T>
@@ -1298,12 +1317,11 @@ public:
         }
         auto& bytes = value.to_byte_array();
         auto frame_length = SIZE_OF_FRAME_LENGTH_AND_FLAGS + bytes.size();
-        auto fp = wr_ptr(frame_length);
-        auto* header = reinterpret_cast<frame_header_type*>(fp);
+        auto* header = reinterpret_cast<frame_header_type*>(
+          wr_ptr(frame_length, SIZE_OF_FRAME_LENGTH_AND_FLAGS));
         header->frame_len = (int32_t)frame_length;
         header->flags = is_final ? IS_FINAL_FLAG : DEFAULT_FLAGS;
-        std::memcpy(
-          fp + SIZE_OF_FRAME_LENGTH_AND_FLAGS, &bytes[0], bytes.size());
+        append(&bytes[0], bytes.size());
 
         const auto& replicated_schemas = value.schemas_will_be_replicated();
 
