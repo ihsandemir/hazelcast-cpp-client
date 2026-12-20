@@ -230,6 +230,16 @@ public:
     static const std::string RESPONSE_THREAD_DYNAMIC_DEFAULT;
 
     /**
+     * Microseconds a response thread waits awake for more responses before it
+     * sleeps. The default is 100. A thread that is awake takes the next
+     * response at once, and the IO thread which hands it over needs no system
+     * call to wake it; the cost is CPU time while the client is busy. With 0 a
+     * response thread sleeps as soon as it has nothing to do.
+     */
+    static const std::string RESPONSE_THREAD_SPIN_MICROS;
+    static const std::string RESPONSE_THREAD_SPIN_MICROS_DEFAULT;
+
+    /**
      * Number of threads which replicate compact schemas to the cluster.
      * <p/>
      * Every task on this pool blocks: replicate_schema_in_cluster() waits on

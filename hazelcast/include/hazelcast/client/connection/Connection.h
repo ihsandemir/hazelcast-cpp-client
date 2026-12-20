@@ -109,13 +109,6 @@ public:
 
     bool is_alive() const;
 
-    /**
-     * One shared instance, so that the invocations sent on this connection do
-     * not have to allocate their own. Available after connect() is called.
-     */
-    const boost::shared_ptr<std::weak_ptr<Connection>>& get_weak_reference()
-      const;
-
     std::chrono::steady_clock::time_point last_read_time() const;
 
     const std::string& get_close_reason() const;
@@ -180,7 +173,6 @@ private:
     // one read go to the response threads together.
     bool offload_responses_ = false;
     std::vector<std::shared_ptr<protocol::ClientMessage>> offloaded_responses_;
-    boost::shared_ptr<std::weak_ptr<Connection>> weak_reference_;
     boost::concurrent_flat_map<
       int64_t,
       std::shared_ptr<spi::EventHandler<protocol::ClientMessage>>>

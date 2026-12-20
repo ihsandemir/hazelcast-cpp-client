@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -53,6 +54,7 @@ public:
                           logger& lg,
                           int thread_count,
                           bool dynamic,
+                          std::chrono::microseconds spin,
                           const util::concurrency_detection& detection);
 
     void start();
@@ -78,6 +80,10 @@ private:
         std::mutex mutex;
         std::condition_variable cv;
         std::vector<ResponseEntry> entries;
+        // Set with entries, so that the thread can watch for them unlocked
+        std::atomic<bool> pending{ false };
+        // Guarded by the mutex: the thread waits on the cv
+        bool sleeping = false;
     };
 
     void run(int thread_index);
@@ -89,6 +95,8 @@ private:
     int thread_count_;
     bool dynamic_;
     const util::concurrency_detection& detection_;
+    // How long a thread waits awake for responses before it sleeps
+    std::chrono::microseconds spin_;
     std::vector<std::unique_ptr<ResponseQueue>> queues_;
     std::vector<std::thread> threads_;
     std::atomic<bool> running_{ false };

@@ -1003,6 +1003,11 @@ const std::string client_properties::RESPONSE_THREAD_DYNAMIC =
   "hazelcast.client.response.thread.dynamic";
 const std::string client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT = "true";
 
+const std::string client_properties::RESPONSE_THREAD_SPIN_MICROS =
+  "hazelcast.client.response.thread.spin.micros";
+const std::string client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT =
+  "100";
+
 const std::string client_properties::SCHEMA_REPLICATION_POOL_SIZE =
   "hazelcast.client.schema.replication.pool.size";
 const std::string client_properties::SCHEMA_REPLICATION_POOL_SIZE_DEFAULT = "3";

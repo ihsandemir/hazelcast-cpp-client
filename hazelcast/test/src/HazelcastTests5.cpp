@@ -4507,12 +4507,13 @@ struct hz_serializer<test::user_deserialized> : custom_serializer
 namespace test {
 
 /**
- * The parameters are the number of response threads and whether they are
- * dynamic. A single IO thread makes every response depend on that thread.
+ * The parameters are the number of response threads, whether they are dynamic
+ * and how long they wait awake before they sleep. A single IO thread makes
+ * every response depend on that thread.
  */
 class map_response_processing_test
   : public ClientTest
-  , public ::testing::WithParamInterface<std::tuple<int, bool>>
+  , public ::testing::WithParamInterface<std::tuple<int, bool, int>>
 {
 protected:
     static void SetUpTestSuite()
@@ -4537,6 +4538,8 @@ protected:
                             std::to_string(std::get<0>(GetParam())));
         config.set_property(client_properties::RESPONSE_THREAD_DYNAMIC,
                             std::get<1>(GetParam()) ? "true" : "false");
+        config.set_property(client_properties::RESPONSE_THREAD_SPIN_MICROS,
+                            std::to_string(std::get<2>(GetParam())));
         client_ = std::unique_ptr<hazelcast_client>(
           new hazelcast_client(new_client(std::move(config)).get()));
         map_ = client_->get_map(get_test_name()).get();
@@ -4805,9 +4808,19 @@ TEST_P(map_response_processing_test, a_dropped_future_frees_its_invocation)
 
 INSTANTIATE_TEST_SUITE_P(response_threads,
                          map_response_processing_test,
-                         ::testing::Values(std::make_tuple(0, true),
-                                           std::make_tuple(2, false),
-                                           std::make_tuple(2, true)));
+                         ::testing::Values(std::make_tuple(0, true, 100),
+                                           std::make_tuple(2, false, 0),
+                                           std::make_tuple(2, false, 100),
+                                           std::make_tuple(2, true, 100)));
+
+TEST_F(ClientTest, a_negative_response_thread_spin_is_rejected)
+{
+    HazelcastServer member{ default_server_factory() };
+    auto config = get_config();
+    config.set_property(client_properties::RESPONSE_THREAD_SPIN_MICROS, "-1");
+    ASSERT_THROW(new_client(std::move(config)).get(),
+                 exception::illegal_argument);
+}
 
 class partition_owner_test : public ClientTest
 {

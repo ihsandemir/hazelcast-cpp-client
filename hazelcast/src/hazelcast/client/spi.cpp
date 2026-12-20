@@ -743,8 +743,16 @@ ClientInvocationServiceImpl::start_response_handler()
     bool dynamic = props.get_boolean(
       client_property(client_properties::RESPONSE_THREAD_DYNAMIC,
                       client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT));
-    response_handler_ = std::make_unique<ClientResponseHandler>(
-      *this, logger_, response_thread_count, dynamic, concurrency_detection_);
+    std::chrono::microseconds spin(props.get_integer(
+      client_property(client_properties::RESPONSE_THREAD_SPIN_MICROS,
+                      client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT)));
+    response_handler_ =
+      std::make_unique<ClientResponseHandler>(*this,
+                                              logger_,
+                                              response_thread_count,
+                                              dynamic,
+                                              spin,
+                                              concurrency_detection_);
     response_handler_->start();
 }
 
@@ -927,8 +935,7 @@ ClientInvocationServiceImpl::notify_connection_closed(
 {
     std::vector<std::pair<int64_t, std::shared_ptr<ClientInvocation>>> to_fail;
     invocations_.cvisit_all([&](const auto& entry) {
-        auto send_conn = entry.second->get_send_connection();
-        if (send_conn && send_conn.get() == connection.get()) {
+        if (entry.second->get_send_connection() == connection.get()) {
             to_fail.push_back(entry);
         }
     });
@@ -1011,16 +1018,21 @@ ClientResponseHandler::ClientResponseHandler(
   logger& lg,
   int thread_count,
   bool dynamic,
+  std::chrono::microseconds spin,
   const util::concurrency_detection& detection)
   : invocation_service_(invocation_service)
   , logger_(lg)
   , thread_count_(thread_count)
   , dynamic_(dynamic)
   , detection_(detection)
+  , spin_(spin)
 {
     util::Preconditions::check_not_negative(
       thread_count_,
       client_properties::RESPONSE_THREAD_COUNT + " must not be negative");
+    util::Preconditions::check_not_negative(
+      static_cast<int>(spin_.count()),
+      client_properties::RESPONSE_THREAD_SPIN_MICROS + " must not be negative");
 }
 
 void
@@ -1074,6 +1086,7 @@ ClientResponseHandler::enqueue(
     for (size_t index = 0; index < queues_.size(); ++index) {
         auto& q = *queues_[index];
         bool queued = false;
+        bool wake = false;
         {
             std::lock_guard<std::mutex> lock(q.mutex);
             for (auto& message : messages) {
@@ -1092,13 +1105,29 @@ ClientResponseHandler::enqueue(
                     queued = true;
                 }
             }
+            if (queued) {
+                q.pending.store(true, std::memory_order_release);
+                wake = q.sleeping;
+            }
         }
-        if (queued) {
+        if (wake) {
             q.cv.notify_one();
         }
     }
     messages.clear();
 }
+
+namespace {
+inline void
+cpu_relax()
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+} // namespace
 
 void
 ClientResponseHandler::run(int thread_index)
@@ -1106,16 +1135,27 @@ ClientResponseHandler::run(int thread_index)
     auto& q = *queues_[thread_index];
     std::vector<ResponseEntry> batch;
     while (true) {
+        // Waits awake for a while first: a sleeping thread costs its waker a
+        // system call and the response the time to wake it.
+        auto spin_until = std::chrono::steady_clock::now() + spin_;
+        while (!q.pending.load(std::memory_order_acquire) &&
+               running_.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() < spin_until) {
+            cpu_relax();
+        }
         {
             std::unique_lock<std::mutex> lock(q.mutex);
+            q.sleeping = true;
             q.cv.wait(lock,
                       [&]() { return !q.entries.empty() || !running_.load(); });
+            q.sleeping = false;
             if (q.entries.empty()) {
                 // Not running and nothing left
                 return;
             }
             // The queue gets back the capacity of the processed batch
             batch.swap(q.entries);
+            q.pending.store(false, std::memory_order_relaxed);
         }
         for (auto& entry : batch) {
             process_response(entry);
@@ -1829,6 +1869,7 @@ ClientInvocation::start_invocation()
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
     auto correlation_id = call_id_sequence_->next();
     client_message_.load()->get()->set_correlation_id(correlation_id);
+    correlation_id_.store(correlation_id);
     invoke_on_selection();
 }
 
@@ -1892,6 +1933,7 @@ ClientInvocation::invoke_urgent()
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.forceNext())
     auto correlation_id = call_id_sequence_->force_next();
     client_message_.load()->get()->set_correlation_id(correlation_id);
+    correlation_id_.store(correlation_id);
     invoke_on_selection();
     return complete_call_id_sequence();
 }
@@ -2016,8 +2058,7 @@ ClientInvocation::set_exception(const std::exception& e,
 {
     invoked_or_exception_set_.store(true);
     try {
-        auto call_id = client_message_.load()->get()->get_correlation_id();
-        invocation_service_.deregister_invocation(call_id);
+        invocation_service_.deregister_invocation(correlation_id_.load());
         deliver(std::move(exception_ptr));
     } catch (boost::promise_already_satisfied& se) {
         if (!event_handler_) {
@@ -2055,8 +2096,7 @@ ClientInvocation::notify_exception(int64_t correlation_id,
 void
 ClientInvocation::erase_invocation() const
 {
-    auto call_id = get_client_message()->get_correlation_id();
-    invocation_service_.deregister_invocation(call_id);
+    invocation_service_.deregister_invocation(correlation_id_.load());
 }
 
 bool
@@ -2119,9 +2159,9 @@ operator<<(std::ostream& os, const ClientInvocation& invocation)
     }
     os << ", objectName = " << invocation.object_name_
        << ", target = " << target.str() << ", sendConnection = ";
-    auto sendConnection = invocation.get_send_connection();
-    if (sendConnection) {
-        os << *sendConnection;
+    if (invocation.get_send_connection()) {
+        os << "Connection{id = " << invocation.send_connection_id_.load()
+           << '}';
     } else {
         os << "nullptr";
     }
@@ -2230,14 +2270,18 @@ ClientInvocation::create(spi::ClientContext& client_context,
       uuid);
 }
 
-std::shared_ptr<connection::Connection>
+namespace {
+// Not a connection: marks an invocation that may be notified but is not sent.
+const char no_connection_marker = 0;
+const auto NO_CONNECTION =
+  reinterpret_cast<const connection::Connection*>(&no_connection_marker);
+} // namespace
+
+const connection::Connection*
 ClientInvocation::get_send_connection() const
 {
-    auto sent_connection = send_connection_.load();
-    if (!sent_connection) {
-        return nullptr;
-    }
-    return sent_connection->lock();
+    auto connection = send_connection_.load();
+    return connection == NO_CONNECTION ? nullptr : connection;
 }
 
 void
@@ -2253,9 +2297,9 @@ void
 ClientInvocation::set_send_connection(
   const std::shared_ptr<connection::Connection>& conn)
 {
-    static const auto no_connection =
-      boost::make_shared<std::weak_ptr<connection::Connection>>();
-    send_connection_.store(conn ? conn->get_weak_reference() : no_connection);
+    send_connection_id_.store(conn ? conn->get_connection_id() : -1,
+                              std::memory_order_relaxed);
+    send_connection_.store(conn ? conn.get() : NO_CONNECTION);
     invoked_or_exception_set_.store(true);
 }
 
@@ -2347,6 +2391,7 @@ ClientInvocation::execute()
     // gets through that takes our slot!
     int64_t callId = call_id_sequence_->force_next();
     client_message_.load()->get()->set_correlation_id(callId);
+    correlation_id_.store(callId);
 
     // we release the old slot
     call_id_sequence_->complete();
@@ -2475,17 +2520,14 @@ ClientInvocation::complete_with_pending_response(bool erase)
 bool
 ClientInvocation::get_permission_to_notify(int64_t response_correlation_id)
 {
-    auto conn = this->send_connection_.load();
+    auto conn = send_connection_.load();
     if (!conn) {
         // invocation is being handled by a second thread.
         // we don't need to take action
         return false;
     }
 
-    int64_t request_correlation_id =
-      client_message_.load()->get()->get_correlation_id();
-
-    if (response_correlation_id != request_correlation_id) {
+    if (response_correlation_id != correlation_id_.load()) {
         // invocation is retried with new correlation id
         // we should not notify
         return false;

@@ -1272,8 +1272,6 @@ Connection::~Connection() = default;
 void
 Connection::connect()
 {
-    weak_reference_ =
-      boost::make_shared<std::weak_ptr<Connection>>(shared_from_this());
     socket_->connect(shared_from_this());
 }
 
@@ -1395,12 +1393,6 @@ int32_t
 Connection::get_connection_id() const
 {
     return connection_id_;
-}
-
-const boost::shared_ptr<std::weak_ptr<Connection>>&
-Connection::get_weak_reference() const
-{
-    return weak_reference_;
 }
 
 bool

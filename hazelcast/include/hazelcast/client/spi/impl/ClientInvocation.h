@@ -133,7 +133,11 @@ public:
 
     void notify_backup();
 
-    std::shared_ptr<connection::Connection> get_send_connection() const;
+    /**
+     * The connection the request was last sent on, to compare with: it may be
+     * closed and must not be used.
+     */
+    const connection::Connection* get_send_connection() const;
 
     void wait_invoked() const;
 
@@ -183,8 +187,18 @@ private:
     std::weak_ptr<connection::Connection> connection_;
     bool bound_to_single_connection_{ false };
     std::atomic_bool invoked_or_exception_set_{ false };
-    boost::atomic_shared_ptr<std::weak_ptr<connection::Connection>>
-      send_connection_;
+    /**
+     * The connection the request was last sent on. A thread may notify the
+     * invocation only if it clears this field, so that only one thread does.
+     * NO_CONNECTION lets a thread notify an invocation not sent yet.
+     */
+    std::atomic<const connection::Connection*> send_connection_{ nullptr };
+    std::atomic<int32_t> send_connection_id_{ -1 };
+    /**
+     * The correlation id of the current request, read without the message,
+     * which a retry replaces.
+     */
+    std::atomic<int64_t> correlation_id_{ 0 };
     std::shared_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
     std::atomic<int64_t> invoke_count_;
     /**
