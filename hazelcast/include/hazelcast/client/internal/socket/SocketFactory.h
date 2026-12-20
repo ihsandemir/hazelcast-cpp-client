@@ -54,6 +54,7 @@ public:
       const address& address,
       std::chrono::milliseconds& connect_timeout_in_millis,
       boost::asio::io_context& io,
+      boost::asio::io_context& output_io,
       boost::asio::ip::tcp::resolver& resolver);
 
 private:

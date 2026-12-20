@@ -57,12 +57,13 @@ public:
                const address& addr,
                client::config::socket_options& socket_options,
                boost::asio::io_context& io,
+               boost::asio::io_context& output_io,
                std::chrono::milliseconds& connect_timeout_in_millis)
       : socket_options_(socket_options)
       , remote_endpoint_(addr)
       , io_(io)
       , socket_strand_(io)
-      , write_strand_(io)
+      , write_strand_(output_io)
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
       , socket_(io)
@@ -315,9 +316,9 @@ protected:
         return true;
     }
 
-    // A plain socket is written on a strand of its own, so that the end of a
-    // write does not wait behind the reads queued on the socket strand. A TLS
-    // stream needs all its operations on one strand.
+    // A plain socket is written on a strand of its own, on another thread than
+    // the one that reads it. A TLS stream needs all its operations on one
+    // strand.
     boost::asio::io_context::strand& write_strand()
     {
         return std::is_same<T, boost::asio::ip::tcp::socket>::value
@@ -388,6 +389,10 @@ protected:
     // Called by the writer on the write strand
     void write_batch(const std::shared_ptr<connection::Connection>& connection)
     {
+        if (std::is_same<T, boost::asio::ip::tcp::socket>::value) {
+            write_now(connection);
+            return;
+        }
         socket_.async_write_some(
           batch_buffers_,
           boost::asio::bind_executor(
@@ -395,15 +400,7 @@ protected:
             [this, connection](const boost::system::error_code& ec,
                                std::size_t bytes_written) {
                 if (ec) {
-                    clear_batch();
-                    connection->close(
-                      (boost::format(
-                         "Error %1% during batch write on connection %2%") %
-                       ec % *connection)
-                        .str());
-                    do {
-                        delete_queued_entries();
-                    } while (!stop_writing());
+                    fail_write(connection, ec);
                     return;
                 }
 
@@ -418,6 +415,62 @@ protected:
                     flush_write_queue(connection);
                 }
             }));
+    }
+
+    // Writes a plain socket on the write strand without waiting: the socket is
+    // non-blocking, and the strand waits for it only when it is full.
+    void write_now(const std::shared_ptr<connection::Connection>& connection)
+    {
+        boost::system::error_code ec;
+        std::size_t written = 0;
+        bool done = false;
+        {
+            std::lock_guard<std::mutex> guard(close_mutex_);
+            written = send_now(socket_, batch_buffers_, ec);
+            if (!ec || ec == boost::asio::error::would_block) {
+                done = consume(written);
+                if (!done) {
+                    // Under the lock, so that a close does not run meanwhile
+                    socket_.lowest_layer().async_wait(
+                      boost::asio::socket_base::wait_write,
+                      boost::asio::bind_executor(
+                        write_strand(),
+                        [this, connection](const boost::system::error_code& e) {
+                            if (e) {
+                                fail_write(connection, e);
+                                return;
+                            }
+                            write_now(connection);
+                        }));
+                    return;
+                }
+            }
+        }
+        if (!done) {
+            fail_write(connection, ec);
+            return;
+        }
+        clear_batch();
+        connection->last_write_time(std::chrono::steady_clock::now());
+        if (!stop_writing()) {
+            // Posted, so that other sockets of the thread get their turn
+            boost::asio::post(write_strand(), [this, connection]() {
+                flush_write_queue(connection);
+            });
+        }
+    }
+
+    void fail_write(const std::shared_ptr<connection::Connection>& connection,
+                    const boost::system::error_code& ec)
+    {
+        clear_batch();
+        connection->close(
+          (boost::format("Error %1% during batch write on connection %2%") %
+           ec % *connection)
+            .str());
+        do {
+            delete_queued_entries();
+        } while (!stop_writing());
     }
 
     // The invocations of the entries are notified by the connection

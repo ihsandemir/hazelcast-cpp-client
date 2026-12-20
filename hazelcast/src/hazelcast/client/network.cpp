@@ -129,7 +129,10 @@ ClientConnectionManagerImpl::start()
 
     socket_interceptor_ = client_.get_client_config().get_socket_interceptor();
 
-    for (int i = 0; i < io_thread_count; ++i) {
+    // The second half of the contexts runs the writes, as the output threads of
+    // the Java client do: a busy connection reads on one thread and writes on
+    // another.
+    for (int i = 0; i < 2 * io_thread_count; ++i) {
         auto ctx =
           std::unique_ptr<boost::asio::io_context>(new boost::asio::io_context);
         io_guards_.push_back(std::unique_ptr<boost::asio::executor_work_guard<
@@ -1093,7 +1096,8 @@ ClientConnectionManagerImpl::connect(const address& addr)
            info,
            boost::str(boost::format("Trying to connect to %1%.") % addr));
 
-    auto idx = next_io_index_.fetch_add(1) % io_contexts_.size();
+    auto io_count = io_contexts_.size() / 2;
+    auto idx = next_io_index_.fetch_add(1) % io_count;
     auto connection = std::make_shared<Connection>(
       addr,
       client_,
@@ -1103,6 +1107,7 @@ ClientConnectionManagerImpl::connect(const address& addr)
       client_.get_invocation_service().get_response_handler(),
       connection_timeout_millis_,
       *io_contexts_[idx],
+      *io_contexts_[io_count + idx],
       *io_resolvers_[idx]);
     connection->connect();
 
@@ -1246,6 +1251,7 @@ Connection::Connection(
   spi::impl::ClientResponseHandler& response_handler,
   std::chrono::milliseconds& connect_timeout_in_millis,
   boost::asio::io_context& io,
+  boost::asio::io_context& output_io,
   boost::asio::ip::tcp::resolver& resolver)
   : read_handler(*this,
                  client_context.get_client_config()
@@ -1263,8 +1269,8 @@ Connection::Connection(
   , response_handler_(response_handler)
 {
     (void)client_connection_manager;
-    socket_ =
-      socket_factory.create(address, connect_timeout_in_millis, io, resolver);
+    socket_ = socket_factory.create(
+      address, connect_timeout_in_millis, io, output_io, resolver);
 }
 
 Connection::~Connection() = default;
@@ -1862,6 +1868,7 @@ std::unique_ptr<hazelcast::client::socket>
 SocketFactory::create(const address& address,
                       std::chrono::milliseconds& connect_timeout_in_millis,
                       boost::asio::io_context& io,
+                      boost::asio::io_context& output_io,
                       boost::asio::ip::tcp::resolver& resolver)
 {
 #ifdef HZ_BUILD_WITH_SSL
@@ -1880,6 +1887,7 @@ SocketFactory::create(const address& address,
 
     return std::unique_ptr<hazelcast::client::socket>(
       new internal::socket::TcpSocket(io,
+                                      output_io,
                                       address,
                                       client_context_.get_client_config()
                                         .get_network_config()
@@ -1945,6 +1953,7 @@ operator<<(std::ostream& out, const SSLSocket::CipherInfo& info)
 #endif // HZ_BUILD_WITH_SSL
 
 TcpSocket::TcpSocket(boost::asio::io_context& io,
+                     boost::asio::io_context& output_io,
                      const address& address,
                      client::config::socket_options& socket_options,
                      std::chrono::milliseconds& connect_timeout_in_millis,
@@ -1953,6 +1962,7 @@ TcpSocket::TcpSocket(boost::asio::io_context& io,
                                              address,
                                              socket_options,
                                              io,
+                                             output_io,
                                              connect_timeout_in_millis)
 {
 }
