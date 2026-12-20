@@ -21,6 +21,19 @@
 
 #include "hazelcast/client/protocol/ClientMessage.h"
 
+// GCC defines __SANITIZE_THREAD__ under -fsanitize=thread, Clang reports the
+// feature instead
+#if defined(__SANITIZE_THREAD__)
+#define HZ_THREAD_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define HZ_THREAD_SANITIZER 1
+#endif
+#endif
+#ifndef HZ_THREAD_SANITIZER
+#define HZ_THREAD_SANITIZER 0
+#endif
+
 namespace hazelcast {
 namespace util {
 class ByteBuffer;
@@ -111,7 +124,14 @@ private:
             if (oldest.use_count() == 1) {
                 // The last other holder released it, maybe on another thread:
                 // its use of the message happens before this reuse.
+#if HZ_THREAD_SANITIZER
+                // The sanitizer does not see fences. Taking and dropping a
+                // reference reads the released count with an acquire, which
+                // it does see; it costs two atomic operations per response.
+                std::shared_ptr<ClientMessage>(oldest).reset();
+#else
                 std::atomic_thread_fence(std::memory_order_acquire);
+#endif
                 oldest->clear();
                 return oldest;
             }
