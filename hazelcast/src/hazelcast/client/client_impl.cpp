@@ -997,7 +997,7 @@ const std::string client_properties::IO_THREAD_COUNT_DEFAULT = "3";
 
 const std::string client_properties::RESPONSE_THREAD_COUNT =
   "hazelcast.client.response.thread.count";
-const std::string client_properties::RESPONSE_THREAD_COUNT_DEFAULT = "2";
+const std::string client_properties::RESPONSE_THREAD_COUNT_DEFAULT = "4";
 
 const std::string client_properties::RESPONSE_THREAD_DYNAMIC =
   "hazelcast.client.response.thread.dynamic";
