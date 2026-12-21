@@ -1551,27 +1551,46 @@ TEST_F(HeartbeatTest, testPing)
     hz.shutdown().get();
 }
 
-// The heartbeat timer, the statistics timer and the timer that connects to the
-// other members are armed again by their own handlers on the client's thread
-// pools, while the thread that runs shutdown() cancels them. Before the timers
-// were guarded this was a data race on each of them.
+// The heartbeat timer and the timer that connects to the other members are
+// armed again by their own handlers on the client's thread pools, while the
+// thread that runs shutdown() cancels them. Before the timers were guarded
+// this was a data race on each of them.
 //
 // The test has no assertion on the race: it can fail only in a build with
 // ThreadSanitizer (-fsanitize=thread), which reports the race and makes the
 // process exit with an error. No CI job builds with ThreadSanitizer.
+//
+// Statistics stay off: their shutdown comes first and takes the mutex of the
+// execution service, which orders the accesses to the heartbeat timer for
+// ThreadSanitizer and hides a race on it.
 TEST_F(HeartbeatTest, shutdown_while_the_timers_fire)
 {
     HazelcastServerFactory f("hazelcast/test/resources/short-heartbeat.xml");
     HazelcastServer instance(f);
     client_config config = get_config();
     config.set_cluster_name("short-heartbeat-cluster")
-      .set_property("hazelcast_client_heartbeat_interval", "1")
-      .set_property(client_properties::STATISTICS_ENABLED, "true")
+      .set_property("hazelcast_client_heartbeat_interval", "1");
+    hazelcast_client hz{ hazelcast::new_client(std::move(config)).get() };
+
+    // the timer that connects to the members fires every second: its handler
+    // has armed it again at least once
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+
+    // a shutdown that hangs is reported before the destructor waits for it
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(120)));
+}
+
+// The same for the statistics timer, and as well only with ThreadSanitizer.
+TEST_F(HeartbeatTest, shutdown_while_the_statistics_timer_fires)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    config.set_property(client_properties::STATISTICS_ENABLED, "true")
       .set_property(client_properties::STATISTICS_PERIOD_SECONDS, "1");
     hazelcast_client hz{ hazelcast::new_client(std::move(config)).get() };
 
-    // the statistics timer and the timer that connects to the members fire
-    // every second: both handlers have armed their timer again at least once
+    // the handler has armed the timer again at least once
     std::this_thread::sleep_for(std::chrono::milliseconds(2100));
 
     ASSERT_EQ(boost::future_status::ready,
