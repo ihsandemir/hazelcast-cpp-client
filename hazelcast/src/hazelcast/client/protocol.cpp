@@ -39,6 +39,7 @@ namespace protocol {
 const std::string ClientTypes::CPP = "CPP";
 
 constexpr size_t ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
+constexpr size_t ClientMessage::REQUEST_HEADER_LEN;
 
 const ClientMessage::frame_header_type ClientMessage::NULL_FRAME{
     ClientMessage::SIZE_OF_FRAME_LENGTH_AND_FLAGS,
