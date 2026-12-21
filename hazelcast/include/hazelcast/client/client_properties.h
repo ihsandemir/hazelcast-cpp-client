@@ -233,8 +233,10 @@ public:
      * Microseconds a response thread waits awake for more responses before it
      * sleeps. The default is 100. A thread that is awake takes the next
      * response at once, and the IO thread which hands it over needs no system
-     * call to wake it; the cost is CPU time while the client is busy. With 0 a
-     * response thread sleeps as soon as it has nothing to do.
+     * call to wake it. A thread waits awake only while its responses come, on
+     * average, less than a fifth of this time apart, so that the wait costs
+     * no more CPU time than sleeping and waking would; a client with little
+     * to do sleeps at once. With 0 a response thread never waits awake.
      */
     static const std::string RESPONSE_THREAD_SPIN_MICROS;
     static const std::string RESPONSE_THREAD_SPIN_MICROS_DEFAULT;

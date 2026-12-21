@@ -1173,6 +1173,10 @@ cpu_relax()
     asm volatile("yield");
 #endif
 }
+
+// A response thread waits awake only if its responses come, on average,
+// closer together than the wait divided by this
+constexpr int SPINS_PER_GAP = 5;
 } // namespace
 
 void
@@ -1180,14 +1184,25 @@ ClientResponseHandler::run(int thread_index)
 {
     auto& q = *queues_[thread_index];
     std::vector<ResponseEntry> batch;
+    // Whether the responses of this thread came close together lately, found
+    // from the number of them over a few milliseconds
+    const std::chrono::nanoseconds window = std::chrono::milliseconds(4);
+    bool close_together = false;
+    int64_t taken = 0;
+    auto window_start = std::chrono::steady_clock::now();
     while (true) {
-        // Waits awake for a while first: a sleeping thread costs its waker a
-        // system call and the response the time to wake it.
-        auto spin_until = std::chrono::steady_clock::now() + spin_;
-        while (!q.pending.load(std::memory_order_acquire) &&
-               running_.load(std::memory_order_relaxed) &&
-               std::chrono::steady_clock::now() < spin_until) {
-            cpu_relax();
+        // Waits awake first, but only while the responses come close
+        // together. A sleeping thread costs its waker a system call and the
+        // response the time to wake it, which is then more than the wait
+        // costs. When the responses come far apart the wait would only use
+        // CPU time.
+        if (close_together) {
+            auto spin_until = std::chrono::steady_clock::now() + spin_;
+            while (!q.pending.load(std::memory_order_acquire) &&
+                   running_.load(std::memory_order_relaxed) &&
+                   std::chrono::steady_clock::now() < spin_until) {
+                cpu_relax();
+            }
         }
         {
             std::unique_lock<std::mutex> lock(q.mutex);
@@ -1202,6 +1217,14 @@ ClientResponseHandler::run(int thread_index)
             // The queue gets back the capacity of the processed batch
             batch.swap(q.entries);
             q.pending.store(false, std::memory_order_relaxed);
+        }
+        taken += static_cast<int64_t>(batch.size());
+        auto now = std::chrono::steady_clock::now();
+        auto elapsed = now - window_start;
+        if (elapsed >= window) {
+            close_together = elapsed < taken * (spin_ / SPINS_PER_GAP);
+            taken = 0;
+            window_start = now;
         }
         for (auto& entry : batch) {
             process_response(entry);
