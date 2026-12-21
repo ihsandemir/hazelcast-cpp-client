@@ -72,15 +72,17 @@ public:
     }
 
     /**
-     * Cancels a timer returned by schedule() or schedule_with_repetition().
-     * Use it instead of the timer's own cancel(): a repeating timer is armed
-     * again on the thread pool, and a timer is not safe to use from two
-     * threads at once.
+     * Cancels a timer returned by schedule() or schedule_with_repetition(): a
+     * pending wait is cancelled, and a handler that is running does not arm
+     * the timer again. Use it instead of the timer's own cancel(): a repeating
+     * timer is armed again on the thread pool, and a timer is not safe to use
+     * from two threads at once.
      */
     void cancel(const std::shared_ptr<boost::asio::steady_timer>& timer)
     {
         std::lock_guard<std::mutex> guard(timers_mutex_);
-        timer->cancel();
+        // setting the expiry cancels the pending wait as cancel() does
+        timer->expires_at(cancelled_expiry());
     }
 
     static void shutdown_thread_pool(hazelcast::util::hz_thread_pool* pool);
@@ -97,6 +99,13 @@ private:
     int32_t user_pool_size_;
     // guards arming a repeating timer again against cancel()
     std::mutex timers_mutex_;
+
+    // the expiry cancel() leaves on a timer: its handler, which may be
+    // running, reads it and does not arm the timer again
+    static boost::asio::steady_timer::time_point cancelled_expiry()
+    {
+        return (boost::asio::steady_timer::time_point::max)();
+    }
 
     template<typename CompletionToken>
     std::shared_ptr<boost::asio::steady_timer>
@@ -125,7 +134,8 @@ private:
 
             if (period.count()) {
                 std::lock_guard<std::mutex> guard(timers_mutex_);
-                if (lifecycle_service_.is_running()) {
+                if (lifecycle_service_.is_running() &&
+                    timer->expiry() != cancelled_expiry()) {
                     schedule_with_repetition_internal(
                       token, std::chrono::seconds(-1), period, timer);
                 }

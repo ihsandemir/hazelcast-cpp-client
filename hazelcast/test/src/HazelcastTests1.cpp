@@ -1569,6 +1569,41 @@ TEST_F(HeartbeatTest, shutdown_while_the_timers_fire)
 
     hz.shutdown().get();
 }
+
+class ClientExecutionServiceTest : public ClientTest
+{};
+
+// cancel() finds no pending wait while the handler of a repeating timer runs.
+// The handler must still not arm the timer again, although the client is
+// running.
+TEST_F(ClientExecutionServiceTest, cancel_while_the_handler_runs)
+{
+    HazelcastServer instance(default_server_factory());
+    std::atomic<int> runs{ 0 };
+    boost::latch in_handler{ 1 };
+    boost::latch cancelled{ 1 };
+    // declared after what the handler uses, so that the client and its thread
+    // pools are gone first
+    hazelcast_client hz{ new_client(get_config()).get() };
+    auto& execution_service =
+      spi::ClientContext(hz).get_client_execution_service();
+
+    auto timer = execution_service.schedule_with_repetition(
+      [&]() {
+          if (++runs == 1) {
+              in_handler.count_down();
+              cancelled.wait();
+          }
+      },
+      std::chrono::milliseconds(1),
+      std::chrono::milliseconds(1));
+
+    ASSERT_OPEN_EVENTUALLY(in_handler);
+    execution_service.cancel(timer);
+    cancelled.count_down();
+
+    ASSERT_EQ_ALL_THE_TIME(1, runs.load(), 1);
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast
