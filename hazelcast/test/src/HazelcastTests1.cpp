@@ -1600,7 +1600,7 @@ TEST_F(ClientExecutionServiceTest, cancel_while_the_handler_runs)
       [&]() {
           if (++runs == 1) {
               in_handler.count_down();
-              cancelled.wait();
+              cancelled.wait_for(boost::chrono::seconds(120));
           }
       },
       std::chrono::milliseconds(1),
@@ -1611,6 +1611,24 @@ TEST_F(ClientExecutionServiceTest, cancel_while_the_handler_runs)
     cancelled.count_down();
 
     ASSERT_EQ_ALL_THE_TIME(1, runs.load(), 1);
+}
+
+// cancel() cancels the pending wait of a timer whose handler is not running:
+// the timer's own cancel() finds none left, and the handler never ran.
+TEST_F(ClientExecutionServiceTest, cancel_while_the_timer_waits)
+{
+    HazelcastServer instance(default_server_factory());
+    std::atomic<int> runs{ 0 };
+    hazelcast_client hz{ new_client(get_config()).get() };
+    auto& execution_service =
+      spi::ClientContext(hz).get_client_execution_service();
+
+    auto timer = execution_service.schedule_with_repetition(
+      [&]() { ++runs; }, std::chrono::hours(1), std::chrono::hours(1));
+    execution_service.cancel(timer);
+
+    ASSERT_EQ(0U, timer->cancel());
+    ASSERT_EQ(0, runs.load());
 }
 } // namespace test
 } // namespace client

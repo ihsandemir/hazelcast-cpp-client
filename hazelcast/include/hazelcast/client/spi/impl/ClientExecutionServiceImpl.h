@@ -74,9 +74,10 @@ public:
     /**
      * Cancels a timer returned by schedule() or schedule_with_repetition(): a
      * pending wait is cancelled, and a handler that is running does not arm
-     * the timer again. Use it instead of the timer's own cancel(): a repeating
-     * timer is armed again on the thread pool, and a timer is not safe to use
-     * from two threads at once.
+     * the timer again. A task whose wait has already expired may still run
+     * once after the cancel. Use it instead of the timer's own cancel(): a
+     * repeating timer is armed again on the thread pool, and a timer is not
+     * safe to use from two threads at once.
      */
     void cancel(const std::shared_ptr<boost::asio::steady_timer>& timer)
     {
