@@ -21,6 +21,7 @@
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/client/entry_view.h"
+#include "hazelcast/client/spi/impl/invocation_anchor.h"
 #include "hazelcast/client/spi/impl/invocation_result.h"
 
 namespace hazelcast {
@@ -382,7 +383,7 @@ protected:
         auto result = std::make_shared<
           spi::impl::decoded_invocation_result<boost::optional<T>,
                                                decltype(decoder)>>(
-          std::move(decoder), lifetime_guard_);
+          std::move(decoder), invocation_anchors_->guard_of_this_thread());
         auto future = result->get_future();
         invoke_on_key_owner(request, key, std::move(result));
         return future;
@@ -425,7 +426,8 @@ protected:
     spi::impl::ClientPartitionServiceImpl& partition_service_;
     std::string object_name_;
     spi::ClientContext& client_context_;
-    std::shared_ptr<util::lifetime_guard> lifetime_guard_;
+    // The proxy may be used after the client is destroyed
+    std::shared_ptr<spi::impl::invocation_anchors> invocation_anchors_;
 
 private:
     template<typename T>

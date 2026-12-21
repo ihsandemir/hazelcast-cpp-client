@@ -267,11 +267,54 @@ ClientContext::get_call_id_sequence() const
     return hazelcast_client_.call_id_sequence_;
 }
 
-const std::shared_ptr<util::lifetime_guard>&
+std::shared_ptr<util::lifetime_guard>
 ClientContext::get_lifetime_guard() const
 {
-    return hazelcast_client_.lifetime_guard_;
+    return hazelcast_client_.invocation_anchors_->guard_of_this_thread();
 }
+
+const std::shared_ptr<impl::invocation_anchors>&
+ClientContext::get_invocation_anchors() const
+{
+    return hazelcast_client_.invocation_anchors_;
+}
+
+namespace impl {
+constexpr std::size_t invocation_anchors::STRIPES;
+
+invocation_anchors::invocation_anchors(
+  const std::shared_ptr<ClientExecutionServiceImpl>& execution_service,
+  const std::shared_ptr<sequence::CallIdSequence>& call_id_sequence)
+{
+    for (auto& stripe : stripes_) {
+        stripe = std::make_shared<invocation_anchor>(execution_service,
+                                                     call_id_sequence);
+    }
+}
+
+const std::shared_ptr<invocation_anchor>&
+invocation_anchors::of_this_thread() const
+{
+    static std::atomic<std::size_t> next_stripe{ 0 };
+    thread_local const std::size_t stripe = next_stripe.fetch_add(1) % STRIPES;
+    return stripes_[stripe];
+}
+
+std::shared_ptr<util::lifetime_guard>
+invocation_anchors::guard_of_this_thread() const
+{
+    const auto& anchor = of_this_thread();
+    return std::shared_ptr<util::lifetime_guard>(anchor, &anchor->guard);
+}
+
+void
+invocation_anchors::close_guards()
+{
+    for (auto& stripe : stripes_) {
+        stripe->guard.close();
+    }
+}
+} // namespace impl
 
 const protocol::ClientExceptionFactory&
 ClientContext::get_client_exception_factory() const
@@ -1787,10 +1830,8 @@ ClientInvocation::ClientInvocation(
   : logger_(client_context.get_logger())
   , lifecycle_service_(client_context.get_lifecycle_service())
   , invocation_service_(client_context.get_invocation_service())
-  , execution_service_(
-      client_context.get_client_execution_service().shared_from_this())
+  , anchor_(client_context.get_invocation_anchors()->of_this_thread())
   , schema_service_(client_context.get_schema_service())
-  , call_id_sequence_(client_context.get_call_id_sequence())
   , uuid_(uuid)
   , partition_id_(partition)
   , start_time_(std::chrono::steady_clock::now())
@@ -1877,7 +1918,7 @@ ClientInvocation::start_invocation(
   const std::shared_ptr<ClientInvocation>& self)
 {
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
-    auto correlation_id = call_id_sequence_->next();
+    auto correlation_id = anchor_->call_id_sequence->next();
     client_message_.load()->get()->set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
     invoke_on_selection(self);
@@ -1892,12 +1933,12 @@ ClientInvocation::deliver_to_result(F set)
     }
     // The slot has to be free before the user can see the outcome and start the
     // next invocation.
-    call_id_sequence_->complete();
+    anchor_->call_id_sequence->complete();
 
     if (set(false)) {
         return;
     }
-    auto& user_executor = execution_service_->get_user_executor();
+    auto& user_executor = anchor_->execution_service->get_user_executor();
     if (user_executor.closed()) {
         set(true);
     } else {
@@ -1941,7 +1982,7 @@ ClientInvocation::invoke_urgent()
     urgent_ = true;
 
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.forceNext())
-    auto correlation_id = call_id_sequence_->force_next();
+    auto correlation_id = anchor_->call_id_sequence->force_next();
     client_message_.load()->get()->set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
     invoke_on_selection();
@@ -1955,7 +1996,8 @@ ClientInvocation::replicate_schemas(
     std::weak_ptr<ClientInvocation> self = shared_from_this();
 
     return boost::async(
-      execution_service_->get_schema_replication_executor(), [self, schemas]() {
+      anchor_->execution_service->get_schema_replication_executor(),
+      [self, schemas]() {
           auto invocation = self.lock();
 
           if (!invocation)
@@ -2404,16 +2446,16 @@ ClientInvocation::execute()
     // old invocation slot immediately after It is important that we first
     // 'force' taking a new slot; otherwise it could be that a sneaky invocation
     // gets through that takes our slot!
-    int64_t callId = call_id_sequence_->force_next();
+    int64_t callId = anchor_->call_id_sequence->force_next();
     client_message_.load()->get()->set_correlation_id(callId);
     correlation_id_.store(callId);
 
     // we release the old slot
-    call_id_sequence_->complete();
+    anchor_->call_id_sequence->complete();
 
     if (invoke_count_ < MAX_FAST_INVOCATION_COUNT) {
         // fast retry for the first few invocations
-        execution_service_->execute(command);
+        anchor_->execution_service->execute(command);
     } else {
         // progressive retry delay
         int64_t delayMillis = util::min<int64_t>(
@@ -2421,7 +2463,7 @@ ClientInvocation::execute()
             << (invoke_count_ - MAX_FAST_INVOCATION_COUNT),
           std::chrono::duration_cast<std::chrono::milliseconds>(retry_pause_)
             .count());
-        retry_timer_ = execution_service_->schedule(
+        retry_timer_ = anchor_->execution_service->schedule(
           command, std::chrono::milliseconds(delayMillis));
     }
 }
@@ -2678,9 +2720,9 @@ ClientInvocation::notify_exception_with_owned_permission(
 boost::future<protocol::ClientMessage>
 ClientInvocation::complete_call_id_sequence()
 {
-    auto id_seq = call_id_sequence_;
+    auto id_seq = anchor_->call_id_sequence;
     auto self = shared_from_this();
-    auto& user_executor = execution_service_->get_user_executor();
+    auto& user_executor = anchor_->execution_service->get_user_executor();
     if (user_executor.closed()) {
         return get_promise().get_future().then(
           boost::launch::sync,

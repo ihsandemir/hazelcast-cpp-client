@@ -83,6 +83,7 @@ class ClientExecutionServiceImpl;
 class ClientInvocationServiceImpl;
 class ClientPartitionServiceImpl;
 class ClientClusterServiceImpl;
+class invocation_anchors;
 
 namespace sequence {
 class CallIdSequence;
@@ -129,7 +130,10 @@ public:
       const;
 
     /// Closed before the services of the client are destroyed
-    const std::shared_ptr<util::lifetime_guard>& get_lifetime_guard() const;
+    std::shared_ptr<util::lifetime_guard> get_lifetime_guard() const;
+
+    const std::shared_ptr<impl::invocation_anchors>& get_invocation_anchors()
+      const;
 
     const protocol::ClientExceptionFactory& get_client_exception_factory()
       const;

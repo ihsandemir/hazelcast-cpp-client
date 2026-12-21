@@ -1522,7 +1522,7 @@ SerializingProxy::SerializingProxy(spi::ClientContext& context,
   , partition_service_(context.get_partition_service())
   , object_name_(object_name)
   , client_context_(context)
-  , lifetime_guard_(context.get_lifetime_guard())
+  , invocation_anchors_(context.get_invocation_anchors())
 {
 }
 

@@ -210,6 +210,8 @@ hazelcast_client_instance_impl::hazelcast_client_instance_impl(
         isBackPressureEnabled,
         maxAllowedConcurrentInvocations,
         backofftimeoutMs);
+    invocation_anchors_ = std::make_shared<spi::impl::invocation_anchors>(
+      execution_service_, call_id_sequence_);
 
     auto address_provider = create_address_provider();
 
@@ -239,7 +241,7 @@ hazelcast_client_instance_impl::hazelcast_client_instance_impl(
 hazelcast_client_instance_impl::~hazelcast_client_instance_impl()
 {
     shutdown();
-    lifetime_guard_->close();
+    invocation_anchors_->close_guards();
 }
 
 void

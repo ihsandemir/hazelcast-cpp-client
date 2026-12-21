@@ -32,7 +32,7 @@
 #include "hazelcast/cp/cp_impl.h"
 #include "hazelcast/client/sql/sql_service.h"
 #include "hazelcast/client/serialization/pimpl/compact/compact.h"
-#include "hazelcast/util/lifetime_guard.h"
+#include "hazelcast/client/spi/impl/invocation_anchor.h"
 
 namespace hazelcast {
 class logger;
@@ -234,9 +234,8 @@ private:
     spi::lifecycle_service lifecycle_service_;
     spi::ProxyManager proxy_manager_;
     std::shared_ptr<spi::impl::sequence::CallIdSequence> call_id_sequence_;
-    // A future of the user may decode its value after the client is destroyed
-    std::shared_ptr<util::lifetime_guard> lifetime_guard_ =
-      std::make_shared<util::lifetime_guard>();
+    // What the invocations and the futures of the user keep alive
+    std::shared_ptr<spi::impl::invocation_anchors> invocation_anchors_;
     std::unique_ptr<statistics::Statistics> statistics_;
     protocol::ClientExceptionFactory exception_factory_;
     std::string instance_name_;

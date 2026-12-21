@@ -30,6 +30,7 @@
 #include "hazelcast/client/exception/protocol_exceptions.h"
 
 #include "hazelcast/client/spi/EventHandler.h"
+#include "hazelcast/client/spi/impl/invocation_anchor.h"
 #include "hazelcast/client/protocol/ClientMessage.h"
 
 #include "hazelcast/client/serialization/pimpl/compact/default_schema_service.h"
@@ -177,11 +178,11 @@ private:
     logger& logger_;
     lifecycle_service& lifecycle_service_;
     ClientInvocationServiceImpl& invocation_service_;
-    std::shared_ptr<ClientExecutionServiceImpl> execution_service_;
+    // Keeps the execution service and the call id sequence alive
+    std::shared_ptr<invocation_anchor> anchor_;
     serialization::pimpl::default_schema_service& schema_service_;
     boost::atomic_shared_ptr<std::shared_ptr<protocol::ClientMessage>>
       client_message_;
-    std::shared_ptr<sequence::CallIdSequence> call_id_sequence_;
     boost::uuids::uuid uuid_;
     int partition_id_;
     std::chrono::steady_clock::time_point start_time_;
