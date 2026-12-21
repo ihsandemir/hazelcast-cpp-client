@@ -4314,6 +4314,39 @@ TEST_F(client_invocation_test,
     client.shutdown().get();
 }
 
+// Requests are written by whichever thread becomes the writer of the
+// connection: the caller, or the output thread. The member applies the puts to
+// a key in the order they arrive, so the last value proves the order held.
+TEST_F(client_invocation_test, concurrent_async_puts_keep_their_order)
+{
+    auto client = new_client(get_config()).get();
+    auto map = client.get_map(random_map_name()).get();
+    constexpr int threads = 8;
+    constexpr int puts = 2000;
+    std::vector<std::thread> writers;
+    for (int t = 0; t < threads; ++t) {
+        writers.emplace_back([&map, t]() {
+            std::vector<boost::future<boost::optional<int>>> results;
+            results.reserve(puts);
+            for (int i = 0; i < puts; ++i) {
+                results.push_back(map->put<int, int>(t, i));
+            }
+            for (auto& r : results) {
+                r.get();
+            }
+        });
+    }
+    for (auto& w : writers) {
+        w.join();
+    }
+    for (int t = 0; t < threads; ++t) {
+        auto value = map->get<int, int>(t).get();
+        ASSERT_TRUE(value.has_value());
+        ASSERT_EQ(puts - 1, *value) << "key " << t;
+    }
+    client.shutdown().get();
+}
+
 TEST_F(
   client_invocation_test,
   suspicious_double_completion_with_different_response_is_logged_at_warning)
