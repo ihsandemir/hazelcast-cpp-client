@@ -141,9 +141,10 @@ public:
         do_read(std::move(connection));
     }
 
-    bool enqueue_write(const std::shared_ptr<connection::Connection> connection,
-                       OutboundEntry* entry,
-                       bool write_through) override
+    bool enqueue_write(
+      const std::shared_ptr<connection::Connection>& connection,
+      OutboundEntry* entry,
+      bool write_through) override
     {
         write_queue_.push(entry);
         if (writing_.exchange(true)) {

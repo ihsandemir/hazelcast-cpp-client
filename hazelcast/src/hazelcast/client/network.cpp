@@ -1331,19 +1331,20 @@ Connection::close(const std::string& reason, std::exception_ptr cause)
 
 void
 Connection::write(
-  const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation)
+  const std::shared_ptr<Connection>& connection,
+  const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation,
+  std::shared_ptr<protocol::ClientMessage> message)
 {
-    auto message = client_invocation->get_client_message();
     auto correlation_id = message->get_correlation_id();
     auto* entry = new internal::socket::OutboundEntry{ correlation_id,
-                                                       message,
+                                                       std::move(message),
                                                        client_invocation };
     // Mirrors the Java client: a thread writes only while the client is not
     // used concurrently, so that busy threads do not wait for each other.
-    auto& detection =
-      client_context_.get_invocation_service().get_concurrency_detection();
-    if (socket_->enqueue_write(
-          shared_from_this(), entry, !detection.is_detected())) {
+    auto& detection = connection->client_context_.get_invocation_service()
+                        .get_concurrency_detection();
+    if (connection->socket_->enqueue_write(
+          connection, entry, !detection.is_detected())) {
         detection.on_detected();
     }
 }

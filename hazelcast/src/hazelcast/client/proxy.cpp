@@ -1602,12 +1602,13 @@ SerializingProxy::invoke_on_key_owner(
   std::shared_ptr<spi::impl::invocation_result> result)
 {
     try {
-        spi::impl::ClientInvocation::create(
-          client_context_,
-          std::make_shared<protocol::ClientMessage>(std::move(request)),
-          object_name_,
-          get_partition_id(key_data))
-          ->invoke(std::move(result));
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_,
+            std::make_shared<protocol::ClientMessage>(std::move(request)),
+            object_name_,
+            get_partition_id(key_data)),
+          std::move(result));
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }

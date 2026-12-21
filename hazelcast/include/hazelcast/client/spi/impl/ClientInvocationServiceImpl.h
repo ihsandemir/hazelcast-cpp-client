@@ -137,8 +137,9 @@ private:
     std::unique_ptr<ClientResponseHandler> response_handler_;
 
     static void write_to_connection(
-      connection::Connection& connection,
-      const std::shared_ptr<ClientInvocation>& client_invocation);
+      const std::shared_ptr<connection::Connection>& connection,
+      const std::shared_ptr<ClientInvocation>& client_invocation,
+      std::shared_ptr<protocol::ClientMessage> message);
 
     bool send(const std::shared_ptr<impl::ClientInvocation>& invocation,
               const std::shared_ptr<connection::Connection>& connection);

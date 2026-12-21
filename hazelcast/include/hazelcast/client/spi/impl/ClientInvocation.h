@@ -117,9 +117,12 @@ public:
     boost::future<protocol::ClientMessage> invoke();
 
     /**
-     * Delivers the outcome to the given result instead of a future.
+     * Delivers the outcome to the given result instead of a future. Takes the
+     * caller's pointer to the invocation, so that the call takes no further
+     * one from the invocation itself.
      */
-    void invoke(std::shared_ptr<invocation_result> result);
+    static void invoke(std::shared_ptr<ClientInvocation> invocation,
+                       std::shared_ptr<invocation_result> result);
 
     boost::future<protocol::ClientMessage> invoke_urgent();
 
@@ -253,7 +256,13 @@ private:
 
     void invoke_on_selection();
 
+    /// @param self the pointer which the caller holds to this invocation
+    void invoke_on_selection(const std::shared_ptr<ClientInvocation>& self);
+
     void start_invocation();
+
+    /// @param self the pointer which the caller holds to this invocation
+    void start_invocation(const std::shared_ptr<ClientInvocation>& self);
 
     /**
      * Deliver the outcome to invocation_promise_ or to result_.

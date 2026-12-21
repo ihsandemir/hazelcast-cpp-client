@@ -45,7 +45,7 @@ public:
      * @return true if another thread was writing to this socket
      */
     virtual bool enqueue_write(
-      const std::shared_ptr<connection::Connection> connection,
+      const std::shared_ptr<connection::Connection>& connection,
       internal::socket::OutboundEntry* entry,
       bool write_through) = 0;
 

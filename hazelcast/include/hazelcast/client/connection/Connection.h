@@ -86,8 +86,15 @@ public:
 
     void close(const std::string& reason, std::exception_ptr cause);
 
-    void write(
-      const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation);
+    /**
+     * Queues the request of the invocation for writing. Takes the pointers
+     * which the caller already holds, so that a call does not count a
+     * reference on the connection, which every calling thread shares.
+     */
+    static void write(
+      const std::shared_ptr<Connection>& connection,
+      const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation,
+      std::shared_ptr<protocol::ClientMessage> message);
 
     const boost::optional<address>& get_remote_address() const;
 

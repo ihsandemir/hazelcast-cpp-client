@@ -4614,7 +4614,7 @@ protected:
           map_->get_name(),
           context.get_partition_service().get_partition_id(key));
         invocation = created;
-        created->invoke(std::move(result));
+        spi::impl::ClientInvocation::invoke(created, std::move(result));
         return future;
     }
 

@@ -840,16 +840,17 @@ ClientInvocationServiceImpl::send(
         return false;
     }
 
+    // Fetched once: each fetch locks the invocation's message pointer and
+    // counts a reference.
+    auto message = invocation->get_client_message();
     if (backup_acks_enabled_) {
-        invocation->get_client_message()->add_flag(
-          protocol::ClientMessage::BACKUP_AWARE_FLAG);
+        message->add_flag(protocol::ClientMessage::BACKUP_AWARE_FLAG);
     }
 
     // Register in global map BEFORE writing, using the correlation ID
     // already set by invoke()/invoke_urgent() via CallIdSequence.
     // Mirrors Java: registerInvocation(invocation, connection)
-    auto correlation_id =
-      invocation->get_client_message()->get_correlation_id();
+    auto correlation_id = message->get_correlation_id();
     register_invocation(correlation_id, invocation);
 
     auto handler = invocation->get_event_handler();
@@ -875,16 +876,18 @@ ClientInvocationServiceImpl::send(
         return true;
     }
 
-    write_to_connection(*connection, invocation);
+    write_to_connection(connection, invocation, std::move(message));
     return true;
 }
 
 void
 ClientInvocationServiceImpl::write_to_connection(
-  connection::Connection& connection,
-  const std::shared_ptr<ClientInvocation>& client_invocation)
+  const std::shared_ptr<connection::Connection>& connection,
+  const std::shared_ptr<ClientInvocation>& client_invocation,
+  std::shared_ptr<protocol::ClientMessage> message)
 {
-    connection.write(client_invocation);
+    connection::Connection::write(
+      connection, client_invocation, std::move(message));
 }
 
 void
@@ -1839,20 +1842,20 @@ ClientInvocation::invoke()
 }
 
 void
-ClientInvocation::invoke(std::shared_ptr<invocation_result> result)
+ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
+                         std::shared_ptr<invocation_result> result)
 {
-    result_ = std::move(result);
-    result_->set_owner(shared_from_this());
+    self->result_ = std::move(result);
+    self->result_->set_owner(self);
 
     const auto& schemas =
-      (*(client_message_.load()))->schemas_will_be_replicated();
+      (*(self->client_message_.load()))->schemas_will_be_replicated();
     if (schemas.empty()) {
-        start_invocation();
+        self->start_invocation(self);
         return;
     }
 
-    auto self = shared_from_this();
-    replicate_schemas(schemas).then(
+    self->replicate_schemas(schemas).then(
       boost::launch::sync, [self](boost::future<void> replication) {
           try {
               replication.get();
@@ -1866,11 +1869,18 @@ ClientInvocation::invoke(std::shared_ptr<invocation_result> result)
 void
 ClientInvocation::start_invocation()
 {
+    start_invocation(shared_from_this());
+}
+
+void
+ClientInvocation::start_invocation(
+  const std::shared_ptr<ClientInvocation>& self)
+{
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
     auto correlation_id = call_id_sequence_->next();
     client_message_.load()->get()->set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
-    invoke_on_selection();
+    invoke_on_selection(self);
 }
 
 template<typename F>
@@ -1960,6 +1970,13 @@ ClientInvocation::replicate_schemas(
 void
 ClientInvocation::invoke_on_selection()
 {
+    invoke_on_selection(shared_from_this());
+}
+
+void
+ClientInvocation::invoke_on_selection(
+  const std::shared_ptr<ClientInvocation>& self)
+{
     try {
         invoke_count_++;
         if (urgent_) {
@@ -1972,8 +1989,7 @@ ClientInvocation::invoke_on_selection()
             bool invoked = false;
             auto conn = connection_.lock();
             if (conn) {
-                invoked = invocation_service_.invoke_on_connection(
-                  shared_from_this(), conn);
+                invoked = invocation_service_.invoke_on_connection(self, conn);
             }
             if (!invoked) {
                 std::string message;
@@ -1997,18 +2013,17 @@ ClientInvocation::invoke_on_selection()
         if (smart_routing_) {
             if (partition_id_ != -1) {
                 invoked = invocation_service_.invoke_on_partition_owner(
-                  shared_from_this(), partition_id_);
+                  self, partition_id_);
             } else if (!uuid_.is_nil()) {
-                invoked = invocation_service_.invoke_on_target(
-                  shared_from_this(), uuid_);
+                invoked = invocation_service_.invoke_on_target(self, uuid_);
             } else {
-                invoked = invocation_service_.invoke(shared_from_this());
+                invoked = invocation_service_.invoke(self);
             }
             if (!invoked) {
-                invoked = invocation_service_.invoke(shared_from_this());
+                invoked = invocation_service_.invoke(self);
             }
         } else {
-            invoked = invocation_service_.invoke(shared_from_this());
+            invoked = invocation_service_.invoke(self);
         }
         if (!invoked) {
             notify_exception_with_owned_permission(std::make_exception_ptr(
