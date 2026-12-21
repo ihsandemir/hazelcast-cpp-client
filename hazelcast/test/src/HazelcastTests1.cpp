@@ -1551,23 +1551,31 @@ TEST_F(HeartbeatTest, testPing)
     hz.shutdown().get();
 }
 
-// The heartbeat timer and the timer that connects to the other members are
-// armed again by their own handlers on the client's thread pools, while
-// shutdown() cancels them from the caller's thread. Under ThreadSanitizer this
-// reported a data race on the timers before they were guarded.
+// The heartbeat timer, the statistics timer and the timer that connects to the
+// other members are armed again by their own handlers on the client's thread
+// pools, while the thread that runs shutdown() cancels them. Before the timers
+// were guarded this was a data race on each of them.
+//
+// The test has no assertion on the race: it can fail only in a build with
+// ThreadSanitizer (-fsanitize=thread), which reports the race and makes the
+// process exit with an error. No CI job builds with ThreadSanitizer.
 TEST_F(HeartbeatTest, shutdown_while_the_timers_fire)
 {
     HazelcastServerFactory f("hazelcast/test/resources/short-heartbeat.xml");
     HazelcastServer instance(f);
     client_config config = get_config();
     config.set_cluster_name("short-heartbeat-cluster")
-      .set_property("hazelcast_client_heartbeat_interval", "1");
+      .set_property("hazelcast_client_heartbeat_interval", "1")
+      .set_property(client_properties::STATISTICS_ENABLED, "true")
+      .set_property(client_properties::STATISTICS_PERIOD_SECONDS, "1");
     hazelcast_client hz{ hazelcast::new_client(std::move(config)).get() };
 
-    // the timer that connects to the members fires every second
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    // the statistics timer and the timer that connects to the members fire
+    // every second: both handlers have armed their timer again at least once
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
 
-    hz.shutdown().get();
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(120)));
 }
 
 class ClientExecutionServiceTest : public ClientTest
