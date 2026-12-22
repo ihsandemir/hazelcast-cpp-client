@@ -1873,6 +1873,13 @@ wake_sleepers(std::atomic<std::int32_t>& word)
 constexpr int ClientInvocation::MAX_FAST_INVOCATION_COUNT;
 constexpr int ClientInvocation::UNASSIGNED_PARTITION;
 
+namespace {
+// Not a connection: marks an invocation that may be notified but is not sent.
+const char no_connection_marker = 0;
+const auto NO_CONNECTION =
+  reinterpret_cast<const connection::Connection*>(&no_connection_marker);
+} // namespace
+
 ClientInvocation::ClientInvocation(
   spi::ClientContext& client_context,
   std::shared_ptr<protocol::ClientMessage>&& message,
@@ -1938,7 +1945,10 @@ ClientInvocation::ClientInvocation(
   , urgent_(false)
   , smart_routing_(invocation_service_.is_smart_routing())
 {
-    set_send_connection(nullptr);
+    // As set_send_connection(nullptr), without its barriers: no other thread
+    // has the invocation yet
+    send_connection_.store(NO_CONNECTION, std::memory_order_relaxed);
+    invoked_or_exception_set_.store(true, std::memory_order_relaxed);
 }
 
 ClientInvocation::~ClientInvocation()
@@ -2425,13 +2435,6 @@ ClientInvocation::create(spi::ClientContext& client_context,
       uuid);
 }
 
-namespace {
-// Not a connection: marks an invocation that may be notified but is not sent.
-const char no_connection_marker = 0;
-const auto NO_CONNECTION =
-  reinterpret_cast<const connection::Connection*>(&no_connection_marker);
-} // namespace
-
 const connection::Connection*
 ClientInvocation::get_send_connection() const
 {
@@ -2454,8 +2457,12 @@ ClientInvocation::set_send_connection(
 {
     send_connection_id_.store(conn ? conn->get_connection_id() : -1,
                               std::memory_order_relaxed);
+    // The barrier of this store is what makes the check of the connection,
+    // which follows it in send, see a close that missed this invocation
     send_connection_.store(conn ? conn.get() : NO_CONNECTION);
-    invoked_or_exception_set_.store(true);
+    if (!invoked_or_exception_set_.load(std::memory_order_relaxed)) {
+        invoked_or_exception_set_.store(true);
+    }
 }
 
 void

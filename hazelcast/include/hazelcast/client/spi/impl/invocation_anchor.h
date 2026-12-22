@@ -62,7 +62,11 @@ private:
 class HAZELCAST_API invocation_anchors
 {
 public:
-    static constexpr std::size_t STRIPES = 64;
+    /**
+     * More than the threads that a client is likely to be called from: two
+     * threads on one anchor pass its counts back and forth with every call.
+     */
+    static constexpr std::size_t STRIPES = 256;
 
     invocation_anchors(
       const std::shared_ptr<ClientExecutionServiceImpl>& execution_service,

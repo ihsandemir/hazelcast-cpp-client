@@ -363,9 +363,8 @@ protected:
     boost::future<T> invoke_and_get_future(protocol::ClientMessage& request)
     {
         auto result = make_result<T>();
-        auto future = spi::impl::future_of(result);
         invoke(request, result);
-        return future;
+        return spi::impl::future_of(std::move(result));
     }
 
     template<typename T>
@@ -373,9 +372,8 @@ protected:
                                            int partition_id)
     {
         auto result = make_result<T>();
-        auto future = spi::impl::future_of(result);
         invoke_on_partition(request, partition_id, result);
-        return future;
+        return spi::impl::future_of(std::move(result));
     }
 
     template<typename T>
@@ -384,9 +382,8 @@ protected:
       const serialization::pimpl::data& key)
     {
         auto result = make_result<T>();
-        auto future = spi::impl::future_of(result);
         invoke_on_key_owner(request, key, result);
-        return future;
+        return spi::impl::future_of(std::move(result));
     }
 
 protected:
@@ -410,9 +407,8 @@ protected:
         auto result =
           spi::impl::make_decoded_result<boost::optional<T>, decltype(decoder)>(
             std::move(decoder), invocation_anchors_->guard_of_this_thread());
-        auto future = spi::impl::future_of(result);
         invoke_on_key_owner(request, key, result);
-        return future;
+        return spi::impl::future_of(std::move(result));
     }
 
     template<typename T>

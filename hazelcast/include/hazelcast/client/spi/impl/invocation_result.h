@@ -344,6 +344,19 @@ future_of(
     return future;
 }
 
+/**
+ * For a caller which does not need its pointer to the result any more: the
+ * pointer becomes the pointer of the future, and no reference is counted.
+ */
+template<typename T, typename Decoder>
+boost::future<T>
+future_of(boost::shared_ptr<decoded_invocation_result<T, Decoder>>&& result)
+{
+    boost::future<T> future;
+    future.future_ = std::move(result);
+    return future;
+}
+
 } // namespace impl
 } // namespace spi
 } // namespace client
