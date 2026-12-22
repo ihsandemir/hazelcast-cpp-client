@@ -1538,10 +1538,7 @@ SerializingProxy::invoke_on_partition(protocol::ClientMessage& request,
 {
     try {
         return spi::impl::ClientInvocation::create(
-                 client_context_,
-                 std::make_shared<protocol::ClientMessage>(std::move(request)),
-                 object_name_,
-                 partition_id)
+                 client_context_, request, object_name_, partition_id)
           ->invoke();
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
@@ -1554,9 +1551,7 @@ SerializingProxy::invoke(protocol::ClientMessage& request)
 {
     try {
         return spi::impl::ClientInvocation::create(
-                 client_context_,
-                 std::make_shared<protocol::ClientMessage>(std::move(request)),
-                 object_name_)
+                 client_context_, request, object_name_)
           ->invoke();
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
@@ -1571,10 +1566,7 @@ SerializingProxy::invoke_on_connection(
 {
     try {
         return spi::impl::ClientInvocation::create(
-                 client_context_,
-                 std::make_shared<protocol::ClientMessage>(std::move(request)),
-                 object_name_,
-                 connection)
+                 client_context_, request, object_name_, connection)
           ->invoke();
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
@@ -1604,10 +1596,7 @@ SerializingProxy::invoke_on_key_owner(
     try {
         spi::impl::ClientInvocation::invoke(
           spi::impl::ClientInvocation::create(
-            client_context_,
-            std::make_shared<protocol::ClientMessage>(std::move(request)),
-            object_name_,
-            get_partition_id(key_data)),
+            client_context_, request, object_name_, get_partition_id(key_data)),
           result);
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
@@ -1622,9 +1611,7 @@ SerializingProxy::invoke(
     try {
         spi::impl::ClientInvocation::invoke(
           spi::impl::ClientInvocation::create(
-            client_context_,
-            std::make_shared<protocol::ClientMessage>(std::move(request)),
-            object_name_),
+            client_context_, request, object_name_),
           result);
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
@@ -1640,10 +1627,7 @@ SerializingProxy::invoke_on_partition(
     try {
         spi::impl::ClientInvocation::invoke(
           spi::impl::ClientInvocation::create(
-            client_context_,
-            std::make_shared<protocol::ClientMessage>(std::move(request)),
-            object_name_,
-            partition_id),
+            client_context_, request, object_name_, partition_id),
           result);
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());

@@ -4314,6 +4314,47 @@ TEST_F(client_invocation_test,
     client.shutdown().get();
 }
 
+TEST_F(client_invocation_test, keeps_a_request_given_by_reference_inside)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+
+    auto request = protocol::codec::client_ping_encode();
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "ping");
+    auto message = invocation->get_client_message();
+    ASSERT_EQ("client.ping", message->get_operation_name());
+    ASSERT_EQ(message.get(),
+              spi::impl::ClientInvocation::client_message_of(invocation).get());
+
+    // The message is a part of the invocation
+    const auto* first_byte = reinterpret_cast<const char*>(invocation.get());
+    const auto* message_at = reinterpret_cast<const char*>(message.get());
+    ASSERT_GE(message_at, first_byte);
+    ASSERT_LT(message_at, first_byte + sizeof(spi::impl::ClientInvocation));
+
+    // so a pointer to the message, such as the one a connection holds while
+    // it writes the request, keeps the invocation
+    std::weak_ptr<spi::impl::ClientInvocation> watch = invocation;
+    invocation.reset();
+    ASSERT_FALSE(watch.expired());
+    ASSERT_EQ("client.ping", message->get_operation_name());
+    message.reset();
+    ASSERT_TRUE(watch.expired());
+
+    // A message given as a shared pointer stays where it is
+    auto shared = std::make_shared<protocol::ClientMessage>(
+      protocol::codec::client_ping_encode());
+    const auto* shared_at = shared.get();
+    auto second =
+      spi::impl::ClientInvocation::create(context, std::move(shared), "ping");
+    ASSERT_EQ(shared_at, second->get_client_message().get());
+    ASSERT_EQ(shared_at,
+              spi::impl::ClientInvocation::client_message_of(second).get());
+
+    client.shutdown().get();
+}
+
 // Requests are written by whichever thread becomes the writer of the
 // connection: the caller, or the output thread. The member applies the puts to
 // a key in the order they arrive, so the last value proves the order held.

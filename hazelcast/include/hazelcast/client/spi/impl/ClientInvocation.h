@@ -100,6 +100,10 @@ public:
       const std::string& object_name,
       boost::uuids::uuid uuid);
 
+    /**
+     * The three which take the message by reference move it into the
+     * invocation, so that the request needs no allocation of its own.
+     */
     static std::shared_ptr<ClientInvocation> create(
       spi::ClientContext& client_context,
       protocol::ClientMessage& client_message,
@@ -176,6 +180,13 @@ public:
 
     std::shared_ptr<protocol::ClientMessage> get_client_message() const;
 
+    /**
+     * As get_client_message, for a caller which holds a pointer to the
+     * invocation: no weak pointer has to be locked.
+     */
+    static std::shared_ptr<protocol::ClientMessage> client_message_of(
+      const std::shared_ptr<ClientInvocation>& invocation);
+
     const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
     get_event_handler() const;
 
@@ -208,12 +219,14 @@ private:
     std::shared_ptr<invocation_anchor> anchor_;
     serialization::pimpl::default_schema_service& schema_service_;
     /**
-     * The request. A retry sends a copy of it, because the connection may
-     * still be writing the request, and the copy goes to replaced_message_.
-     * So first_message_ never changes and is read without a lock until a
-     * retry has happened.
+     * The request, if it was given as a shared pointer; embedded_message_ is
+     * the request otherwise. A retry sends a copy of the request, because the
+     * connection may still be writing it, and the copy goes to
+     * replaced_message_. So the first message never changes and is read
+     * without a lock until a retry has happened.
      */
     std::shared_ptr<protocol::ClientMessage> first_message_;
+    protocol::ClientMessage embedded_message_;
     std::atomic<bool> message_replaced_{ false };
     mutable std::mutex replaced_message_mutex_;
     std::shared_ptr<protocol::ClientMessage> replaced_message_;
@@ -292,6 +305,34 @@ private:
       int partition = UNASSIGNED_PARTITION,
       const std::shared_ptr<connection::Connection>& conn = nullptr,
       boost::uuids::uuid uuid = boost::uuids::nil_uuid());
+
+    /// Keeps the message inside the invocation
+    ClientInvocation(
+      spi::ClientContext& client_context,
+      protocol::ClientMessage&& message,
+      const std::string& name,
+      int partition = UNASSIGNED_PARTITION,
+      const std::shared_ptr<connection::Connection>& conn = nullptr,
+      boost::uuids::uuid uuid = boost::uuids::nil_uuid());
+
+    struct shared_part
+    {};
+
+    /// What the two above share
+    ClientInvocation(shared_part,
+                     spi::ClientContext& client_context,
+                     protocol::ClientMessage&& embedded_message,
+                     const std::string& name,
+                     int partition,
+                     const std::shared_ptr<connection::Connection>& conn,
+                     boost::uuids::uuid uuid);
+
+    /**
+     * The message of the current attempt, without a count on it. For the
+     * thread which invokes or retries, since only a retry replaces the
+     * message.
+     */
+    protocol::ClientMessage& current_message();
 
     void invoke_on_selection();
 

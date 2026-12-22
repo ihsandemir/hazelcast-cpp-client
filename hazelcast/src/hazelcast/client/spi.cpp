@@ -887,9 +887,8 @@ ClientInvocationServiceImpl::send(
         return false;
     }
 
-    // Fetched once: each fetch locks the invocation's message pointer and
-    // counts a reference.
-    auto message = invocation->get_client_message();
+    // Fetched once: each fetch counts a reference
+    auto message = ClientInvocation::client_message_of(invocation);
     if (backup_acks_enabled_) {
         message->add_flag(protocol::ClientMessage::BACKUP_AWARE_FLAG);
     }
@@ -1881,11 +1880,50 @@ ClientInvocation::ClientInvocation(
   int partition,
   const std::shared_ptr<connection::Connection>& conn,
   boost::uuids::uuid uuid)
+  : ClientInvocation(shared_part{},
+                     client_context,
+                     protocol::ClientMessage(),
+                     name,
+                     partition,
+                     conn,
+                     uuid)
+{
+    message->set_partition_id(partition_id_);
+    first_message_ = std::move(message);
+}
+
+ClientInvocation::ClientInvocation(
+  spi::ClientContext& client_context,
+  protocol::ClientMessage&& message,
+  const std::string& name,
+  int partition,
+  const std::shared_ptr<connection::Connection>& conn,
+  boost::uuids::uuid uuid)
+  : ClientInvocation(shared_part{},
+                     client_context,
+                     std::move(message),
+                     name,
+                     partition,
+                     conn,
+                     uuid)
+{
+    embedded_message_.set_partition_id(partition_id_);
+}
+
+ClientInvocation::ClientInvocation(
+  shared_part,
+  spi::ClientContext& client_context,
+  protocol::ClientMessage&& embedded_message,
+  const std::string& name,
+  int partition,
+  const std::shared_ptr<connection::Connection>& conn,
+  boost::uuids::uuid uuid)
   : logger_(client_context.get_logger())
   , lifecycle_service_(client_context.get_lifecycle_service())
   , invocation_service_(client_context.get_invocation_service())
   , anchor_(client_context.get_invocation_anchors()->of_this_thread())
   , schema_service_(client_context.get_schema_service())
+  , embedded_message_(std::move(embedded_message))
   , uuid_(uuid)
   , partition_id_(partition)
   , start_time_(std::chrono::steady_clock::now())
@@ -1900,8 +1938,6 @@ ClientInvocation::ClientInvocation(
   , urgent_(false)
   , smart_routing_(invocation_service_.is_smart_routing())
 {
-    message->set_partition_id(partition_id_);
-    first_message_ = std::move(message);
     set_send_connection(nullptr);
 }
 
@@ -1927,7 +1963,7 @@ ClientInvocation::invoke()
         return complete_call_id_sequence();
     };
 
-    const auto& schemas = get_client_message()->schemas_will_be_replicated();
+    const auto& schemas = current_message().schemas_will_be_replicated();
 
     if (!schemas.empty()) {
 
@@ -1952,8 +1988,7 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
     self->has_result_ = true;
     result->set_owner(self);
 
-    const auto& schemas =
-      self->get_client_message()->schemas_will_be_replicated();
+    const auto& schemas = self->current_message().schemas_will_be_replicated();
     if (schemas.empty()) {
         self->start_invocation(self);
         return;
@@ -1984,7 +2019,7 @@ ClientInvocation::start_invocation(
 {
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
     auto correlation_id = anchor_->call_id_sequence->next();
-    get_client_message()->set_correlation_id(correlation_id);
+    current_message().set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
     invoke_on_selection(self);
 }
@@ -2049,7 +2084,7 @@ ClientInvocation::invoke_urgent()
 
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.forceNext())
     auto correlation_id = anchor_->call_id_sequence->force_next();
-    get_client_message()->set_correlation_id(correlation_id);
+    current_message().set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
     invoke_on_selection();
     return complete_call_id_sequence();
@@ -2357,11 +2392,8 @@ ClientInvocation::create(spi::ClientContext& client_context,
                          const std::string& object_name,
                          int partition_id)
 {
-    return create(
-      client_context,
-      std::make_shared<protocol::ClientMessage>(std::move(client_message)),
-      object_name,
-      partition_id);
+    return std::make_shared<make_shared_enabler>(
+      client_context, std::move(client_message), object_name, partition_id);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2371,11 +2403,11 @@ ClientInvocation::create(
   const std::string& object_name,
   const std::shared_ptr<connection::Connection>& connection)
 {
-    return create(
-      client_context,
-      std::make_shared<protocol::ClientMessage>(std::move(client_message)),
-      object_name,
-      connection);
+    return std::make_shared<make_shared_enabler>(client_context,
+                                                 std::move(client_message),
+                                                 object_name,
+                                                 UNASSIGNED_PARTITION,
+                                                 connection);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2384,10 +2416,12 @@ ClientInvocation::create(spi::ClientContext& client_context,
                          const std::string& object_name,
                          boost::uuids::uuid uuid)
 {
-    return create(
+    return std::make_shared<make_shared_enabler>(
       client_context,
-      std::make_shared<protocol::ClientMessage>(std::move(client_message)),
+      std::move(client_message),
       object_name,
+      UNASSIGNED_PARTITION,
+      std::shared_ptr<connection::Connection>(),
       uuid);
 }
 
@@ -2485,10 +2519,36 @@ std::shared_ptr<protocol::ClientMessage>
 ClientInvocation::get_client_message() const
 {
     if (!message_replaced_.load(std::memory_order_acquire)) {
-        return first_message_;
+        if (first_message_) {
+            return first_message_;
+        }
+        auto self =
+          std::const_pointer_cast<ClientInvocation>(shared_from_this());
+        return { self, &self->embedded_message_ };
     }
     std::lock_guard<std::mutex> guard(replaced_message_mutex_);
     return replaced_message_;
+}
+
+std::shared_ptr<protocol::ClientMessage>
+ClientInvocation::client_message_of(
+  const std::shared_ptr<ClientInvocation>& invocation)
+{
+    if (!invocation->message_replaced_.load(std::memory_order_acquire) &&
+        !invocation->first_message_) {
+        return { invocation, &invocation->embedded_message_ };
+    }
+    return invocation->get_client_message();
+}
+
+protocol::ClientMessage&
+ClientInvocation::current_message()
+{
+    if (!message_replaced_.load(std::memory_order_acquire)) {
+        return first_message_ ? *first_message_ : embedded_message_;
+    }
+    std::lock_guard<std::mutex> guard(replaced_message_mutex_);
+    return *replaced_message_;
 }
 
 const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
