@@ -4468,6 +4468,131 @@ TEST_F(decoded_invocation_result_test, does_not_run_a_continuation_unless_asked)
     ASSERT_EQ(8, future.get());
 }
 
+TEST_F(decoded_invocation_result_test, wakes_a_thread_which_waits_for_the_value)
+{
+    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = result.get_future();
+    std::atomic<bool> reading{ false };
+    int value = 0;
+    std::thread reader([&] {
+        reading = true;
+        value = future.get();
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    // Lets the reader fall asleep in most runs
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result.set_value(response_, false));
+
+    reader.join();
+    ASSERT_EQ(7, value);
+}
+
+TEST_F(decoded_invocation_result_test,
+       wakes_all_threads_which_wait_for_a_shared_value)
+{
+    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = result.get_future().share();
+    std::atomic<int> reading{ 0 };
+    std::atomic<int> sum{ 0 };
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&, future] {
+            ++reading;
+            sum += future.get();
+        });
+    }
+    while (reading != 4) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result.set_value(response_, false));
+
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    ASSERT_EQ(28, sum);
+}
+
+TEST_F(decoded_invocation_result_test, wakes_a_waiting_thread_with_an_exception)
+{
+    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = result.get_future();
+    std::atomic<bool> reading{ false };
+    std::atomic<bool> failed{ false };
+    std::thread reader([&] {
+        reading = true;
+        try {
+            future.get();
+        } catch (std::runtime_error&) {
+            failed = true;
+        }
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result.set_exception(
+      boost::copy_exception(std::runtime_error("failed")), false));
+
+    reader.join();
+    ASSERT_TRUE(failed);
+}
+
+TEST_F(decoded_invocation_result_test,
+       wakes_a_waiting_thread_when_the_result_is_dropped)
+{
+    auto result = std::make_shared<result_t>(
+      [](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = result->get_future();
+    std::atomic<bool> reading{ false };
+    std::atomic<bool> broken{ false };
+    std::thread reader([&] {
+        reading = true;
+        try {
+            future.get();
+        } catch (boost::broken_promise&) {
+            broken = true;
+        }
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    result.reset();
+
+    reader.join();
+    ASSERT_TRUE(broken);
+}
+
+TEST_F(decoded_invocation_result_test,
+       wakes_a_boost_thread_which_waits_for_the_value)
+{
+    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = result.get_future();
+    std::atomic<bool> reading{ false };
+    int value = 0;
+    // A boost thread can be interrupted, so it waits on the condition variable
+    boost::thread reader([&] {
+        reading = true;
+        value = future.get();
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result.set_value(response_, false));
+
+    reader.join();
+    ASSERT_EQ(7, value);
+}
+
 TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
 {
     result_t result(

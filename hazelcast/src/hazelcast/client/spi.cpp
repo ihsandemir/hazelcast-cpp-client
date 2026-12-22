@@ -14,7 +14,14 @@
  * limitations under the License.
  */
 
+#include <climits>
 #include <utility>
+
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <boost/uuid/uuid_hash.hpp>
 #include <boost/functional/hash.hpp>
@@ -1855,6 +1862,20 @@ ClientExecutionServiceImpl::shutdown_thread_pool(
     }
     pool->close();
 }
+
+#ifdef __linux__
+void
+sleep_while_equal(std::atomic<std::int32_t>& word, std::int32_t value)
+{
+    syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, value, nullptr, nullptr, 0);
+}
+
+void
+wake_sleepers(std::atomic<std::int32_t>& word)
+{
+    syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+#endif
 
 constexpr int ClientInvocation::MAX_FAST_INVOCATION_COUNT;
 constexpr int ClientInvocation::UNASSIGNED_PARTITION;

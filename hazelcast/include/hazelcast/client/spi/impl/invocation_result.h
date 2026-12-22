@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -22,12 +24,23 @@
 
 #include "hazelcast/client/exception/protocol_exceptions.h"
 #include "hazelcast/client/protocol/ClientMessage.h"
+#include "hazelcast/util/export.h"
 #include "hazelcast/util/lifetime_guard.h"
 
 namespace hazelcast {
 namespace client {
 namespace spi {
 namespace impl {
+
+#ifdef __linux__
+/// Sleeps as long as the word holds the value (futex wait).
+HAZELCAST_API void
+sleep_while_equal(std::atomic<std::int32_t>& word, std::int32_t value);
+
+/// Wakes all threads which sleep on the word (futex wake).
+HAZELCAST_API void
+wake_sleepers(std::atomic<std::int32_t>& word);
+#endif
 
 /**
  * The receiver of the outcome of one invocation.
@@ -89,8 +102,13 @@ public:
         }
         boost::unique_lock<boost::mutex> lock(state->mutex);
         if (!state->done && !state->is_constructed) {
+            bool reader_sleeps = state->publish_to_sleeping_reader();
             state->mark_exceptional_finish_internal(
               boost::copy_exception(boost::broken_promise()), lock);
+            lock.unlock();
+            if (reader_sleeps) {
+                state->wake_sleeping_readers();
+            }
         }
     }
 
@@ -169,6 +187,57 @@ private:
         /// The response to decode when the value is read
         std::shared_ptr<protocol::ClientMessage> response;
 
+        /// 0: no reader sleeps on this word, 1: at least one does, 2: the
+        /// outcome is there. Changed only with the mutex held.
+        std::atomic<std::int32_t> wait_word{ 0 };
+
+        /**
+         * Called with the mutex held, right before the outcome is made
+         * available.
+         * @return whether wake_sleeping_readers has to be called after the
+         * mutex is released
+         */
+        bool publish_to_sleeping_reader()
+        {
+            return wait_word.exchange(2, std::memory_order_release) == 1;
+        }
+
+        void wake_sleeping_readers()
+        {
+#ifdef __linux__
+            wake_sleepers(wait_word);
+#endif
+        }
+
+        /**
+         * Sleeps until the outcome is there, on a futex word rather than on
+         * the condition variable of the state. A thread which returns from a
+         * wait on a condition variable holds a mutex that the kernel marked as
+         * contended, so its next unlock is a system call that wakes nobody.
+         * Here the reader makes one system call, and none if the outcome is
+         * already there.
+         *
+         * A boost thread which can be interrupted, and a state with a wait
+         * callback, keep to the condition variable.
+         */
+        void sleep_until_outcome(boost::unique_lock<boost::mutex>& lock)
+        {
+#ifdef __linux__
+            if (this->done || this->is_deferred_ || this->callback ||
+                boost::this_thread::interruption_enabled()) {
+                return;
+            }
+            wait_word.store(1, std::memory_order_relaxed);
+            lock.unlock();
+            while (wait_word.load(std::memory_order_acquire) == 1) {
+                sleep_while_equal(wait_word, 1);
+            }
+            lock.lock();
+#else
+            (void)lock;
+#endif
+        }
+
         T get(boost::unique_lock<boost::mutex>& lock) override
         {
             decode(lock);
@@ -203,6 +272,7 @@ private:
         /// Decodes the response once, on the first thread which reads the value
         void decode(boost::unique_lock<boost::mutex>& lock)
         {
+            sleep_until_outcome(lock);
             this->wait_internal(lock);
             if (!response) {
                 return;
@@ -252,9 +322,13 @@ private:
         if (state.continuations.empty() && state.external_waiters.empty()) {
             // Notify without the lock. Otherwise the thread which wakes up
             // blocks again right away, on the lock.
+            bool reader_sleeps = state.publish_to_sleeping_reader();
             state.done = true;
             lock.unlock();
             state.waiters.notify_all();
+            if (reader_sleeps) {
+                state.wake_sleeping_readers();
+            }
             return true;
         }
         if (!may_block && !state.continuations.empty()) {
@@ -263,7 +337,12 @@ private:
             state.is_constructed = false;
             return false;
         }
+        bool reader_sleeps = state.publish_to_sleeping_reader();
         state.mark_finished_internal(lock);
+        lock.unlock();
+        if (reader_sleeps) {
+            state.wake_sleeping_readers();
+        }
         return true;
     }
 
