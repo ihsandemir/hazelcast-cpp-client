@@ -3159,10 +3159,8 @@ ClientPartitionServiceImpl::PartitionImpl::PartitionImpl(
 }
 
 namespace sequence {
-CallIdSequenceWithoutBackpressure::CallIdSequenceWithoutBackpressure()
-  : head_(0)
-{
-}
+CallIdSequenceWithoutBackpressure::CallIdSequenceWithoutBackpressure() =
+  default;
 
 CallIdSequenceWithoutBackpressure::~CallIdSequenceWithoutBackpressure() =
   default;
@@ -3182,7 +3180,7 @@ CallIdSequenceWithoutBackpressure::next()
 int64_t
 CallIdSequenceWithoutBackpressure::force_next()
 {
-    return ++head_;
+    return ++head_.value;
 }
 
 void
@@ -3194,7 +3192,7 @@ CallIdSequenceWithoutBackpressure::complete()
 int64_t
 CallIdSequenceWithoutBackpressure::get_last_call_id()
 {
-    return head_;
+    return head_.value;
 }
 
 // TODO: see if we can utilize std::hardware_destructive_interference_size
