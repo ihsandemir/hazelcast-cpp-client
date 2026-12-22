@@ -211,7 +211,7 @@ public:
 
     /**
      * Number of threads which process the responses of invocations. The default
-     * is 2. With 0 the IO thread which reads a response also processes it.
+     * is 4. With 0 the IO thread which reads a response also processes it.
      * Continuations attached to a future never run on the IO threads or the
      * response threads, regardless of this setting.
      */
