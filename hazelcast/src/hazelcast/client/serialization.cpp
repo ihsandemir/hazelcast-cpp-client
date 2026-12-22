@@ -678,9 +678,7 @@ data_output::write(int16_t value)
     } else {
         boost::endian::native_to_little_inplace(value);
     }
-    output_stream_.insert(output_stream_.end(),
-                          (byte*)&value,
-                          (byte*)&value + util::Bits::SHORT_SIZE_IN_BYTES);
+    append_few((byte*)&value, util::Bits::SHORT_SIZE_IN_BYTES);
 }
 
 void
@@ -694,9 +692,7 @@ data_output::write(int32_t value, boost::endian::order byte_order)
     } else {
         boost::endian::native_to_little_inplace(value);
     }
-    output_stream_.insert(output_stream_.end(),
-                          (byte*)&value,
-                          (byte*)&value + util::Bits::INT_SIZE_IN_BYTES);
+    append_few((byte*)&value, util::Bits::INT_SIZE_IN_BYTES);
 }
 
 template<>
@@ -718,9 +714,7 @@ data_output::write(int64_t value)
     } else {
         boost::endian::native_to_little_inplace(value);
     }
-    output_stream_.insert(output_stream_.end(),
-                          (byte*)&value,
-                          (byte*)&value + util::Bits::LONG_SIZE_IN_BYTES);
+    append_few((byte*)&value, util::Bits::LONG_SIZE_IN_BYTES);
 }
 
 template<>

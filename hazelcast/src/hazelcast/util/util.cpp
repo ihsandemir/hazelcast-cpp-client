@@ -398,7 +398,10 @@ namespace util {
 int64_t
 get_current_thread_id()
 {
-    return std::hash<std::thread::id>{}(std::this_thread::get_id());
+    // Asked for with every request that carries the id of its thread
+    static thread_local const int64_t id =
+      std::hash<std::thread::id>{}(std::this_thread::get_id());
+    return id;
 }
 
 void

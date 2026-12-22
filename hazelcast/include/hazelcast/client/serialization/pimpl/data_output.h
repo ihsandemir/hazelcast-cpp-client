@@ -169,6 +169,18 @@ protected:
           output_stream_.end(), values.begin(), values.end());
     }
 
+    /**
+     * For the two, four or eight bytes of a number: the vector takes a byte
+     * with a comparison and a store, and a range through a call that costs
+     * more than these few bytes do.
+     */
+    void append_few(const byte* bytes, size_t number_of_bytes)
+    {
+        for (size_t i = 0; i < number_of_bytes; ++i) {
+            output_stream_.push_back(bytes[i]);
+        }
+    }
+
     boost::endian::order byte_order_;
     bool is_no_write_;
     std::vector<byte> output_stream_;

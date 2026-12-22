@@ -243,7 +243,10 @@ private:
     void decode(boost::unique_lock<boost::mutex>& lock)
     {
         sleep_until_outcome(lock);
-        this->wait_internal(lock);
+        if (!this->done) {
+            // An exception is thrown by the get of the state, which follows
+            this->wait_internal(lock, false);
+        }
         if (!response_) {
             return;
         }

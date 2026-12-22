@@ -97,7 +97,7 @@ ClientMessage::clear()
     offset_ = 0;
     retryable_ = false;
     contains_serialized_data_in_request_ = false;
-    operation_name_.clear();
+    operation_name_ = "";
     schemas_will_be_replicated_.clear();
 }
 
@@ -329,6 +329,30 @@ ClientMessage::set_retryable(bool should_retry)
     retryable_ = should_retry;
 }
 
+void
+ClientMessage::throw_no_bytes_left(size_t requested_bytes) const
+{
+    BOOST_THROW_EXCEPTION(client::exception::hazelcast_serialization(
+      "peek",
+      (boost::format("Not enough bytes in client message to "
+                     "read. Requested %1% bytes but "
+                     "there is no more bytes left to read. %2%") %
+       requested_bytes % *this)
+        .str()));
+}
+
+void
+ClientMessage::throw_not_enough_bytes_left(size_t requested_bytes) const
+{
+    BOOST_THROW_EXCEPTION(client::exception::hazelcast_serialization(
+      "peek",
+      (boost::format("Not enough bytes in client message to read. "
+                     "Requested %1% bytes but there "
+                     "is not enough bytes left to read. %2%") %
+       requested_bytes % *this)
+        .str()));
+}
+
 std::string
 ClientMessage::get_operation_name() const
 {
@@ -336,9 +360,9 @@ ClientMessage::get_operation_name() const
 }
 
 void
-ClientMessage::set_operation_name(const std::string& name)
+ClientMessage::set_operation_name(const char* name)
 {
-    this->operation_name_ = name;
+    operation_name_ = name;
 }
 
 std::ostream&

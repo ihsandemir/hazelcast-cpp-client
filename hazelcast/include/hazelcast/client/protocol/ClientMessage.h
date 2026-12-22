@@ -313,8 +313,7 @@ public:
     }
 
     /**
-     * Copies the bytes in, which wr_ptr followed by a copy would do in two
-     * passes: wr_ptr fills the space with zeros first.
+     * Copies the bytes in, with room reserved for what follows them.
      */
     inline void append(const byte* bytes,
                        size_t number_of_bytes,
@@ -363,33 +362,22 @@ public:
             return nullptr;
         }
 
-        if (offset_ >= data_buffer_[buffer_index_].size()) {
+        auto* buffer = &data_buffer_[buffer_index_];
+        if (offset_ >= buffer->size()) {
             ++buffer_index_;
             if (buffer_index_ == data_buffer_.size()) {
-                BOOST_THROW_EXCEPTION(
-                  client::exception::hazelcast_serialization(
-                    "peek",
-                    (boost::format("Not enough bytes in client message to "
-                                   "read. Requested %1% bytes but "
-                                   "there is no more bytes left to read. %2%") %
-                     requested_bytes % *this)
-                      .str()));
+                throw_no_bytes_left(requested_bytes);
             }
 
             offset_ = 0;
+            buffer = &data_buffer_[buffer_index_];
         }
 
-        if (offset_ + requested_bytes > data_buffer_[buffer_index_].size()) {
-            BOOST_THROW_EXCEPTION(client::exception::hazelcast_serialization(
-              "peek",
-              (boost::format("Not enough bytes in client message to read. "
-                             "Requested %1% bytes but there "
-                             "is not enough bytes left to read. %2%") %
-               requested_bytes % *this)
-                .str()));
+        if (offset_ + requested_bytes > buffer->size()) {
+            throw_not_enough_bytes_left(requested_bytes);
         }
 
-        return &data_buffer_[buffer_index_][offset_];
+        return buffer->data() + offset_;
     }
 
     //---------------------- Getters -------------------------------
@@ -1528,7 +1516,11 @@ public:
 
     std::string get_operation_name() const;
 
-    void set_operation_name(const std::string& name);
+    /**
+     * Keeps the pointer and not a copy: the name has to live as long as the
+     * message, which it does as the string literal that the encoders pass.
+     */
+    void set_operation_name(const char* name);
 
     inline void skip_frame()
     {
@@ -1647,8 +1639,15 @@ private:
         return UUID_SIZE;
     }
 
+    /**
+     * The two failures of peek, kept out of it so that it stays small enough
+     * to be inlined where a response is read.
+     */
+    [[noreturn]] void throw_no_bytes_left(size_t requested_bytes) const;
+    [[noreturn]] void throw_not_enough_bytes_left(size_t requested_bytes) const;
+
     bool retryable_;
-    std::string operation_name_;
+    const char* operation_name_{ "" };
 
     buffer_type data_buffer_;
     size_t buffer_index_{ 0 };
