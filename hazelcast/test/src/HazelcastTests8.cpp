@@ -2464,6 +2464,38 @@ TEST(ClientMessageTest, reads_a_null_first_var_sized_field_as_none)
     EXPECT_FALSE(msg.get_first_optional_var_sized_bytes());
 }
 
+TEST(ClientMessageTest, leaves_no_byte_of_a_request_unset)
+{
+    {
+        // A message does not fill the space it takes, so the block that the
+        // next message gets is likely to hold these bytes.
+        protocol::ClientMessage used;
+        std::memset(used.wr_ptr(1024), 0xFF, 1024);
+    }
+
+    protocol::ClientMessage msg(protocol::ClientMessage::REQUEST_HEADER_LEN +
+                                protocol::ClientMessage::UUID_SIZE);
+    msg.set(boost::uuids::nil_uuid());
+    msg.set(std::string("ab"));
+
+    const std::vector<unsigned char> expected_bytes = {
+        39, 0,  0, 0, 0, 192,       // length and flags of the initial frame
+        0,  0,  0, 0,               // message type
+        0,  0,  0, 0, 0, 0,   0, 0, // correlation id
+        0,  0,  0, 0,               // partition id
+        1,                          // the uuid is nil
+        0,  0,  0, 0, 0, 0,   0, 0, // the first half of the nil uuid
+        0,  0,  0, 0, 0, 0,   0, 0, // the second half
+        8,  0,  0, 0, 0, 0,         // length and flags of the string's frame
+        97, 98,                     // the string
+    };
+    std::vector<unsigned char> actual_bytes;
+    for (const auto& piece : msg.get_buffer()) {
+        actual_bytes.insert(actual_bytes.end(), piece.begin(), piece.end());
+    }
+    EXPECT_EQ(expected_bytes, actual_bytes);
+}
+
 TEST(ClientMessageTest, test_decode_sql_column_metadata)
 {
     const unsigned char bytes[] = {

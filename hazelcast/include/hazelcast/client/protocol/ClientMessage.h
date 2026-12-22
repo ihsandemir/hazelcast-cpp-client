@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstring>
 #include <boost/core/span.hpp>
 #include <memory>
 #include <iosfwd>
@@ -28,6 +29,7 @@
 #include <algorithm>
 
 #include <boost/container/small_vector.hpp>
+#include <boost/container/vector.hpp>
 #include <boost/endian/arithmetic.hpp>
 #include <boost/endian/conversion.hpp>
 #include <boost/optional.hpp>
@@ -279,7 +281,10 @@ public:
 
     // Most messages fit in one block, which then needs no allocation of its
     // own besides the bytes.
-    using buffer_type = boost::container::small_vector<std::vector<byte>, 1>;
+    /// The bytes of one or more frames. Not a std::vector, which can grow
+    /// only by filling the new bytes with zeros.
+    using frame_buffer = boost::container::vector<byte>;
+    using buffer_type = boost::container::small_vector<frame_buffer, 1>;
 
     const buffer_type& get_buffer() const { return data_buffer_; }
 
@@ -301,10 +306,10 @@ public:
         assert(bytes_to_reserve >= actual_number_of_bytes);
         auto& b = buffer_with_room_for(bytes_to_reserve);
         auto position = b.size();
-        // The buffer has the room, so this only fills the bytes with zeros;
-        // an insert would go through the general case of the vector.
-        b.resize(position + actual_number_of_bytes);
-        return &b[position];
+        // The caller writes the bytes, so they are not filled first
+        b.resize(position + actual_number_of_bytes,
+                 boost::container::default_init);
+        return b.data() + position;
     }
 
     /**
@@ -325,7 +330,7 @@ public:
         append(bytes, number_of_bytes, number_of_bytes);
     }
 
-    inline std::vector<byte>& buffer_with_room_for(size_t bytes_to_reserve)
+    inline frame_buffer& buffer_with_room_for(size_t bytes_to_reserve)
     {
         if (data_buffer_.empty() ||
             data_buffer_.back().capacity() - data_buffer_.back().size() <
@@ -1244,9 +1249,7 @@ public:
           wr_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS));
         int32_t len = (int32_t)value.length();
         h->frame_len = (int32_t)SIZE_OF_FRAME_LENGTH_AND_FLAGS + len;
-        if (is_final) {
-            h->flags |= IS_FINAL_FLAG;
-        }
+        h->flags = is_final ? IS_FINAL_FLAG : DEFAULT_FLAGS;
 
         memcpy(wr_ptr(len), &value[0], len);
     }
@@ -1322,7 +1325,9 @@ public:
                         &uuid.data[0],
                         util::Bits::UUID_SIZE_IN_BYTES);
         } else {
-            wr_ptr(util::Bits::UUID_SIZE_IN_BYTES);
+            std::memset(wr_ptr(util::Bits::UUID_SIZE_IN_BYTES),
+                        0,
+                        util::Bits::UUID_SIZE_IN_BYTES);
         }
     }
 

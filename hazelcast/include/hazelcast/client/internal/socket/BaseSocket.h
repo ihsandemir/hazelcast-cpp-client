@@ -349,7 +349,7 @@ protected:
         for (auto* entry : drain_batch_) {
             auto& datas = entry->message->get_buffer();
             for (const auto& data : datas) {
-                batch_buffers_.emplace_back(boost::asio::buffer(data));
+                batch_buffers_.emplace_back(data.data(), data.size());
             }
         }
     }

@@ -64,8 +64,10 @@ ClientMessage::ClientMessage(size_t initial_frame_size, bool is_fingle_frame)
   : retryable_(false)
   , contains_serialized_data_in_request_(false)
 {
-    auto* initial_frame =
-      reinterpret_cast<frame_header_type*>(wr_ptr(REQUEST_HEADER_LEN));
+    // The fields of the header which are set later start as zeros
+    auto* header = wr_ptr(REQUEST_HEADER_LEN);
+    std::memset(header, 0, REQUEST_HEADER_LEN);
+    auto* initial_frame = reinterpret_cast<frame_header_type*>(header);
     initial_frame->frame_len = (int32_t)initial_frame_size;
     initial_frame->flags =
       is_fingle_frame
