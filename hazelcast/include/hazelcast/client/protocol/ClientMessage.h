@@ -301,7 +301,9 @@ public:
         assert(bytes_to_reserve >= actual_number_of_bytes);
         auto& b = buffer_with_room_for(bytes_to_reserve);
         auto position = b.size();
-        b.insert(b.end(), actual_number_of_bytes, 0);
+        // The buffer has the room, so this only fills the bytes with zeros;
+        // an insert would go through the general case of the vector.
+        b.resize(position + actual_number_of_bytes);
         return &b[position];
     }
 
