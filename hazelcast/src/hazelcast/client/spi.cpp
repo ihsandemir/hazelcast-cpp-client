@@ -1886,8 +1886,7 @@ ClientInvocation::ClientInvocation(
   , smart_routing_(invocation_service_.is_smart_routing())
 {
     message->set_partition_id(partition_id_);
-    client_message_ =
-      boost::make_shared<std::shared_ptr<protocol::ClientMessage>>(message);
+    first_message_ = std::move(message);
     set_send_connection(nullptr);
 }
 
@@ -1896,7 +1895,7 @@ ClientInvocation::~ClientInvocation() = default;
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke()
 {
-    assert(client_message_.load());
+    assert(get_client_message());
     get_promise();
 
     auto self = shared_from_this();
@@ -1906,8 +1905,7 @@ ClientInvocation::invoke()
         return complete_call_id_sequence();
     };
 
-    const auto& schemas =
-      (*(client_message_.load()))->schemas_will_be_replicated();
+    const auto& schemas = get_client_message()->schemas_will_be_replicated();
 
     if (!schemas.empty()) {
 
@@ -1932,7 +1930,7 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
     self->result_->set_owner(self);
 
     const auto& schemas =
-      (*(self->client_message_.load()))->schemas_will_be_replicated();
+      self->get_client_message()->schemas_will_be_replicated();
     if (schemas.empty()) {
         self->start_invocation(self);
         return;
@@ -1961,7 +1959,7 @@ ClientInvocation::start_invocation(
 {
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
     auto correlation_id = anchor_->call_id_sequence->next();
-    client_message_.load()->get()->set_correlation_id(correlation_id);
+    get_client_message()->set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
     invoke_on_selection(self);
 }
@@ -2019,13 +2017,13 @@ ClientInvocation::deliver(boost::exception_ptr exception)
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke_urgent()
 {
-    assert(client_message_.load());
+    assert(get_client_message());
     get_promise();
     urgent_ = true;
 
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.forceNext())
     auto correlation_id = anchor_->call_id_sequence->force_next();
-    client_message_.load()->get()->set_correlation_id(correlation_id);
+    get_client_message()->set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
     invoke_on_selection();
     return complete_call_id_sequence();
@@ -2138,9 +2136,12 @@ ClientInvocation::retry()
     // retry modifies the client message and should not reuse the client
     // message. It could be the case that it is in write queue of the
     // connection.
-    client_message_ =
-      boost::make_shared<std::shared_ptr<protocol::ClientMessage>>(
-        copy_message());
+    {
+        auto copy = copy_message();
+        std::lock_guard<std::mutex> guard(replaced_message_mutex_);
+        replaced_message_ = std::move(copy);
+        message_replaced_.store(true, std::memory_order_release);
+    }
 
     try {
         invoke_on_selection();
@@ -2221,7 +2222,7 @@ ClientInvocation::should_retry(exception::iexception& exception)
         return true;
     }
     if (errorCode == protocol::TARGET_DISCONNECTED) {
-        return client_message_.load()->get()->is_retryable() ||
+        return get_client_message()->is_retryable() ||
                invocation_service_.is_redo_operation();
     }
     return false;
@@ -2243,18 +2244,13 @@ operator<<(std::ostream& os, const ClientInvocation& invocation)
     } else {
         target << "random";
     }
-    auto client_message = invocation.client_message_.load();
+    auto msg_ptr = invocation.get_client_message();
     os << "ClientInvocation{ ";
     os << "requestMessage = ";
-    if (client_message) {
-        auto msg_ptr = *client_message;
-        if (msg_ptr) {
-            os << *msg_ptr;
-        } else {
-            os << "null message";
-        }
+    if (msg_ptr) {
+        os << *msg_ptr;
     } else {
-        os << "nullptr";
+        os << "null message";
     }
     os << ", objectName = " << invocation.object_name_
        << ", target = " << target.str() << ", sendConnection = ";
@@ -2462,7 +2458,11 @@ ClientInvocation::complete(const std::shared_ptr<protocol::ClientMessage>& msg,
 std::shared_ptr<protocol::ClientMessage>
 ClientInvocation::get_client_message() const
 {
-    return *client_message_.load();
+    if (!message_replaced_.load(std::memory_order_acquire)) {
+        return first_message_;
+    }
+    std::lock_guard<std::mutex> guard(replaced_message_mutex_);
+    return replaced_message_;
 }
 
 const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
@@ -2489,7 +2489,7 @@ ClientInvocation::execute()
     // 'force' taking a new slot; otherwise it could be that a sneaky invocation
     // gets through that takes our slot!
     int64_t callId = anchor_->call_id_sequence->force_next();
-    client_message_.load()->get()->set_correlation_id(callId);
+    get_client_message()->set_correlation_id(callId);
     correlation_id_.store(callId);
 
     // we release the old slot
@@ -2519,7 +2519,7 @@ ClientInvocation::get_name() const
 std::shared_ptr<protocol::ClientMessage>
 ClientInvocation::copy_message()
 {
-    return std::make_shared<protocol::ClientMessage>(**client_message_.load());
+    return std::make_shared<protocol::ClientMessage>(*get_client_message());
 }
 
 boost::promise<protocol::ClientMessage>&

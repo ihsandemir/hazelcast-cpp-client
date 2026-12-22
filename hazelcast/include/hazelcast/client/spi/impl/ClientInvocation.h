@@ -23,6 +23,8 @@
 #include <boost/thread/future.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/uuid/uuid.hpp>
+#include <mutex>
+
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
 #include <boost/asio/steady_timer.hpp>
 
@@ -181,8 +183,16 @@ private:
     // Keeps the execution service and the call id sequence alive
     std::shared_ptr<invocation_anchor> anchor_;
     serialization::pimpl::default_schema_service& schema_service_;
-    boost::atomic_shared_ptr<std::shared_ptr<protocol::ClientMessage>>
-      client_message_;
+    /**
+     * The request. A retry sends a copy of it, because the connection may
+     * still be writing the request, and the copy goes to replaced_message_.
+     * So first_message_ never changes and is read without a lock until a
+     * retry has happened.
+     */
+    std::shared_ptr<protocol::ClientMessage> first_message_;
+    std::atomic<bool> message_replaced_{ false };
+    mutable std::mutex replaced_message_mutex_;
+    std::shared_ptr<protocol::ClientMessage> replaced_message_;
     boost::uuids::uuid uuid_;
     int partition_id_;
     std::chrono::steady_clock::time_point start_time_;
