@@ -1905,7 +1905,14 @@ ClientInvocation::ClientInvocation(
     set_send_connection(nullptr);
 }
 
-ClientInvocation::~ClientInvocation() = default;
+ClientInvocation::~ClientInvocation()
+{
+    if (has_result_ && !result_delivered_.load(std::memory_order_relaxed)) {
+        if (auto result = result_.lock()) {
+            result->abandon();
+        }
+    }
+}
 
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke()
@@ -1939,10 +1946,11 @@ ClientInvocation::invoke()
 
 void
 ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
-                         std::shared_ptr<invocation_result> result)
+                         const boost::shared_ptr<invocation_result>& result)
 {
-    self->result_ = std::move(result);
-    self->result_->set_owner(self);
+    self->result_ = result;
+    self->has_result_ = true;
+    result->set_owner(self);
 
     const auto& schemas =
       self->get_client_message()->schemas_will_be_replicated();
@@ -1957,7 +1965,9 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
               replication.get();
               self->start_invocation();
           } catch (...) {
-              self->result_->set_exception(boost::current_exception(), true);
+              if (auto result = self->result_.lock()) {
+                  result->set_exception(boost::current_exception(), true);
+              }
           }
       });
 }
@@ -2006,26 +2016,27 @@ void
 ClientInvocation::deliver(
   const std::shared_ptr<protocol::ClientMessage>& response)
 {
-    if (!result_) {
+    if (!has_result_) {
         get_promise().set_value(*response);
         return;
     }
-    auto result = result_;
+    // Null if the future is gone: then nobody waits for the outcome
+    auto result = result_.lock();
     deliver_to_result([result, response](bool may_block) {
-        return result->set_value(response, may_block);
+        return !result || result->set_value(response, may_block);
     });
 }
 
 void
 ClientInvocation::deliver(boost::exception_ptr exception)
 {
-    if (!result_) {
+    if (!has_result_) {
         get_promise().set_exception(std::move(exception));
         return;
     }
-    auto result = result_;
+    auto result = result_.lock();
     deliver_to_result([result, exception](bool may_block) {
-        return result->set_exception(exception, may_block);
+        return !result || result->set_exception(exception, may_block);
     });
 }
 

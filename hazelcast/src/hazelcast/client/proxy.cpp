@@ -1599,7 +1599,7 @@ void
 SerializingProxy::invoke_on_key_owner(
   protocol::ClientMessage& request,
   const serialization::pimpl::data& key_data,
-  std::shared_ptr<spi::impl::invocation_result> result)
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
         spi::impl::ClientInvocation::invoke(
@@ -1608,15 +1608,16 @@ SerializingProxy::invoke_on_key_owner(
             std::make_shared<protocol::ClientMessage>(std::move(request)),
             object_name_,
             get_partition_id(key_data)),
-          std::move(result));
+          result);
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }
 }
 
 void
-SerializingProxy::invoke(protocol::ClientMessage& request,
-                         std::shared_ptr<spi::impl::invocation_result> result)
+SerializingProxy::invoke(
+  protocol::ClientMessage& request,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
         spi::impl::ClientInvocation::invoke(
@@ -1624,7 +1625,7 @@ SerializingProxy::invoke(protocol::ClientMessage& request,
             client_context_,
             std::make_shared<protocol::ClientMessage>(std::move(request)),
             object_name_),
-          std::move(result));
+          result);
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }
@@ -1634,7 +1635,7 @@ void
 SerializingProxy::invoke_on_partition(
   protocol::ClientMessage& request,
   int partition_id,
-  std::shared_ptr<spi::impl::invocation_result> result)
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
         spi::impl::ClientInvocation::invoke(
@@ -1643,7 +1644,7 @@ SerializingProxy::invoke_on_partition(
             std::make_shared<protocol::ClientMessage>(std::move(request)),
             object_name_,
             partition_id),
-          std::move(result));
+          result);
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }

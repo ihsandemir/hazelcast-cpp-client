@@ -80,15 +80,15 @@ protected:
     void invoke_on_key_owner(
       protocol::ClientMessage& request,
       const serialization::pimpl::data& key_data,
-      std::shared_ptr<spi::impl::invocation_result> result);
+      const boost::shared_ptr<spi::impl::invocation_result>& result);
 
     void invoke(protocol::ClientMessage& request,
-                std::shared_ptr<spi::impl::invocation_result> result);
+                const boost::shared_ptr<spi::impl::invocation_result>& result);
 
     void invoke_on_partition(
       protocol::ClientMessage& request,
       int partition_id,
-      std::shared_ptr<spi::impl::invocation_result> result);
+      const boost::shared_ptr<spi::impl::invocation_result>& result);
 
     boost::future<protocol::ClientMessage> invoke_on_member(
       protocol::ClientMessage& request,
@@ -363,8 +363,8 @@ protected:
     boost::future<T> invoke_and_get_future(protocol::ClientMessage& request)
     {
         auto result = make_result<T>();
-        auto future = result->get_future();
-        invoke(request, std::move(result));
+        auto future = spi::impl::future_of(result);
+        invoke(request, result);
         return future;
     }
 
@@ -373,8 +373,8 @@ protected:
                                            int partition_id)
     {
         auto result = make_result<T>();
-        auto future = result->get_future();
-        invoke_on_partition(request, partition_id, std::move(result));
+        auto future = spi::impl::future_of(result);
+        invoke_on_partition(request, partition_id, result);
         return future;
     }
 
@@ -384,8 +384,8 @@ protected:
       const serialization::pimpl::data& key)
     {
         auto result = make_result<T>();
-        auto future = result->get_future();
-        invoke_on_key_owner(request, key, std::move(result));
+        auto future = spi::impl::future_of(result);
+        invoke_on_key_owner(request, key, result);
         return future;
     }
 
@@ -407,12 +407,11 @@ protected:
               return value ? serialization_service.template to_object<T>(*value)
                            : boost::none;
           };
-        auto result = std::make_shared<
-          spi::impl::decoded_invocation_result<boost::optional<T>,
-                                               decltype(decoder)>>(
-          std::move(decoder), invocation_anchors_->guard_of_this_thread());
-        auto future = result->get_future();
-        invoke_on_key_owner(request, key, std::move(result));
+        auto result =
+          spi::impl::make_decoded_result<boost::optional<T>, decltype(decoder)>(
+            std::move(decoder), invocation_anchors_->guard_of_this_thread());
+        auto future = spi::impl::future_of(result);
+        invoke_on_key_owner(request, key, result);
         return future;
     }
 
@@ -481,12 +480,11 @@ protected:
     };
 
     template<typename T>
-    std::shared_ptr<
+    boost::shared_ptr<
       spi::impl::decoded_invocation_result<T, response_decoder<T>>>
     make_result()
     {
-        return std::make_shared<
-          spi::impl::decoded_invocation_result<T, response_decoder<T>>>(
+        return spi::impl::make_decoded_result<T, response_decoder<T>>(
           response_decoder<T>(), nullptr);
     }
 

@@ -4579,7 +4579,14 @@ class decoded_invocation_result_test : public ::testing::Test
 {
 protected:
     using decoder_t = std::function<int(protocol::ClientMessage&)>;
-    using result_t = spi::impl::decoded_invocation_result<int, decoder_t>;
+
+    static boost::shared_ptr<
+      spi::impl::decoded_invocation_result<int, decoder_t>>
+    make_result(decoder_t decoder, std::shared_ptr<util::lifetime_guard> guard)
+    {
+        return spi::impl::make_decoded_result<int, decoder_t>(
+          std::move(decoder), std::move(guard));
+    }
 
     std::shared_ptr<util::lifetime_guard> guard_ =
       std::make_shared<util::lifetime_guard>();
@@ -4592,10 +4599,11 @@ TEST_F(decoded_invocation_result_test,
        decodes_on_the_thread_which_reads_the_value)
 {
     int calls = 0;
-    result_t result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
-    auto future = result.get_future();
+    auto result =
+      make_result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = spi::impl::future_of(result);
 
-    ASSERT_TRUE(result.set_value(response_, false));
+    ASSERT_TRUE(result->set_value(response_, false));
     ASSERT_TRUE(future.is_ready());
     ASSERT_EQ(0, calls);
 
@@ -4605,10 +4613,11 @@ TEST_F(decoded_invocation_result_test,
 TEST_F(decoded_invocation_result_test, decodes_a_shared_future_once)
 {
     int calls = 0;
-    result_t result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
-    auto future = result.get_future().share();
+    auto result =
+      make_result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = spi::impl::future_of(result).share();
 
-    ASSERT_TRUE(result.set_value(response_, false));
+    ASSERT_TRUE(result->set_value(response_, false));
 
     ASSERT_EQ(1, future.get());
     ASSERT_EQ(1, future.get());
@@ -4619,9 +4628,10 @@ TEST_F(decoded_invocation_result_test,
        does_not_decode_a_value_read_after_the_client_is_gone)
 {
     int calls = 0;
-    result_t result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
-    auto future = result.get_future();
-    ASSERT_TRUE(result.set_value(response_, false));
+    auto result =
+      make_result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = spi::impl::future_of(result);
+    ASSERT_TRUE(result->set_value(response_, false));
 
     guard_->close();
 
@@ -4631,10 +4641,11 @@ TEST_F(decoded_invocation_result_test,
 
 TEST_F(decoded_invocation_result_test, completes_a_future_without_continuation)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
-    auto future = result.get_future();
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
 
-    ASSERT_TRUE(result.set_value(response_, false));
+    ASSERT_TRUE(result->set_value(response_, false));
 
     ASSERT_TRUE(future.is_ready());
     ASSERT_EQ(7, future.get());
@@ -4642,27 +4653,29 @@ TEST_F(decoded_invocation_result_test, completes_a_future_without_continuation)
 
 TEST_F(decoded_invocation_result_test, does_not_run_a_continuation_unless_asked)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
     std::atomic<int> calls{ 0 };
-    auto future =
-      result.get_future().then(boost::launch::sync, [&](boost::future<int> f) {
-          ++calls;
-          return f.get() + 1;
-      });
+    auto future = spi::impl::future_of(result).then(boost::launch::sync,
+                                                    [&](boost::future<int> f) {
+                                                        ++calls;
+                                                        return f.get() + 1;
+                                                    });
 
-    ASSERT_FALSE(result.set_value(response_, false));
+    ASSERT_FALSE(result->set_value(response_, false));
     ASSERT_EQ(0, calls);
     ASSERT_FALSE(future.is_ready());
 
-    ASSERT_TRUE(result.set_value(response_, true));
+    ASSERT_TRUE(result->set_value(response_, true));
     ASSERT_EQ(1, calls);
     ASSERT_EQ(8, future.get());
 }
 
 TEST_F(decoded_invocation_result_test, wakes_a_thread_which_waits_for_the_value)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
-    auto future = result.get_future();
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
     std::atomic<bool> reading{ false };
     int value = 0;
     std::thread reader([&] {
@@ -4675,7 +4688,7 @@ TEST_F(decoded_invocation_result_test, wakes_a_thread_which_waits_for_the_value)
     // Lets the reader fall asleep in most runs
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    ASSERT_TRUE(result.set_value(response_, false));
+    ASSERT_TRUE(result->set_value(response_, false));
 
     reader.join();
     ASSERT_EQ(7, value);
@@ -4684,8 +4697,9 @@ TEST_F(decoded_invocation_result_test, wakes_a_thread_which_waits_for_the_value)
 TEST_F(decoded_invocation_result_test,
        wakes_all_threads_which_wait_for_a_shared_value)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
-    auto future = result.get_future().share();
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result).share();
     std::atomic<int> reading{ 0 };
     std::atomic<int> sum{ 0 };
     std::vector<std::thread> readers;
@@ -4700,7 +4714,7 @@ TEST_F(decoded_invocation_result_test,
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    ASSERT_TRUE(result.set_value(response_, false));
+    ASSERT_TRUE(result->set_value(response_, false));
 
     for (auto& reader : readers) {
         reader.join();
@@ -4710,8 +4724,9 @@ TEST_F(decoded_invocation_result_test,
 
 TEST_F(decoded_invocation_result_test, wakes_a_waiting_thread_with_an_exception)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
-    auto future = result.get_future();
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
     std::atomic<bool> reading{ false };
     std::atomic<bool> failed{ false };
     std::thread reader([&] {
@@ -4727,7 +4742,7 @@ TEST_F(decoded_invocation_result_test, wakes_a_waiting_thread_with_an_exception)
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    ASSERT_TRUE(result.set_exception(
+    ASSERT_TRUE(result->set_exception(
       boost::copy_exception(std::runtime_error("failed")), false));
 
     reader.join();
@@ -4735,11 +4750,11 @@ TEST_F(decoded_invocation_result_test, wakes_a_waiting_thread_with_an_exception)
 }
 
 TEST_F(decoded_invocation_result_test,
-       wakes_a_waiting_thread_when_the_result_is_dropped)
+       wakes_a_waiting_thread_when_the_result_is_abandoned)
 {
-    auto result = std::make_shared<result_t>(
-      [](protocol::ClientMessage&) { return 7; }, guard_);
-    auto future = result->get_future();
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
     std::atomic<bool> reading{ false };
     std::atomic<bool> broken{ false };
     std::thread reader([&] {
@@ -4755,7 +4770,7 @@ TEST_F(decoded_invocation_result_test,
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    result.reset();
+    result->abandon();
 
     reader.join();
     ASSERT_TRUE(broken);
@@ -4764,8 +4779,9 @@ TEST_F(decoded_invocation_result_test,
 TEST_F(decoded_invocation_result_test,
        wakes_a_boost_thread_which_waits_for_the_value)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
-    auto future = result.get_future();
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
     std::atomic<bool> reading{ false };
     int value = 0;
     // A boost thread can be interrupted, so it waits on the condition variable
@@ -4778,7 +4794,7 @@ TEST_F(decoded_invocation_result_test,
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    ASSERT_TRUE(result.set_value(response_, false));
+    ASSERT_TRUE(result->set_value(response_, false));
 
     reader.join();
     ASSERT_EQ(7, value);
@@ -4786,15 +4802,15 @@ TEST_F(decoded_invocation_result_test,
 
 TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
 {
-    result_t result(
+    auto result = make_result(
       [](protocol::ClientMessage&) -> int {
           BOOST_THROW_EXCEPTION(
             exception::hazelcast_serialization("decoder", "bad response"));
       },
       guard_);
-    auto future = result.get_future();
+    auto future = spi::impl::future_of(result);
 
-    ASSERT_TRUE(result.set_value(response_, false));
+    ASSERT_TRUE(result->set_value(response_, false));
 
     ASSERT_THROW(future.get(), exception::hazelcast_serialization);
 }
@@ -4802,19 +4818,20 @@ TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
 TEST_F(decoded_invocation_result_test,
        does_not_run_a_continuation_for_an_exception_unless_asked)
 {
-    result_t result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
     std::atomic<int> calls{ 0 };
-    auto future =
-      result.get_future().then(boost::launch::sync, [&](boost::future<int> f) {
-          ++calls;
-          return f.get();
-      });
+    auto future = spi::impl::future_of(result).then(boost::launch::sync,
+                                                    [&](boost::future<int> f) {
+                                                        ++calls;
+                                                        return f.get();
+                                                    });
     auto exception = boost::copy_exception(std::runtime_error("failed"));
 
-    ASSERT_FALSE(result.set_exception(exception, false));
+    ASSERT_FALSE(result->set_exception(exception, false));
     ASSERT_EQ(0, calls);
 
-    ASSERT_TRUE(result.set_exception(exception, true));
+    ASSERT_TRUE(result->set_exception(exception, true));
     ASSERT_EQ(1, calls);
     ASSERT_THROW(future.get(), std::runtime_error);
 }
@@ -4918,10 +4935,10 @@ protected:
             return response
               .get_first_optional_var_sized_field<serialization::pimpl::data>();
         };
-        auto result = std::make_shared<spi::impl::decoded_invocation_result<
+        auto result = spi::impl::make_decoded_result<
           boost::optional<serialization::pimpl::data>,
-          decltype(decoder)>>(decoder, context.get_lifetime_guard());
-        auto future = result->get_future();
+          decltype(decoder)>(decoder, context.get_lifetime_guard());
+        auto future = spi::impl::future_of(result);
         auto request = protocol::codec::map_get_encode(
           map_->get_name(), key, util::get_current_thread_id());
         auto created = spi::impl::ClientInvocation::create(
@@ -4930,7 +4947,7 @@ protected:
           map_->get_name(),
           context.get_partition_service().get_partition_id(key));
         invocation = created;
-        spi::impl::ClientInvocation::invoke(created, std::move(result));
+        spi::impl::ClientInvocation::invoke(created, result);
         return future;
     }
 

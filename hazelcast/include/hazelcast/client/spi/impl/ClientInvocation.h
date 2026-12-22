@@ -126,7 +126,7 @@ public:
      * one from the invocation itself.
      */
     static void invoke(std::shared_ptr<ClientInvocation> invocation,
-                       std::shared_ptr<invocation_result> result);
+                       const boost::shared_ptr<invocation_result>& result);
 
     boost::future<protocol::ClientMessage> invoke_urgent();
 
@@ -241,14 +241,17 @@ private:
     std::shared_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
     std::atomic<int64_t> invoke_count_;
     /**
-     * Created when it is first needed, since it is not used if result_ is set.
+     * Created when it is first needed, since it is not used with a result.
      */
     boost::optional<boost::promise<protocol::ClientMessage>>
       invocation_promise_;
     /**
-     * Receives the outcome instead of invocation_promise_, if it is set.
+     * Receives the outcome instead of invocation_promise_, if has_result_ is
+     * set. The future of the caller owns the result, and the result keeps this
+     * invocation alive; when the future is gone nobody waits for the outcome.
      */
-    std::shared_ptr<invocation_result> result_;
+    boost::weak_ptr<invocation_result> result_;
+    bool has_result_{ false };
     std::atomic_bool result_delivered_{ false };
     bool urgent_;
     bool smart_routing_;
