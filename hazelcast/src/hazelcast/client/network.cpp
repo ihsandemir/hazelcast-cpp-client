@@ -1336,9 +1336,16 @@ Connection::write(
   std::shared_ptr<protocol::ClientMessage> message)
 {
     auto correlation_id = message->get_correlation_id();
-    auto* entry = new internal::socket::OutboundEntry{ correlation_id,
-                                                       std::move(message),
-                                                       client_invocation };
+    auto* entry =
+      client_invocation ? client_invocation->acquire_write_entry() : nullptr;
+    if (entry) {
+        entry->embedded = true;
+    } else {
+        entry = new internal::socket::OutboundEntry;
+    }
+    entry->correlation_id = correlation_id;
+    entry->message = std::move(message);
+    entry->invocation = client_invocation;
     // Mirrors the Java client: a thread writes only while the client is not
     // used concurrently, so that busy threads do not wait for each other.
     auto& detection = connection->client_context_.get_invocation_service()

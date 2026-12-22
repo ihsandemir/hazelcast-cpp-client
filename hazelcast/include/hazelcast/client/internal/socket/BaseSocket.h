@@ -17,7 +17,6 @@
 
 #include <boost/asio.hpp>
 #include <boost/format.hpp>
-#include <boost/lockfree/queue.hpp>
 #ifdef HZ_BUILD_WITH_SSL
 // Avoid <boost/asio/ssl.hpp> because in Boost <= 1.83 it transitively
 // includes rfc2818_verification, whose .ipp dereferences private
@@ -33,19 +32,13 @@
 #include "hazelcast/client/socket.h"
 #include "hazelcast/client/connection/Connection.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
+#include "hazelcast/client/internal/socket/outbound_entry.h"
 #include "hazelcast/client/socket_interceptor.h"
 
 namespace hazelcast {
 namespace client {
 namespace internal {
 namespace socket {
-
-struct OutboundEntry
-{
-    int64_t correlation_id;
-    std::shared_ptr<protocol::ClientMessage> message;
-    std::shared_ptr<spi::impl::ClientInvocation> invocation;
-};
 
 template<typename T>
 class BaseSocket : public hazelcast::client::socket
@@ -67,7 +60,6 @@ public:
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
       , socket_(io)
-      , write_queue_(WRITE_QUEUE_INITIAL_SIZE)
     {
     }
 
@@ -91,7 +83,6 @@ public:
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
       , socket_(io, context)
-      , write_queue_(WRITE_QUEUE_INITIAL_SIZE)
     {
     }
 #endif // HZ_BUILD_WITH_SSL
@@ -146,9 +137,8 @@ public:
       OutboundEntry* entry,
       bool write_through) override
     {
-        write_queue_.push(entry);
-        if (writing_.exchange(true)) {
-            // The current writer checks the queue again before it stops.
+        if (!write_queue_.push(entry)) {
+            // The current writer takes the entry before it stops.
             return true;
         }
         if (write_through && write_on_this_thread(connection)) {
@@ -209,8 +199,6 @@ public:
     }
 
 protected:
-    static constexpr std::size_t WRITE_QUEUE_INITIAL_SIZE = 128;
-
     void set_socket_options(const client::config::socket_options& options)
     {
         auto& lowestLayer = socket_.lowest_layer();
@@ -272,13 +260,7 @@ protected:
     }
 
     // @return true if there is nothing left to do for the writer
-    bool stop_writing()
-    {
-        // An exchange and not a store, so that the entries pushed before a
-        // failed attempt to become the writer are visible to empty().
-        writing_.exchange(false);
-        return write_queue_.empty() || writing_.exchange(true);
-    }
+    bool stop_writing() { return write_queue_.stop_writer(); }
 
     // Called by the writer on the thread of the caller. Writes as much as the
     // socket accepts. @return false if the strand has to continue the write.
@@ -346,7 +328,7 @@ protected:
     void clear_batch()
     {
         for (auto* entry : drain_batch_) {
-            delete entry;
+            OutboundEntry::release(entry);
         }
         drain_batch_.clear();
         batch_buffers_.clear();
@@ -356,8 +338,7 @@ protected:
     // buffers
     void fill_batch()
     {
-        OutboundEntry* e;
-        while (write_queue_.pop(e)) {
+        for (auto* e = write_queue_.take_all(); e; e = e->next) {
             drain_batch_.push_back(e);
         }
 
@@ -477,9 +458,10 @@ protected:
     // The invocations of the entries are notified by the connection
     void delete_queued_entries()
     {
-        OutboundEntry* e;
-        while (write_queue_.pop(e)) {
-            delete e;
+        for (auto* e = write_queue_.take_all(); e;) {
+            auto* next = e->next;
+            OutboundEntry::release(e);
+            e = next;
         }
     }
 
@@ -494,11 +476,10 @@ protected:
     boost::asio::ip::tcp::resolver& resolver_;
     T socket_;
 
-    // Lock-free MPSC write queue: user threads push, IO strand drains
-    boost::lockfree::queue<OutboundEntry*> write_queue_;
+    // User threads push, the writer drains
+    outbound_queue write_queue_;
 
-    // Strand-only state for batch writing
-    std::atomic<bool> writing_{ false };
+    // State of the writer for batch writing
     std::mutex close_mutex_;
     std::vector<OutboundEntry*> drain_batch_;
     std::vector<boost::asio::const_buffer> batch_buffers_;

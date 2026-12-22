@@ -30,6 +30,7 @@
 
 #include "hazelcast/util/Sync.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
+#include "hazelcast/client/internal/socket/outbound_entry.h"
 
 #include "hazelcast/client/spi/EventHandler.h"
 #include "hazelcast/client/spi/impl/invocation_anchor.h"
@@ -146,6 +147,18 @@ public:
     const connection::Connection* get_send_connection() const;
 
     /**
+     * @return the entry of this invocation for a write queue, or null if it
+     * is still in a queue from an earlier attempt
+     */
+    internal::socket::OutboundEntry* acquire_write_entry()
+    {
+        if (write_entry_.in_use.exchange(true, std::memory_order_acquire)) {
+            return nullptr;
+        }
+        return &write_entry_;
+    }
+
+    /**
      * @return the time this invocation was created if this is its first
      * attempt, which is a moment ago, and the current time otherwise
      */
@@ -204,6 +217,7 @@ private:
     std::atomic<bool> message_replaced_{ false };
     mutable std::mutex replaced_message_mutex_;
     std::shared_ptr<protocol::ClientMessage> replaced_message_;
+    internal::socket::OutboundEntry write_entry_;
     boost::uuids::uuid uuid_;
     int partition_id_;
     std::chrono::steady_clock::time_point start_time_;

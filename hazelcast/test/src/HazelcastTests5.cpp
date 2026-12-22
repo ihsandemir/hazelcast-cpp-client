@@ -4381,6 +4381,115 @@ TEST_F(
     client.shutdown().get();
 }
 
+TEST(outbound_queue_test, hands_the_entries_over_in_the_order_they_were_pushed)
+{
+    internal::socket::outbound_queue queue;
+    internal::socket::OutboundEntry entries[3];
+
+    ASSERT_TRUE(queue.push(&entries[0]));
+    ASSERT_FALSE(queue.push(&entries[1]));
+    ASSERT_FALSE(queue.push(&entries[2]));
+
+    auto* entry = queue.take_all();
+    ASSERT_EQ(&entries[0], entry);
+    ASSERT_EQ(&entries[1], entry->next);
+    ASSERT_EQ(&entries[2], entry->next->next);
+    ASSERT_EQ(nullptr, entry->next->next->next);
+    ASSERT_EQ(nullptr, queue.take_all());
+}
+
+TEST(outbound_queue_test, keeps_the_writer_while_entries_arrive)
+{
+    internal::socket::outbound_queue queue;
+    internal::socket::OutboundEntry entries[3];
+
+    ASSERT_TRUE(queue.push(&entries[0]));
+    ASSERT_EQ(&entries[0], queue.take_all());
+    // An entry which arrives before the writer stops is the writer's
+    ASSERT_FALSE(queue.push(&entries[1]));
+    ASSERT_FALSE(queue.stop_writer());
+    ASSERT_EQ(&entries[1], queue.take_all());
+    ASSERT_TRUE(queue.stop_writer());
+    // Stopping twice changes nothing
+    ASSERT_TRUE(queue.stop_writer());
+
+    ASSERT_TRUE(queue.push(&entries[2]));
+}
+
+TEST(outbound_queue_test, leaves_a_queue_without_writer_as_it_is_when_emptied)
+{
+    internal::socket::outbound_queue queue;
+    internal::socket::OutboundEntry entry;
+
+    // What a thread does which discards the entries of a closed socket
+    ASSERT_EQ(nullptr, queue.take_all());
+
+    ASSERT_TRUE(queue.push(&entry));
+}
+
+TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
+{
+    constexpr int threads = 8;
+    constexpr int entries_per_thread = 20000;
+    internal::socket::outbound_queue queue;
+    std::vector<std::vector<internal::socket::OutboundEntry>> entries(threads);
+    for (auto& of_thread : entries) {
+        of_thread =
+          std::vector<internal::socket::OutboundEntry>(entries_per_thread);
+    }
+    std::atomic<int> writers{ 0 };
+    std::atomic<bool> two_writers{ false };
+    std::atomic<int> taken{ 0 };
+    std::atomic<bool> out_of_order{ false };
+    std::vector<std::thread> pushers;
+    for (int t = 0; t < threads; ++t) {
+        pushers.emplace_back([&, t] {
+            for (int i = 0; i < entries_per_thread; ++i) {
+                auto& entry = entries[t][i];
+                entry.correlation_id = i;
+                if (!queue.push(&entry)) {
+                    continue;
+                }
+                // This thread is the writer until it stops
+                if (writers.fetch_add(1) != 0) {
+                    two_writers = true;
+                }
+                std::vector<int64_t> last(threads, -1);
+                do {
+                    for (auto* e = queue.take_all(); e; e = e->next) {
+                        auto owner = static_cast<int>(
+                          std::find_if(
+                            entries.begin(),
+                            entries.end(),
+                            [e](const std::vector<
+                                internal::socket::OutboundEntry>& v) {
+                                return e >= v.data() && e < v.data() + v.size();
+                            }) -
+                          entries.begin());
+                        if (e->correlation_id <= last[owner]) {
+                            out_of_order = true;
+                        }
+                        last[owner] = e->correlation_id;
+                        ++taken;
+                    }
+                    writers.fetch_sub(1);
+                    if (queue.stop_writer()) {
+                        break;
+                    }
+                    writers.fetch_add(1);
+                } while (true);
+            }
+        });
+    }
+    for (auto& pusher : pushers) {
+        pusher.join();
+    }
+
+    ASSERT_FALSE(two_writers);
+    ASSERT_FALSE(out_of_order);
+    ASSERT_EQ(threads * entries_per_thread, taken);
+}
+
 /**
  * Completes a result the way the client does, without a member.
  */
