@@ -20,7 +20,7 @@
 #include <chrono>
 #include <memory>
 
-#include <boost/unordered/concurrent_flat_map.hpp>
+#include "hazelcast/client/spi/impl/invocation_registry.h"
 
 #include "hazelcast/util/concurrency_detection.h"
 #include "hazelcast/util/export.h"
@@ -128,8 +128,7 @@ private:
     bool backup_acks_enabled_;
     bool fail_on_indeterminate_operation_state_;
     std::chrono::milliseconds backup_timeout_;
-    boost::concurrent_flat_map<int64_t, std::shared_ptr<ClientInvocation>>
-      invocations_;
+    invocation_registry<ClientInvocation> invocations_;
     // The window of the Java client's hazelcast.client.concurrent.window.ms
     util::concurrency_detection concurrency_detection_{
         std::chrono::milliseconds(100)

@@ -846,11 +846,8 @@ ClientInvocationServiceImpl::shutdown()
 
     // The connections are closed at this point. The future of an invocation
     // keeps the invocation, so the invocation has to fail here.
-    std::vector<std::shared_ptr<ClientInvocation>> invocations;
-    invocations_.cvisit_all(
-      [&](const auto& entry) { invocations.push_back(entry.second); });
-    for (auto& invocation : invocations) {
-        invocation->notify_exception_with_owned_permission(
+    for (auto& entry : invocations_.snapshot()) {
+        entry.second->notify_exception_with_owned_permission(
           std::make_exception_ptr(boost::enable_current_exception(
             exception::hazelcast_client_not_active(
               "ClientInvocationServiceImpl::shutdown",
@@ -951,16 +948,13 @@ ClientInvocationServiceImpl::register_invocation(
 bool
 ClientInvocationServiceImpl::deregister_invocation(int64_t correlation_id)
 {
-    return invocations_.erase(correlation_id) > 0;
+    return invocations_.erase(correlation_id);
 }
 
 std::shared_ptr<ClientInvocation>
 ClientInvocationServiceImpl::get_invocation(int64_t correlation_id)
 {
-    std::shared_ptr<ClientInvocation> result;
-    invocations_.visit(correlation_id,
-                       [&result](const auto& pair) { result = pair.second; });
-    return result;
+    return invocations_.get(correlation_id);
 }
 
 spi::ClientContext&
@@ -986,13 +980,10 @@ ClientInvocationServiceImpl::notify_connection_closed(
   const std::shared_ptr<connection::Connection>& connection,
   const std::string& reason)
 {
-    std::vector<std::pair<int64_t, std::shared_ptr<ClientInvocation>>> to_fail;
-    invocations_.cvisit_all([&](const auto& entry) {
-        if (entry.second->get_send_connection() == connection.get()) {
-            to_fail.push_back(entry);
+    for (auto& p : invocations_.snapshot()) {
+        if (p.second->get_send_connection() != connection.get()) {
+            continue;
         }
-    });
-    for (auto& p : to_fail) {
         deregister_invocation(p.first);
         p.second->notify_exception(
           p.first,
@@ -1005,9 +996,12 @@ void
 ClientInvocationServiceImpl::check_backup_timeouts(
   std::chrono::milliseconds backup_timeout)
 {
-    invocations_.erase_if([&](auto& entry) {
-        return entry.second->detect_and_handle_backup_timeout(backup_timeout);
-    });
+    for (auto& entry : invocations_.snapshot()) {
+        if (entry.second->detect_and_handle_backup_timeout(backup_timeout)) {
+            // A correlation id is given once, so this removes that entry
+            invocations_.erase(entry.first);
+        }
+    }
 }
 
 void

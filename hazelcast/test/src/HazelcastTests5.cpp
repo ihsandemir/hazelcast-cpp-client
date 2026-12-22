@@ -4381,6 +4381,88 @@ TEST_F(
     client.shutdown().get();
 }
 
+TEST(invocation_registry_test, finds_and_removes_what_was_registered)
+{
+    spi::impl::invocation_registry<int> registry;
+    auto one = std::make_shared<int>(1);
+    auto two = std::make_shared<int>(2);
+
+    registry.insert_or_assign(1, one);
+    registry.insert_or_assign(2, two);
+
+    ASSERT_EQ(one, registry.get(1));
+    ASSERT_EQ(two, registry.get(2));
+    ASSERT_EQ(nullptr, registry.get(3));
+    ASSERT_EQ(2U, registry.snapshot().size());
+
+    ASSERT_TRUE(registry.erase(1));
+    ASSERT_FALSE(registry.erase(1));
+    ASSERT_EQ(nullptr, registry.get(1));
+    ASSERT_EQ(two, registry.get(2));
+    // The registry holds no reference to what was removed
+    ASSERT_EQ(1, one.use_count());
+}
+
+TEST(invocation_registry_test, keeps_invocations_whose_ids_lead_to_one_slot)
+{
+    spi::impl::invocation_registry<int> registry;
+    // More ids than the registry can have slots, so many share a slot
+    constexpr int64_t count = 100000;
+    std::vector<std::shared_ptr<int>> values;
+    for (int64_t id = 1; id <= count; ++id) {
+        values.push_back(std::make_shared<int>(static_cast<int>(id)));
+        registry.insert_or_assign(id, values.back());
+    }
+
+    ASSERT_EQ(static_cast<std::size_t>(count), registry.snapshot().size());
+    for (int64_t id = 1; id <= count; ++id) {
+        ASSERT_EQ(values[id - 1], registry.get(id));
+    }
+    for (int64_t id = 1; id <= count; id += 2) {
+        ASSERT_TRUE(registry.erase(id));
+    }
+    for (int64_t id = 1; id <= count; ++id) {
+        ASSERT_EQ(id % 2 == 0 ? values[id - 1] : nullptr, registry.get(id));
+    }
+    ASSERT_EQ(static_cast<std::size_t>(count / 2), registry.snapshot().size());
+    for (int64_t id = 2; id <= count; id += 2) {
+        ASSERT_TRUE(registry.erase(id));
+    }
+    ASSERT_TRUE(registry.snapshot().empty());
+    // A slot which became free is used again
+    registry.insert_or_assign(count + 1, values[0]);
+    ASSERT_EQ(values[0], registry.get(count + 1));
+}
+
+TEST(invocation_registry_test, serves_threads_which_register_and_remove)
+{
+    spi::impl::invocation_registry<int> registry;
+    constexpr int threads = 8;
+    constexpr int64_t ids_per_thread = 50000;
+    std::atomic<int64_t> next_id{ 0 };
+    std::atomic<bool> failed{ false };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&] {
+            auto value = std::make_shared<int>(0);
+            for (int64_t i = 0; i < ids_per_thread; ++i) {
+                auto id = ++next_id;
+                registry.insert_or_assign(id, value);
+                if (registry.get(id) != value || !registry.erase(id) ||
+                    registry.get(id)) {
+                    failed = true;
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_FALSE(failed);
+    ASSERT_TRUE(registry.snapshot().empty());
+}
+
 TEST(outbound_queue_test, hands_the_entries_over_in_the_order_they_were_pushed)
 {
     internal::socket::outbound_queue queue;
