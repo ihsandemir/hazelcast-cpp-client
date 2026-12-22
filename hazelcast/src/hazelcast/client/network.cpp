@@ -1343,9 +1343,13 @@ Connection::write(
     // used concurrently, so that busy threads do not wait for each other.
     auto& detection = connection->client_context_.get_invocation_service()
                         .get_concurrency_detection();
+    // The clock is read once for each attempt, when the invocation is created
+    auto now = client_invocation ? util::concurrency_detection::to_nanos(
+                                     client_invocation->recent_time())
+                                 : util::concurrency_detection::now();
     if (connection->socket_->enqueue_write(
-          connection, entry, !detection.is_detected())) {
-        detection.on_detected();
+          connection, entry, !detection.is_detected(now))) {
+        detection.on_detected(now);
     }
 }
 

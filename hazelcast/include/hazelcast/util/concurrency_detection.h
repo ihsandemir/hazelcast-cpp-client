@@ -40,14 +40,18 @@ public:
     {
     }
 
-    bool is_detected() const
+    bool is_detected() const { return is_detected(now()); }
+
+    /// @param now_nanos a recent reading of now(), to save reading the clock
+    bool is_detected(int64_t now_nanos) const
     {
-        return now() - expiration_.load(std::memory_order_relaxed) < 0;
+        return now_nanos - expiration_.load(std::memory_order_relaxed) < 0;
     }
 
-    void on_detected()
+    void on_detected() { on_detected(now()); }
+
+    void on_detected(int64_t now_nanos)
     {
-        auto now_nanos = now();
         // Only move the expiration when half the window has passed, so that
         // threads that detect concurrency all the time rarely write to it.
         if (now_nanos - (expiration_.load(std::memory_order_relaxed) -
@@ -57,14 +61,16 @@ public:
         }
     }
 
-private:
-    static int64_t now()
+    static int64_t now() { return to_nanos(std::chrono::steady_clock::now()); }
+
+    static int64_t to_nanos(std::chrono::steady_clock::time_point time)
     {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                 std::chrono::steady_clock::now().time_since_epoch())
+                 time.time_since_epoch())
           .count();
     }
 
+private:
     const int64_t window_;
     const int64_t half_window_;
     std::atomic<int64_t> expiration_;

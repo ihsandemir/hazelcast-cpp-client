@@ -145,6 +145,17 @@ public:
      */
     const connection::Connection* get_send_connection() const;
 
+    /**
+     * @return the time this invocation was created if this is its first
+     * attempt, which is a moment ago, and the current time otherwise
+     */
+    std::chrono::steady_clock::time_point recent_time() const
+    {
+        return invoke_count_.load(std::memory_order_relaxed) <= 1
+                 ? start_time_
+                 : std::chrono::steady_clock::now();
+    }
+
     void wait_invoked() const;
 
     void set_send_connection(
