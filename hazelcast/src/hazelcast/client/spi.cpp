@@ -1876,7 +1876,10 @@ ClientInvocation::ClientInvocation(
   , start_time_(std::chrono::steady_clock::now())
   , retry_pause_(invocation_service_.get_invocation_retry_pause())
   , object_name_(name)
-  , connection_(conn)
+  // The connection's own reference count: the handle given here may be one
+  // of the connection manager's per thread handles, which do not live as
+  // long as the connection.
+  , connection_(conn ? conn->shared_from_this() : nullptr)
   , bound_to_single_connection_(conn != nullptr)
   , invoke_count_(0)
   , urgent_(false)

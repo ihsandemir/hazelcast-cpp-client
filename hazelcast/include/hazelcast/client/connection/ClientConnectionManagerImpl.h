@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <random>
@@ -207,28 +208,53 @@ private:
     public:
         using value_type = map_type::value_type;
 
+        /**
+         * Locks only the stripe of the calling thread and counts a reference
+         * on the stripe's own handle of the connection, so a thread which
+         * invokes writes to no memory that the other threads write to.
+         */
         std::shared_ptr<Connection> get(boost::uuids::uuid uuid) const
         {
+            auto& s = stripes_[stripe_of_this_thread()];
+            std::lock_guard<std::mutex> guard(s.mutex);
+            for (const auto& e : s.connections) {
+                if (e.first == uuid) {
+                    return e.second;
+                }
+            }
             std::shared_ptr<Connection> connection;
             map_.cvisit(uuid,
                         [&](const value_type& e) { connection = e.second; });
-            return connection;
+            if (!connection) {
+                return connection;
+            }
+            // A handle with a reference count of its own
+            auto holder =
+              std::make_shared<std::shared_ptr<Connection>>(connection);
+            s.connections.emplace_back(
+              uuid, std::shared_ptr<Connection>(holder, connection.get()));
+            return s.connections.back().second;
         }
 
         void put(boost::uuids::uuid uuid,
                  const std::shared_ptr<Connection>& connection)
         {
+            std::lock_guard<std::mutex> guard(write_mutex_);
             map_.insert_or_assign(uuid, connection);
+            changed();
         }
 
         /// Removes the entry only if it holds this connection
         bool remove(boost::uuids::uuid uuid,
                     const std::shared_ptr<Connection>& connection)
         {
-            return map_.erase_if(uuid, [&](const value_type& e) {
+            std::lock_guard<std::mutex> guard(write_mutex_);
+            bool removed = map_.erase_if(uuid, [&](const value_type& e) {
                 return e.second == connection ||
                        (e.second && connection && *e.second == *connection);
             }) > 0;
+            changed();
+            return removed;
         }
 
         std::vector<std::shared_ptr<Connection>> values() const
@@ -246,12 +272,50 @@ private:
             return result;
         }
 
-        bool empty() const { return map_.empty(); }
+        bool empty() const { return empty_.load(std::memory_order_acquire); }
 
-        void clear() { map_.clear(); }
+        void clear()
+        {
+            std::lock_guard<std::mutex> guard(write_mutex_);
+            map_.clear();
+            changed();
+        }
 
     private:
+        static constexpr std::size_t STRIPES = 256;
+
+        struct stripe
+        {
+            std::mutex mutex;
+            std::vector<
+              std::pair<boost::uuids::uuid, std::shared_ptr<Connection>>>
+              connections;
+            // Keeps two stripes on different cache lines
+            char padding[128];
+        };
+
+        static std::size_t stripe_of_this_thread()
+        {
+            static std::atomic<std::size_t> next_stripe{ 0 };
+            thread_local const std::size_t stripe =
+              next_stripe.fetch_add(1) % STRIPES;
+            return stripe;
+        }
+
+        /// Called with write_mutex_ after the map changed
+        void changed()
+        {
+            empty_.store(map_.empty(), std::memory_order_release);
+            for (auto& s : stripes_) {
+                std::lock_guard<std::mutex> guard(s.mutex);
+                s.connections.clear();
+            }
+        }
+
         map_type map_;
+        std::mutex write_mutex_;
+        std::atomic<bool> empty_{ true };
+        mutable std::array<stripe, STRIPES> stripes_;
     };
 
     static constexpr size_t EXECUTOR_CORE_POOL_SIZE = 10;
