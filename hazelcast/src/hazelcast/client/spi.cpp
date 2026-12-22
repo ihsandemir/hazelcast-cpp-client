@@ -1129,7 +1129,15 @@ void
 ClientResponseHandler::enqueue(
   std::vector<std::shared_ptr<protocol::ClientMessage>>& messages)
 {
-    auto& q = *queues_[pick_queue()];
+    bool awake = false;
+    auto& q = *queues_[pick_queue(awake)];
+    if (dynamic_ && !awake && messages.size() == 1) {
+        // Waking a thread for one response costs this thread as much as
+        // waking the caller, and the response one more thread switch.
+        process(std::move(messages.front()));
+        messages.clear();
+        return;
+    }
     bool wake = false;
     {
         std::lock_guard<std::mutex> lock(q.mutex);
@@ -1148,7 +1156,7 @@ ClientResponseHandler::enqueue(
 }
 
 size_t
-ClientResponseHandler::pick_queue()
+ClientResponseHandler::pick_queue(bool& awake)
 {
     // A thread which is awake takes the responses without a system call, and
     // the responses it gets keep it awake. So the first thread that is awake
@@ -1158,6 +1166,7 @@ ClientResponseHandler::pick_queue()
         auto& q = *queues_[index];
         if (!q.pending.load(std::memory_order_relaxed) &&
             !q.sleeping.load(std::memory_order_relaxed)) {
+            awake = true;
             return index;
         }
     }

@@ -222,7 +222,9 @@ public:
      * If true, which is the default, the IO thread processes a response itself
      * unless several threads used the client at the same time in the last 100
      * milliseconds; only then do the response threads process the responses.
-     * A thread switch costs more than it saves when the client is not busy.
+     * Even then the IO thread processes a response which arrives alone while
+     * every response thread sleeps. A thread switch costs more than it saves
+     * when the client is not busy.
      * If false, the response threads process every response. Has no effect when
      * hazelcast.client.response.thread.count is 0.
      */

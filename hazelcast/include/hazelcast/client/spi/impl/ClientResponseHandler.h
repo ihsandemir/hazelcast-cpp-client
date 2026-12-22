@@ -69,7 +69,8 @@ public:
 
     /**
      * Queues the responses to one response thread, with one lock and at most
-     * one wake-up, and clears them.
+     * one wake-up, and clears them. A single response is processed on the
+     * calling thread if the response threads are dynamic and none is awake.
      */
     void enqueue(
       std::vector<std::shared_ptr<protocol::ClientMessage>>& messages);
@@ -88,8 +89,11 @@ private:
 
     void run(int thread_index);
 
-    /// The response thread that gets the next responses
-    size_t pick_queue();
+    /**
+     * The response thread that gets the next responses
+     * @param awake set if the thread is awake and has nothing waiting
+     */
+    size_t pick_queue(bool& awake);
 
     void process_response(const ResponseEntry& entry);
 
