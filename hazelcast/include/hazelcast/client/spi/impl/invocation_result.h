@@ -70,7 +70,8 @@ class decoded_invocation_result : public invocation_result
 {
 public:
     /**
-     * @param guard closed before the client destroys what the decoder uses
+     * @param guard closed before the client destroys what the decoder uses;
+     * null if the decoder uses nothing of the client
      */
     decoded_invocation_result(Decoder decoder,
                               std::shared_ptr<util::lifetime_guard> guard)
@@ -134,7 +135,7 @@ public:
         }
         try {
             response->wrap_for_read();
-            state->set_value_deferred(state->decoder(*response));
+            set_decoded(*state, *response, std::is_void<T>());
         } catch (...) {
             return set_exception(boost::current_exception(), may_block);
         }
@@ -174,10 +175,29 @@ private:
             return boost::detail::shared_state<T>::get(lock);
         }
 
-        const T& get_sh(boost::unique_lock<boost::mutex>& lock) override
+        typename boost::detail::shared_state<T>::shared_future_get_result_type
+        get_sh(boost::unique_lock<boost::mutex>& lock) override
         {
             decode(lock);
             return boost::detail::shared_state<T>::get_sh(lock);
+        }
+
+        void store(protocol::ClientMessage& message, std::false_type)
+        {
+            this->result = decoder(message);
+        }
+
+        /// A response without a value
+        void store(protocol::ClientMessage& message, std::true_type)
+        {
+            decoder(message);
+        }
+
+        void leave_guard()
+        {
+            if (guard) {
+                guard->leave();
+            }
         }
 
         /// Decodes the response once, on the first thread which reads the value
@@ -190,7 +210,7 @@ private:
             auto message = std::move(response);
             response.reset();
             try {
-                if (!guard->enter()) {
+                if (guard && !guard->enter()) {
                     BOOST_THROW_EXCEPTION(
                       exception::hazelcast_client_not_active(
                         "decoded_invocation_result::decode",
@@ -198,18 +218,33 @@ private:
                 }
                 try {
                     message->wrap_for_read();
-                    this->result = decoder(*message);
+                    store(*message, std::is_void<T>());
                 } catch (...) {
-                    guard->leave();
+                    leave_guard();
                     throw;
                 }
-                guard->leave();
+                leave_guard();
             } catch (...) {
                 this->exception = boost::current_exception();
                 throw;
             }
         }
     };
+
+    static void set_decoded(owning_state& state,
+                            protocol::ClientMessage& response,
+                            std::false_type)
+    {
+        state.set_value_deferred(state.decoder(response));
+    }
+
+    static void set_decoded(owning_state& state,
+                            protocol::ClientMessage& response,
+                            std::true_type)
+    {
+        state.decoder(response);
+        state.set_value_deferred();
+    }
 
     static bool finish(owning_state& state, bool may_block)
     {

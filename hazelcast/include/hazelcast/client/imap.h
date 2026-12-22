@@ -1239,7 +1239,7 @@ protected:
         return proxy::IMapImpl::replace_data(key_data, value_data);
     }
 
-    virtual boost::future<protocol::ClientMessage> set_internal(
+    virtual boost::future<void> set_internal(
       const serialization::pimpl::data& key_data,
       const serialization::pimpl::data& value_data,
       std::chrono::milliseconds ttl)

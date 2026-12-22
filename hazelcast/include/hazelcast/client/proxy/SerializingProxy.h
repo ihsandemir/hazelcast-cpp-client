@@ -53,6 +53,11 @@ public:
                                    [](boost::future<T> f) { f.get(); });
     }
 
+    static boost::future<void> to_void_future(boost::future<void> future)
+    {
+        return future;
+    }
+
 protected:
     SerializingProxy(spi::ClientContext& context,
                      const std::string& object_name);
@@ -75,6 +80,14 @@ protected:
     void invoke_on_key_owner(
       protocol::ClientMessage& request,
       const serialization::pimpl::data& key_data,
+      std::shared_ptr<spi::impl::invocation_result> result);
+
+    void invoke(protocol::ClientMessage& request,
+                std::shared_ptr<spi::impl::invocation_result> result);
+
+    void invoke_on_partition(
+      protocol::ClientMessage& request,
+      int partition_id,
       std::shared_ptr<spi::impl::invocation_result> result);
 
     boost::future<protocol::ClientMessage> invoke_on_member(
@@ -341,17 +354,28 @@ protected:
         return entries;
     }
 
+    /**
+     * The three functions below decode the response directly into the returned
+     * future, without a continuation: the thread which receives the response
+     * wakes the caller up itself.
+     */
     template<typename T>
     boost::future<T> invoke_and_get_future(protocol::ClientMessage& request)
     {
-        return decode<T>(invoke(request));
+        auto result = make_result<T>();
+        auto future = result->get_future();
+        invoke(request, std::move(result));
+        return future;
     }
 
     template<typename T>
     boost::future<T> invoke_and_get_future(protocol::ClientMessage& request,
                                            int partition_id)
     {
-        return decode<T>(invoke_on_partition(request, partition_id));
+        auto result = make_result<T>();
+        auto future = result->get_future();
+        invoke_on_partition(request, partition_id, std::move(result));
+        return future;
     }
 
     template<typename T>
@@ -359,7 +383,10 @@ protected:
       protocol::ClientMessage& request,
       const serialization::pimpl::data& key)
     {
-        return decode<T>(invoke_on_key_owner(request, key));
+        auto result = make_result<T>();
+        auto future = result->get_future();
+        invoke_on_key_owner(request, key, std::move(result));
+        return future;
     }
 
 protected:
@@ -420,6 +447,47 @@ protected:
                           auto msg = f.get();
                           return *msg.get_first_var_sized_field<T>();
                       });
+    }
+
+    /// Reads the value from the response; needs nothing of the client
+    template<typename T>
+    struct response_decoder
+    {
+        T operator()(protocol::ClientMessage& response) const
+        {
+            return decode(response, std::is_void<T>(), std::is_trivial<T>());
+        }
+
+    private:
+        static void decode(protocol::ClientMessage&,
+                           std::true_type,
+                           std::false_type)
+        {
+        }
+
+        static T decode(protocol::ClientMessage& response,
+                        std::false_type,
+                        std::true_type)
+        {
+            return response.get_first_fixed_sized_field<T>();
+        }
+
+        static T decode(protocol::ClientMessage& response,
+                        std::false_type,
+                        std::false_type)
+        {
+            return *response.get_first_var_sized_field<T>();
+        }
+    };
+
+    template<typename T>
+    std::shared_ptr<
+      spi::impl::decoded_invocation_result<T, response_decoder<T>>>
+    make_result()
+    {
+        return std::make_shared<
+          spi::impl::decoded_invocation_result<T, response_decoder<T>>>(
+          response_decoder<T>(), nullptr);
     }
 
     serialization::pimpl::SerializationService& serialization_service_;

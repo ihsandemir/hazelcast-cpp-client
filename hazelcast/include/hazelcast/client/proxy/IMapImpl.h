@@ -156,10 +156,9 @@ protected:
       const serialization::pimpl::data& key,
       const serialization::pimpl::data& value);
 
-    boost::future<protocol::ClientMessage> set(
-      const serialization::pimpl::data& key,
-      const serialization::pimpl::data& value,
-      std::chrono::milliseconds ttl);
+    boost::future<void> set(const serialization::pimpl::data& key,
+                            const serialization::pimpl::data& value,
+                            std::chrono::milliseconds ttl);
 
     boost::future<protocol::ClientMessage> lock(
       const serialization::pimpl::data& key);
