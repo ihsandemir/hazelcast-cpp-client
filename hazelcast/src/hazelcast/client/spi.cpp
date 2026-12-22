@@ -1129,38 +1129,45 @@ void
 ClientResponseHandler::enqueue(
   std::vector<std::shared_ptr<protocol::ClientMessage>>& messages)
 {
-    for (size_t index = 0; index < queues_.size(); ++index) {
-        auto& q = *queues_[index];
-        bool queued = false;
-        bool wake = false;
-        {
-            std::lock_guard<std::mutex> lock(q.mutex);
-            for (auto& message : messages) {
-                if (!message) {
-                    // An earlier queue took it
-                    continue;
-                }
-                // AbstractCallIdSequence::next() monotonically increases.
-                // if it goes beyond int64_t MAX, it will wrap to negative
-                // number.
-                auto correlation_id = message->get_correlation_id();
-                if (static_cast<size_t>(std::abs(correlation_id) %
-                                        queues_.size()) == index) {
-                    q.entries.push_back(
-                      ResponseEntry{ correlation_id, std::move(message) });
-                    queued = true;
-                }
-            }
-            if (queued) {
-                q.pending.store(true, std::memory_order_release);
-                wake = q.sleeping;
-            }
+    auto& q = *queues_[pick_queue()];
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(q.mutex);
+        for (auto& message : messages) {
+            auto correlation_id = message->get_correlation_id();
+            q.entries.push_back(
+              ResponseEntry{ correlation_id, std::move(message) });
         }
-        if (wake) {
-            q.cv.notify_one();
-        }
+        q.pending.store(true, std::memory_order_release);
+        wake = q.sleeping.load(std::memory_order_relaxed);
+    }
+    if (wake) {
+        q.cv.notify_one();
     }
     messages.clear();
+}
+
+size_t
+ClientResponseHandler::pick_queue()
+{
+    // A thread which is awake takes the responses without a system call, and
+    // the responses it gets keep it awake. So the first thread that is awake
+    // and has taken what it was given gets them: the client uses as few
+    // threads as keep up, and the others sleep.
+    for (size_t index = 0; index < queues_.size(); ++index) {
+        auto& q = *queues_[index];
+        if (!q.pending.load(std::memory_order_relaxed) &&
+            !q.sleeping.load(std::memory_order_relaxed)) {
+            return index;
+        }
+    }
+    for (size_t index = 0; index < queues_.size(); ++index) {
+        if (!queues_[index]->pending.load(std::memory_order_relaxed)) {
+            return index;
+        }
+    }
+    // Every thread has responses waiting
+    return next_queue_.fetch_add(1, std::memory_order_relaxed) % queues_.size();
 }
 
 namespace {
@@ -1176,7 +1183,7 @@ cpu_relax()
 
 // A response thread waits awake only if its responses come, on average,
 // closer together than the wait divided by this
-constexpr int SPINS_PER_GAP = 5;
+constexpr int SPINS_PER_GAP = 10;
 } // namespace
 
 void
@@ -1206,10 +1213,10 @@ ClientResponseHandler::run(int thread_index)
         }
         {
             std::unique_lock<std::mutex> lock(q.mutex);
-            q.sleeping = true;
+            q.sleeping.store(true, std::memory_order_relaxed);
             q.cv.wait(lock,
                       [&]() { return !q.entries.empty() || !running_.load(); });
-            q.sleeping = false;
+            q.sleeping.store(false, std::memory_order_relaxed);
             if (q.entries.empty()) {
                 // Not running and nothing left
                 return;

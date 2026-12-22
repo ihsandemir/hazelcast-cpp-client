@@ -234,7 +234,7 @@ public:
      * sleeps. The default is 100. A thread that is awake takes the next
      * response at once, and the IO thread which hands it over needs no system
      * call to wake it. A thread waits awake only while its responses come, on
-     * average, less than a fifth of this time apart, so that the wait costs
+     * average, less than a tenth of this time apart, so that the wait costs
      * no more CPU time than sleeping and waking would; a client with little
      * to do sleeps at once. With 0 a response thread never waits awake.
      */

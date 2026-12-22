@@ -68,8 +68,8 @@ public:
     void process(std::shared_ptr<protocol::ClientMessage> message);
 
     /**
-     * Queues each response to the response thread correlation_id %
-     * thread_count, with one lock and one wake-up per thread, and clears them.
+     * Queues the responses to one response thread, with one lock and at most
+     * one wake-up, and clears them.
      */
     void enqueue(
       std::vector<std::shared_ptr<protocol::ClientMessage>>& messages);
@@ -82,11 +82,14 @@ private:
         std::vector<ResponseEntry> entries;
         // Set with entries, so that the thread can watch for them unlocked
         std::atomic<bool> pending{ false };
-        // Guarded by the mutex: the thread waits on the cv
-        bool sleeping = false;
+        // Written with the mutex held: the thread waits on the cv
+        std::atomic<bool> sleeping{ false };
     };
 
     void run(int thread_index);
+
+    /// The response thread that gets the next responses
+    size_t pick_queue();
 
     void process_response(const ResponseEntry& entry);
 
@@ -100,6 +103,7 @@ private:
     std::vector<std::unique_ptr<ResponseQueue>> queues_;
     std::vector<std::thread> threads_;
     std::atomic<bool> running_{ false };
+    std::atomic<size_t> next_queue_{ 0 };
 };
 
 } // namespace impl
