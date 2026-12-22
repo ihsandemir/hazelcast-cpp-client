@@ -1233,13 +1233,14 @@ public:
 
     inline void set(const std::string& value, bool is_final = false)
     {
-        auto h = reinterpret_cast<frame_header_type*>(
-          wr_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS));
+        // The header and the characters are taken with one call
         int32_t len = (int32_t)value.length();
+        auto* frame = wr_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS + len);
+        auto h = reinterpret_cast<frame_header_type*>(frame);
         h->frame_len = (int32_t)SIZE_OF_FRAME_LENGTH_AND_FLAGS + len;
         h->flags = is_final ? IS_FINAL_FLAG : DEFAULT_FLAGS;
 
-        memcpy(wr_ptr(len), &value[0], len);
+        memcpy(frame + SIZE_OF_FRAME_LENGTH_AND_FLAGS, value.data(), len);
     }
 
     inline void set(const std::string* value)
@@ -1333,11 +1334,12 @@ public:
         }
         auto& bytes = value.to_byte_array();
         auto frame_length = SIZE_OF_FRAME_LENGTH_AND_FLAGS + bytes.size();
-        auto* header = reinterpret_cast<frame_header_type*>(
-          wr_ptr(frame_length, SIZE_OF_FRAME_LENGTH_AND_FLAGS));
+        auto* frame = wr_ptr(frame_length);
+        auto* header = reinterpret_cast<frame_header_type*>(frame);
         header->frame_len = (int32_t)frame_length;
         header->flags = is_final ? IS_FINAL_FLAG : DEFAULT_FLAGS;
-        append(&bytes[0], bytes.size());
+        std::memcpy(
+          frame + SIZE_OF_FRAME_LENGTH_AND_FLAGS, bytes.data(), bytes.size());
 
         const auto& replicated_schemas = value.schemas_will_be_replicated();
 
