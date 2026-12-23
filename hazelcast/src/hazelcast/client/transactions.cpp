@@ -342,14 +342,13 @@ TransactionalMapImpl::contains_key_data(const serialization::pimpl::data& key)
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::get_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+TransactionalMapImpl::get_request(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::transactionalmap_get_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<int>
@@ -370,9 +369,9 @@ TransactionalMapImpl::is_empty()
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::put_data(const serialization::pimpl::data& key,
-                               const serialization::pimpl::data& value)
+protocol::ClientMessage
+TransactionalMapImpl::put_request(const serialization::pimpl::data& key,
+                                  const serialization::pimpl::data& value)
 {
 
     auto request = protocol::codec::transactionalmap_put_encode(
@@ -384,8 +383,7 @@ TransactionalMapImpl::put_data(const serialization::pimpl::data& key,
       std::chrono::duration_cast<std::chrono::milliseconds>(get_timeout())
         .count());
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<void>
@@ -402,8 +400,8 @@ TransactionalMapImpl::set_data(const serialization::pimpl::data& key,
     return to_void_future(invoke(request));
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::put_if_absent_data(
+protocol::ClientMessage
+TransactionalMapImpl::put_if_absent_request(
   const serialization::pimpl::data& key,
   const serialization::pimpl::data& value)
 {
@@ -414,13 +412,12 @@ TransactionalMapImpl::put_if_absent_data(
       key,
       value);
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::replace_data(const serialization::pimpl::data& key,
-                                   const serialization::pimpl::data& value)
+protocol::ClientMessage
+TransactionalMapImpl::replace_request(const serialization::pimpl::data& key,
+                                      const serialization::pimpl::data& value)
 {
     auto request = protocol::codec::transactionalmap_replace_encode(
       get_name(),
@@ -429,8 +426,7 @@ TransactionalMapImpl::replace_data(const serialization::pimpl::data& key,
       key,
       value);
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<bool>
@@ -449,14 +445,13 @@ TransactionalMapImpl::replace_data(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::remove_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+TransactionalMapImpl::remove_request(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::transactionalmap_remove_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<void>
@@ -482,18 +477,18 @@ TransactionalMapImpl::remove_data(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMapImpl::key_set_data()
+protocol::ClientMessage
+TransactionalMapImpl::key_set_request()
 {
     auto request = protocol::codec::transactionalmap_keyset_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id());
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMapImpl::key_set_data(const serialization::pimpl::data& predicate)
+protocol::ClientMessage
+TransactionalMapImpl::key_set_request(
+  const serialization::pimpl::data& predicate)
 {
     auto request = protocol::codec::transactionalmap_keysetwithpredicate_encode(
       get_name(),
@@ -501,22 +496,21 @@ TransactionalMapImpl::key_set_data(const serialization::pimpl::data& predicate)
       util::get_current_thread_id(),
       predicate);
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMapImpl::values_data()
+protocol::ClientMessage
+TransactionalMapImpl::values_request()
 {
     auto request = protocol::codec::transactionalmap_values_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id());
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMapImpl::values_data(const serialization::pimpl::data& predicate)
+protocol::ClientMessage
+TransactionalMapImpl::values_request(
+  const serialization::pimpl::data& predicate)
 {
     auto request = protocol::codec::transactionalmap_valueswithpredicate_encode(
       get_name(),
@@ -524,8 +518,7 @@ TransactionalMapImpl::values_data(const serialization::pimpl::data& predicate)
       util::get_current_thread_id(),
       predicate);
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 TransactionalMultiMapImpl::TransactionalMultiMapImpl(
@@ -549,14 +542,13 @@ TransactionalMultiMapImpl::put_data(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMultiMapImpl::get_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+TransactionalMultiMapImpl::get_request(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::transactionalmultimap_get_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<bool>
@@ -573,14 +565,13 @@ TransactionalMultiMapImpl::remove(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMultiMapImpl::remove_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+TransactionalMultiMapImpl::remove_request(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::transactionalmultimap_remove_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<int>

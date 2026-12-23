@@ -222,9 +222,9 @@ protected:
       const std::vector<serialization::pimpl::data>& keys,
       const boost::shared_ptr<spi::impl::invocation_result>& result);
 
-    boost::future<std::vector<serialization::pimpl::data>> key_set_data();
+    protocol::ClientMessage key_set_request();
 
-    boost::future<std::vector<serialization::pimpl::data>> key_set_data(
+    protocol::ClientMessage key_set_request(
       const serialization::pimpl::data& predicate);
 
     boost::future<std::pair<std::vector<serialization::pimpl::data>,
@@ -232,18 +232,18 @@ protected:
     key_set_for_paging_predicate_data(
       protocol::codec::holder::paging_predicate_holder const& predicate);
 
-    boost::future<EntryVector> entry_set_data();
+    protocol::ClientMessage entry_set_request();
 
-    boost::future<EntryVector> entry_set_data(
+    protocol::ClientMessage entry_set_request(
       const serialization::pimpl::data& predicate);
 
     boost::future<std::pair<EntryVector, query::anchor_data_list>>
     entry_set_for_paging_predicate_data(
       protocol::codec::holder::paging_predicate_holder const& predicate);
 
-    boost::future<std::vector<serialization::pimpl::data>> values_data();
+    protocol::ClientMessage values_request();
 
-    boost::future<std::vector<serialization::pimpl::data>> values_data(
+    protocol::ClientMessage values_request(
       const serialization::pimpl::data& predicate);
 
     boost::future<std::pair<std::vector<serialization::pimpl::data>,
@@ -275,14 +275,14 @@ protected:
       const serialization::pimpl::data& key,
       const serialization::pimpl::data& processor);
 
-    boost::future<EntryVector> execute_on_keys_data(
+    protocol::ClientMessage execute_on_keys_request(
       const std::vector<serialization::pimpl::data>& keys,
       const serialization::pimpl::data& processor);
 
-    boost::future<EntryVector> execute_on_entries_data(
+    protocol::ClientMessage execute_on_entries_request(
       const serialization::pimpl::data& entry_processor);
 
-    boost::future<EntryVector> execute_on_entries_data(
+    protocol::ClientMessage execute_on_entries_request(
       const serialization::pimpl::data& entry_processor,
       const serialization::pimpl::data& predicate);
 

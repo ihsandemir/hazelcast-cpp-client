@@ -81,7 +81,8 @@ public:
     template<typename E>
     boost::future<std::vector<E>> to_array()
     {
-        return to_object_vector<E>(proxy::IListImpl::to_array_data());
+        return invoke_and_get_object_vector<E>(to_array_request(),
+                                               partition_id_);
     }
 
     /**
@@ -267,8 +268,8 @@ public:
     template<typename E>
     boost::future<std::vector<E>> sub_list(int32_t from_index, int32_t to_index)
     {
-        return to_object_vector<E>(
-          proxy::IListImpl::sub_list_data(from_index, to_index));
+        return invoke_and_get_object_vector<E>(
+          sub_list_request(from_index, to_index), partition_id_);
     }
 
 private:

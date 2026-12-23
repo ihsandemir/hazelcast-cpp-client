@@ -209,7 +209,8 @@ public:
     template<typename E>
     boost::future<std::vector<E>> to_array()
     {
-        return to_object_vector<E>(proxy::IQueueImpl::to_array_data());
+        return invoke_and_get_object_vector<E>(to_array_request(),
+                                               partition_id_);
     }
 
     /**

@@ -278,41 +278,6 @@ protected:
           });
     }
 
-    template<typename T>
-    inline boost::future<std::vector<T>> to_object_vector(
-      boost::future<std::vector<serialization::pimpl::data>> data_future)
-    {
-        return data_future.then(
-          boost::launch::sync,
-          [this](boost::future<std::vector<serialization::pimpl::data>> f) {
-              auto dataResult = f.get();
-              std::vector<T> result;
-              result.reserve(dataResult.size());
-              for (const auto& d : dataResult) {
-                  // The object is guaranteed to exist (non-null)
-                  result.push_back(std::move(to_object<T>(d).value()));
-              }
-              return result;
-          });
-    }
-
-    template<typename K, typename V>
-    boost::future<std::unordered_map<K, boost::optional<V>>> to_object_map(
-      boost::future<EntryVector> entries_data)
-    {
-        return entries_data.then(
-          boost::launch::sync, [this](boost::future<EntryVector> f) {
-              auto entries = f.get();
-              std::unordered_map<K, boost::optional<V>> result;
-              result.reserve(entries.size());
-              for (const auto& e : entries) {
-                  result.insert({ std::move(to_object<K>(e.first)).value(),
-                                  to_object<V>(e.second) });
-              }
-              return result;
-          });
-    }
-
     template<typename K, typename V>
     inline boost::future<boost::optional<entry_view<K, V>>>
     invoke_and_get_entry_view(protocol::ClientMessage request,
@@ -345,25 +310,6 @@ protected:
           },
           request,
           key);
-    }
-
-    template<typename K, typename V>
-    inline boost::future<std::vector<std::pair<K, V>>> to_entry_object_vector(
-      boost::future<EntryVector> data_future)
-    {
-        return data_future.then(
-          boost::launch::sync, [this](boost::future<EntryVector> f) {
-              auto dataEntryVector = f.get();
-              std::vector<std::pair<K, V>> result;
-              result.reserve(dataEntryVector.size());
-              for (const auto& e : dataEntryVector) {
-                  // please note that the key and value will never be null
-                  result.emplace_back(
-                    std::move(to_object<K>(e.first)).value(),
-                    std::move(to_object<V>(e.second)).value());
-              }
-              return result;
-          });
     }
 
     template<typename T>
@@ -501,18 +447,67 @@ protected:
         auto& serialization_service = serialization_service_;
         auto decoder =
           [&serialization_service](protocol::ClientMessage& response) {
-              auto datas = *response.get_first_var_sized_field<
-                std::vector<serialization::pimpl::data>>();
               std::vector<T> result;
-              result.reserve(datas.size());
-              for (const auto& d : datas) {
+              response.for_each_item([&](boost::span<const byte> item) {
                   result.push_back(std::move(
-                    serialization_service.template to_object<T>(d).value()));
-              }
+                    serialization_service.template to_object<T>(item).value()));
+              });
               return result;
           };
         return invoke_and_decode<std::vector<T>>(
           std::move(decoder), request, target...);
+    }
+
+    /**
+     * Like invoke_and_get_object_vector, for a response which is a list of
+     * entries. Neither the keys nor the values are null.
+     */
+    template<typename K, typename V, typename... Target>
+    boost::future<std::vector<std::pair<K, V>>> invoke_and_get_entry_vector(
+      protocol::ClientMessage request,
+      const Target&... target)
+    {
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto decoder = [&serialization_service](
+                         protocol::ClientMessage& response) {
+            std::vector<std::pair<K, V>> result;
+            response.for_each_entry([&](boost::span<const byte> key,
+                                        boost::span<const byte> value) {
+                auto k = serialization_service.template to_object<K>(key);
+                auto v = serialization_service.template to_object<V>(value);
+                result.emplace_back(std::move(k.value()), std::move(v.value()));
+            });
+            return result;
+        };
+        return invoke_and_decode<std::vector<std::pair<K, V>>>(
+          std::move(decoder), request, target...);
+    }
+
+    /**
+     * Like invoke_and_get_entry_vector, for a response with one entry per key,
+     * whose value may be null.
+     */
+    template<typename K, typename V>
+    boost::future<std::unordered_map<K, boost::optional<V>>>
+    invoke_and_get_object_map(protocol::ClientMessage request)
+    {
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto decoder =
+          [&serialization_service](protocol::ClientMessage& response) {
+              std::unordered_map<K, boost::optional<V>> result;
+              response.for_each_entry([&](boost::span<const byte> key,
+                                          boost::span<const byte> value) {
+                  auto k = serialization_service.template to_object<K>(key);
+                  result.emplace(
+                    std::move(k.value()),
+                    serialization_service.template to_object<V>(value));
+              });
+              return result;
+          };
+        return invoke_and_decode<std::unordered_map<K, boost::optional<V>>>(
+          std::move(decoder), request);
     }
 
     template<typename T>

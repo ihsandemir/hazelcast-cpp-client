@@ -98,7 +98,7 @@ protected:
 
     protocol::ClientMessage peek_request();
 
-    boost::future<std::vector<serialization::pimpl::data>> to_array_data();
+    protocol::ClientMessage to_array_request();
 
     boost::future<bool> contains_all_data(
       const std::vector<serialization::pimpl::data>& elements);

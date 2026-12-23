@@ -1170,6 +1170,23 @@ public:
     }
 
     /**
+     * For a message whose first var-sized field is a list: calls f with the
+     * bytes of each item where they are in the message. They are valid as long
+     * as the message.
+     */
+    template<typename F>
+    void for_each_item(F f)
+    {
+        assert(buffer_index_ == 0 && offset_ == 0);
+        skip_frame();
+        // skip begin frame
+        rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+        while (!next_frame_is_data_structure_end_frame()) {
+            f(get_frame_bytes());
+        }
+    }
+
+    /**
      * For a message whose first var-sized field is a list of entries: calls f
      * with the bytes of each key and value where they are in the message. They
      * are valid as long as the message.

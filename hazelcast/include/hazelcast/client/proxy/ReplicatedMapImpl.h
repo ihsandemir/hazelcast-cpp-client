@@ -229,26 +229,23 @@ protected:
           std::move(entry_event_handler));
     }
 
-    boost::future<std::vector<serialization::pimpl::data>> values_data()
+    protocol::ClientMessage values_request()
     {
         auto request = protocol::codec::replicatedmap_values_encode(get_name());
-        return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-          request, target_partition_id_);
+        return request;
     }
 
-    boost::future<EntryVector> entry_set_data()
+    protocol::ClientMessage entry_set_request()
     {
         auto request =
           protocol::codec::replicatedmap_entryset_encode(get_name());
-        return invoke_and_get_future<EntryVector>(request,
-                                                  target_partition_id_);
+        return request;
     }
 
-    boost::future<std::vector<serialization::pimpl::data>> key_set_data()
+    protocol::ClientMessage key_set_request()
     {
         auto request = protocol::codec::replicatedmap_keyset_encode(get_name());
-        return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-          request, target_partition_id_);
+        return request;
     }
 
     boost::future<boost::optional<serialization::pimpl::data>> get_data(
@@ -325,8 +322,9 @@ protected:
                       const std::string& object_name,
                       spi::ClientContext* context);
 
-private:
     int target_partition_id_;
+
+private:
     std::shared_ptr<internal::nearcache::NearCache<serialization::pimpl::data,
                                                    serialization::pimpl::data>>
       near_cache_;

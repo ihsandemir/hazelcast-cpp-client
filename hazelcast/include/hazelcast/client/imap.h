@@ -762,7 +762,7 @@ public:
     template<typename K>
     boost::future<std::vector<K>> key_set()
     {
-        return to_object_vector<K>(proxy::IMapImpl::key_set_data());
+        return invoke_and_get_object_vector<K>(key_set_request());
     }
 
     /**
@@ -783,8 +783,8 @@ public:
         !std::is_base_of<query::paging_predicate_marker, P>::value>::type>
     boost::future<std::vector<K>> key_set(const P& predicate)
     {
-        return to_object_vector<K>(
-          proxy::IMapImpl::key_set_data(to_data(predicate)));
+        return invoke_and_get_object_vector<K>(
+          key_set_request(to_data(predicate)));
     }
 
     /**
@@ -821,7 +821,7 @@ public:
     template<typename V>
     boost::future<std::vector<V>> values()
     {
-        return to_object_vector<V>(proxy::IMapImpl::values_data());
+        return invoke_and_get_object_vector<V>(values_request());
     }
 
     /**
@@ -840,8 +840,8 @@ public:
         !std::is_base_of<query::paging_predicate_marker, P>::value>::type>
     boost::future<std::vector<V>> values(const P& predicate)
     {
-        return to_object_vector<V>(
-          proxy::IMapImpl::values_data(to_data(predicate)));
+        return invoke_and_get_object_vector<V>(
+          values_request(to_data(predicate)));
     }
 
     /**
@@ -876,7 +876,7 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<std::pair<K, V>>> entry_set()
     {
-        return to_entry_object_vector<K, V>(proxy::IMapImpl::entry_set_data());
+        return invoke_and_get_entry_vector<K, V>(entry_set_request());
     }
 
     /**
@@ -897,8 +897,8 @@ public:
         !std::is_base_of<query::paging_predicate_marker, P>::value>::type>
     boost::future<std::vector<std::pair<K, V>>> entry_set(const P& predicate)
     {
-        return to_entry_object_vector<K, V>(
-          proxy::IMapImpl::entry_set_data(to_data(predicate)));
+        return invoke_and_get_entry_vector<K, V>(
+          entry_set_request(to_data(predicate)));
     }
 
     /**
@@ -1057,8 +1057,17 @@ public:
     execute_on_keys(const std::unordered_set<K>& keys,
                     const EntryProcessor& entry_processor)
     {
-        return to_object_map<K, ResultType>(
-          execute_on_keys_internal<K, EntryProcessor>(keys, entry_processor));
+        if (keys.empty()) {
+            return boost::make_ready_future(
+              std::unordered_map<K, boost::optional<ResultType>>());
+        }
+        std::vector<serialization::pimpl::data> keys_data;
+        keys_data.reserve(keys.size());
+        for (const auto& k : keys) {
+            keys_data.push_back(to_data<K>(k));
+        }
+        return invoke_and_get_object_map<K, ResultType>(
+          execute_on_keys_request(keys_data, to_data(entry_processor)));
     }
 
     /**
@@ -1078,8 +1087,8 @@ public:
     boost::future<std::unordered_map<K, boost::optional<ResultType>>>
     execute_on_entries(const EntryProcessor& entry_processor)
     {
-        return to_object_map<K, ResultType>(
-          proxy::IMapImpl::execute_on_entries_data(to_data(entry_processor)));
+        return invoke_and_get_object_map<K, ResultType>(
+          execute_on_entries_request(to_data(entry_processor)));
     }
 
     /**
@@ -1105,9 +1114,9 @@ public:
     execute_on_entries(const EntryProcessor& entry_processor,
                        const P& predicate)
     {
-        return to_object_map<K, ResultType>(
-          proxy::IMapImpl::execute_on_entries_data(to_data(entry_processor),
-                                                   to_data(predicate)));
+        return invoke_and_get_object_map<K, ResultType>(
+          execute_on_entries_request(to_data(entry_processor),
+                                     to_data(predicate)));
     }
 
     /**
@@ -1349,22 +1358,6 @@ protected:
                             const serialization::pimpl::data& processor)
     {
         return proxy::IMapImpl::execute_on_key_data(key_data, processor);
-    }
-
-    template<typename K, typename EntryProcessor>
-    boost::future<EntryVector> execute_on_keys_internal(
-      const std::unordered_set<K>& keys,
-      const EntryProcessor& entry_processor)
-    {
-        if (keys.empty()) {
-            return boost::make_ready_future(EntryVector());
-        }
-        std::vector<serialization::pimpl::data> keysData;
-        for (const auto& k : keys) {
-            keysData.push_back(to_data<K>(k));
-        }
-        return proxy::IMapImpl::execute_on_keys_data(
-          keysData, to_data<EntryProcessor>(entry_processor));
     }
 
     virtual boost::future<protocol::ClientMessage> put_all_internal(

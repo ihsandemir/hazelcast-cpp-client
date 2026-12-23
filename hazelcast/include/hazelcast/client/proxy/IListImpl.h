@@ -68,7 +68,7 @@ protected:
 
     boost::future<bool> contains(const serialization::pimpl::data& element);
 
-    boost::future<std::vector<serialization::pimpl::data>> to_array_data();
+    protocol::ClientMessage to_array_request();
 
     boost::future<bool> add(const serialization::pimpl::data& element);
 
@@ -106,9 +106,8 @@ protected:
     boost::future<int32_t> last_index_of(
       const serialization::pimpl::data& element);
 
-    boost::future<std::vector<serialization::pimpl::data>> sub_list_data(
-      int32_t from_index,
-      int32_t to_index);
+    protocol::ClientMessage sub_list_request(int32_t from_index,
+                                             int32_t to_index);
 
     int partition_id_;
 

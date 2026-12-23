@@ -102,7 +102,7 @@ public:
     template<typename K>
     boost::future<std::vector<K>> key_set()
     {
-        return to_object_vector<K>(proxy::MultiMapImpl::key_set_data());
+        return invoke_and_get_object_vector<K>(key_set_request());
     }
 
     /**
@@ -114,7 +114,7 @@ public:
     template<typename V>
     boost::future<std::vector<V>> values()
     {
-        return to_object_vector<V>(proxy::MultiMapImpl::values_data());
+        return invoke_and_get_object_vector<V>(values_request());
     }
 
     /**
@@ -126,8 +126,7 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<std::pair<K, V>>> entry_set()
     {
-        return to_entry_object_vector<K, V>(
-          proxy::MultiMapImpl::entry_set_data());
+        return invoke_and_get_entry_vector<K, V>(entry_set_request());
     }
 
     /**
