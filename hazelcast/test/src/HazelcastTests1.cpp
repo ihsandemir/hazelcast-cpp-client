@@ -2514,14 +2514,20 @@ concurrently_generate_ids(const std::function<int64_t()>& generator,
     return ids;
 }
 
+static impl::auto_batcher::id_batch_supplier
+supply_from(const std::shared_ptr<sequential_batch_supplier>& supplier)
+{
+    return [supplier](int32_t size, auto on_batch, auto) {
+        on_batch((*supplier)(size).get());
+    };
+}
+
 TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)
 {
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(10000), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(10000), pool, supply_from(supplier));
 
     EXPECT_EQ(0, batcher.new_id().get());
     EXPECT_EQ(1, batcher.new_id().get());
@@ -2534,9 +2540,7 @@ TEST(AutoBatcherTest, when_notValid_then_fetchNew)
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(100), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(100), pool, supply_from(supplier));
 
     EXPECT_EQ(0, batcher.new_id().get());
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -2548,9 +2552,7 @@ TEST(AutoBatcherTest, validityZeroNeverExpires)
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(0), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(0), pool, supply_from(supplier));
 
     int64_t prev = -1;
     for (int i = 0; i < 50; ++i) {
@@ -2569,9 +2571,7 @@ TEST(AutoBatcherTest, concurrencySmokeTest)
     util::hz_thread_pool pool(NUM_THREADS);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(600000), pool, supply_from(supplier));
 
     auto ids = concurrently_generate_ids(
       [&]() { return batcher.new_id().get(); }, NUM_THREADS, IDS_IN_THREAD);
@@ -2585,28 +2585,25 @@ TEST(AutoBatcherTest, concurrencySmokeTest)
     ASSERT_LE(supplier->calls(), NUM_THREADS * IDS_IN_THREAD / 3 + 1000);
 }
 
-// Regression test for the stack overflow reported in issue #1491. A waiter
-// that loses the race for the freshly fetched batch must retry without
-// nesting futures (unwrap-on-unwrap): otherwise the completion cascade
-// recurses once per lost round and overflows the executor thread's stack
-// (macOS gives secondary threads 512 KiB) after a few hundred lost rounds.
-//
-// A slow supplier makes every thread coalesce onto the in-flight fetch. When
-// it completes, the first three continuations win and their threads wake and
-// re-register on the next fetch while the remaining continuations are still
-// being run, i.e. ahead of them. The last loser therefore loses every round
-// until the other threads have used up their quota.
+// Regression test for issue #1491: with more waiting callers than IDs in a
+// batch, a caller had to wait for many batches, each of which nested one more
+// future, until the completion of the chain overflowed the stack. The callers
+// are served in the order of their calls now, and the next batch is fetched
+// from an empty stack.
 TEST(AutoBatcherTest, starvedWaiterDoesNotOverflowTheStack)
 {
     constexpr int NUM_THREADS = 128;
     constexpr int IDS_IN_THREAD = 100;
     util::hz_thread_pool pool(4);
     auto supplier = std::make_shared<sequential_batch_supplier>();
-    impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          return (*supplier)(s);
-      });
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               pool,
+                               [supplier](int32_t s, auto on_batch, auto) {
+                                   std::this_thread::sleep_for(
+                                     std::chrono::milliseconds(1));
+                                   on_batch((*supplier)(s).get());
+                               });
 
     auto ids = concurrently_generate_ids(
       [&]() { return batcher.new_id().get(); }, NUM_THREADS, IDS_IN_THREAD);
@@ -2614,6 +2611,79 @@ TEST(AutoBatcherTest, starvedWaiterDoesNotOverflowTheStack)
     for (int64_t i = 0; i < static_cast<int64_t>(ids.size()); ++i) {
         ASSERT_TRUE(ids.count(i) > 0) << "Missing ID: " << i;
     }
+}
+
+/// Keeps the handlers of a fetch, so that a test decides when it completes
+struct pending_fetches
+{
+    std::vector<std::pair<impl::auto_batcher::batch_handler,
+                          impl::auto_batcher::exception_handler>>
+      handlers;
+
+    impl::auto_batcher::id_batch_supplier supplier()
+    {
+        return [this](int32_t, auto on_batch, auto on_exception) {
+            handlers.emplace_back(on_batch, on_exception);
+        };
+    }
+};
+
+TEST(AutoBatcherTest, waitingCallersAreServedInTheOrderOfTheirCalls)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+    ASSERT_EQ(1U, fetches.handlers.size());
+    ASSERT_FALSE(first.is_ready());
+
+    fetches.handlers[0].first(impl::id_batch(10, 1, 3));
+
+    ASSERT_EQ(10, first.get());
+    ASSERT_EQ(11, second.get());
+    ASSERT_EQ(12, batcher.new_id().get());
+    ASSERT_EQ(1U, fetches.handlers.size());
+}
+
+TEST(AutoBatcherTest, aFailedFetchReachesEveryWaitingCaller)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+
+    fetches.handlers[0].second(
+      boost::copy_exception(std::runtime_error("failed")));
+
+    ASSERT_THROW(first.get(), std::runtime_error);
+    ASSERT_THROW(second.get(), std::runtime_error);
+
+    auto third = batcher.new_id();
+    ASSERT_EQ(2U, fetches.handlers.size());
+    fetches.handlers[1].first(impl::id_batch(20, 1, 3));
+    ASSERT_EQ(20, third.get());
+}
+
+TEST(AutoBatcherTest, aContinuationDoesNotRunOnTheThreadWhichDeliversTheBatch)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+    auto runs_on =
+      batcher.new_id().then(boost::launch::sync, [](boost::future<int64_t> f) {
+          f.get();
+          return std::this_thread::get_id();
+      });
+
+    fetches.handlers[0].first(impl::id_batch(10, 1, 3));
+
+    ASSERT_NE(std::this_thread::get_id(), runs_on.get());
 }
 
 TEST(FlakeIdBatchTest, getters)

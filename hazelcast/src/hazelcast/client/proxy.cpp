@@ -1090,8 +1090,13 @@ auto_batcher::auto_batcher(int32_t batch_size,
   , executor_(executor)
   , supplier_(std::move(supplier))
   , block_(nullptr)
-  , fetch_generation_(0)
+  , fetching_(false)
 {
+}
+
+auto_batcher::~auto_batcher()
+{
+    fetch_failed(boost::copy_exception(boost::broken_promise()));
 }
 
 boost::future<int64_t>
@@ -1106,105 +1111,111 @@ auto_batcher::new_id()
         }
     }
 
-    auto p = boost::make_shared<boost::promise<int64_t>>();
-    auto f = p->get_future();
-    try_get_id(p);
-    return f;
-}
-
-void
-auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
-{
-    auto b = block_.load();
-    if (b) {
-        int64_t v = b->next();
-        if (v != INT64_MIN) {
-            p->set_value(v);
-            return;
-        }
-    }
-
-    // Slow path: elect a single fetcher; concurrent callers coalesce onto
-    // one outstanding batch request (single-flight, no thundering herd).
-    boost::shared_future<boost::shared_ptr<block>> fetch;
-    uint64_t gen;
+    auto waiting = boost::make_shared<spi::impl::direct_state<int64_t>>();
+    auto future = spi::impl::future_of(waiting);
     {
         std::lock_guard<std::mutex> g(mutex_);
-
         // Double-check: another thread may have installed a fresh block
         // while we were contending (Java's `if (block != this.block)`).
         auto b2 = block_.load();
         if (b2 && b2 != b) {
             int64_t v = b2->next();
             if (v != INT64_MIN) {
-                p->set_value(v);
-                return;
+                return boost::make_ready_future(v);
             }
         }
-
-        if (fetch_in_progress_.valid()) {
-            gen = fetch_generation_;
-        } else {
-            gen = ++fetch_generation_;
-            int32_t size = batch_size_;
-            std::chrono::milliseconds validity = validity_;
-            id_batch_supplier supplier = supplier_;
-            // The winner fetches (and retries) on the user executor, so the
-            // caller thread and IO threads are never blocked. The blocking
-            // for(;;) mirrors Java's AutoBatcher loop.
-            fetch_in_progress_ =
-              boost::async(
-                executor_,
-                [this, size, validity, supplier]() -> boost::shared_ptr<block> {
-                    for (;;) {
-                        id_batch batch = supplier(size).get();
-                        auto nb =
-                          boost::make_shared<block>(std::move(batch), validity);
-                        if (nb->usable()) {
-                            block_.store(nb);
-                            return nb;
-                        }
-                    }
-                })
-                .share();
+        waiters_.push_back(std::move(waiting));
+        if (fetching_) {
+            return future;
         }
-        fetch = fetch_in_progress_;
+        fetching_ = true;
     }
+    fetch();
+    return future;
+}
 
-    // The continuation completes the caller's promise directly. Its own
-    // future is intentionally discarded: nothing waits on it, so a lost
-    // race never leaves a future layer behind (see try_get_id docs).
-    fetch.then(
-      boost::launch::sync,
-      [this, gen, p](boost::shared_future<boost::shared_ptr<block>> f) {
-          {
-              std::lock_guard<std::mutex> g(mutex_);
-              if (fetch_generation_ == gen && fetch_in_progress_.valid()) {
-                  fetch_in_progress_ =
-                    boost::shared_future<boost::shared_ptr<block>>();
-              }
-          }
-          boost::shared_ptr<block> nb;
-          try {
-              // Rethrows a supplier/server error to every coalesced caller.
-              nb = f.get();
-          } catch (...) {
-              p->set_exception(boost::current_exception());
-              return;
-          }
-          int64_t v = nb->next();
-          if (v != INT64_MIN) {
-              p->set_value(v);
-              return;
-          }
-          // More concurrent waiters than the batch could serve: retry from
-          // an empty stack (async analogue of Java's for(;;)). Posting, rather
-          // than calling try_get_id inline, also covers the case where the
-          // next fetch is already complete and a sync continuation would run
-          // immediately on this thread.
-          boost::asio::post(executor_.get_executor(),
-                            [this, p]() { try_get_id(p); });
-      });
+void
+auto_batcher::fetch()
+{
+    try {
+        supplier_(
+          batch_size_,
+          [this](id_batch batch) { batch_arrived(std::move(batch)); },
+          [this](const boost::exception_ptr& exception) {
+              fetch_failed(exception);
+          });
+    } catch (...) {
+        fetch_failed(boost::current_exception());
+    }
+}
+
+void
+auto_batcher::batch_arrived(id_batch batch)
+{
+    auto fresh = boost::make_shared<block>(std::move(batch), validity_);
+    std::vector<std::pair<waiter, int64_t>> served;
+    bool fetch_again;
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        while (!waiters_.empty()) {
+            int64_t v = fresh->next();
+            if (v == INT64_MIN) {
+                break;
+            }
+            served.emplace_back(std::move(waiters_.front()), v);
+            waiters_.pop_front();
+        }
+        fetch_again = !waiters_.empty();
+        fetching_ = fetch_again;
+        if (fresh->usable()) {
+            block_.store(fresh);
+        }
+    }
+    for (auto& each : served) {
+        auto& state = each.first;
+        auto v = each.second;
+        complete([state, v](bool may_block) {
+            return state->set_value(v, may_block);
+        });
+    }
+    if (!fetch_again) {
+        return;
+    }
+    if (executor_.closed()) {
+        fetch_failed(boost::copy_exception(boost::broken_promise()));
+    } else {
+        boost::asio::post(executor_.get_executor(), [this]() { fetch(); });
+    }
+}
+
+void
+auto_batcher::fetch_failed(const boost::exception_ptr& exception)
+{
+    std::deque<waiter> failed;
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        failed.swap(waiters_);
+        fetching_ = false;
+    }
+    for (auto& state : failed) {
+        complete([state, exception](bool may_block) {
+            return state->set_exception(exception, may_block);
+        });
+    }
+}
+
+template<typename F>
+void
+auto_batcher::complete(F set)
+{
+    if (set(false)) {
+        return;
+    }
+    if (executor_.closed()) {
+        set(true);
+    } else {
+        boost::asio::post(executor_.get_executor(), [set]() { set(true); });
+    }
 }
 
 } // namespace impl
@@ -1225,7 +1236,12 @@ flake_id_generator_impl::flake_id_generator_impl(
                .find_flake_id_generator_config(object_name)
                ->get_prefetch_validity_duration(),
              execution_service_->get_user_executor(),
-             [this](int32_t size) { return new_id_batch(size); })
+             [this](int32_t size,
+                    impl::auto_batcher::batch_handler on_batch,
+                    impl::auto_batcher::exception_handler on_exception) {
+                 fetch_batch(
+                   size, std::move(on_batch), std::move(on_exception));
+             })
 {
 }
 
@@ -1235,24 +1251,24 @@ flake_id_generator_impl::new_id()
     return batcher_.new_id();
 }
 
-boost::future<impl::id_batch>
-flake_id_generator_impl::new_id_batch(int32_t size)
+void
+flake_id_generator_impl::fetch_batch(
+  int32_t size,
+  impl::auto_batcher::batch_handler on_batch,
+  impl::auto_batcher::exception_handler on_exception)
 {
     auto request =
       protocol::codec::flakeidgenerator_newidbatch_encode(get_name(), size);
-    auto decoder = [](protocol::ClientMessage& msg) {
-        msg.rd_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN);
-
-        auto base = msg.get<int64_t>();
-        auto increment = msg.get<int64_t>();
-        auto batch_size = msg.get<int32_t>();
-        return impl::id_batch(base, increment, batch_size);
-    };
-    auto result =
-      spi::impl::make_decoded_result<impl::id_batch, decltype(decoder)>(
-        std::move(decoder), nullptr);
-    invoke(request, result);
-    return spi::impl::future_of(std::move(result));
+    invoke_and_handle<void>(
+      [on_batch](protocol::ClientMessage& response) {
+          response.rd_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN);
+          auto base = response.get<int64_t>();
+          auto increment = response.get<int64_t>();
+          auto batch_size = response.get<int32_t>();
+          on_batch(impl::id_batch(base, increment, batch_size));
+      },
+      std::move(on_exception),
+      request);
 }
 
 IQueueImpl::IQueueImpl(const std::string& instance_name,

@@ -84,14 +84,26 @@ public:
 };
 
 /**
- * The shared state of a future that an invocation completes: how a thread waits
- * for the outcome, and how it is woken up.
+ * The shared state of a future that the thread which received a response
+ * completes: how a thread waits for the outcome, and how it is woken up.
  */
 template<typename T>
-class invocation_state
-  : public boost::detail::shared_state<T>
-  , public invocation_result
+class invocation_state : public boost::detail::shared_state<T>
 {
+public:
+    T get(boost::unique_lock<boost::mutex>& lock) override
+    {
+        sleep_until_outcome(lock);
+        return boost::detail::shared_state<T>::get(lock);
+    }
+
+    typename boost::detail::shared_state<T>::shared_future_get_result_type
+    get_sh(boost::unique_lock<boost::mutex>& lock) override
+    {
+        sleep_until_outcome(lock);
+        return boost::detail::shared_state<T>::get_sh(lock);
+    }
+
 protected:
     /**
      * Called with the mutex held, right before the outcome is made available.
@@ -188,7 +200,9 @@ private:
  * make_decoded_result.
  */
 template<typename T, typename Decoder>
-class decoded_invocation_result final : public invocation_state<T>
+class decoded_invocation_result final
+  : public invocation_state<T>
+  , public invocation_result
 {
 public:
     /**
@@ -386,7 +400,9 @@ future_of(boost::shared_ptr<decoded_invocation_result<T, Decoder>>&& result)
  * value of the future, and what it throws is its exception.
  */
 template<typename T, typename OnResponse, typename OnException>
-class handled_invocation_result final : public invocation_state<T>
+class handled_invocation_result final
+  : public invocation_state<T>
+  , public invocation_result
 {
 public:
     handled_invocation_result(OnResponse on_response, OnException on_exception)
@@ -425,19 +441,6 @@ public:
     void abandon() override
     {
         set_exception(boost::copy_exception(boost::broken_promise()), true);
-    }
-
-    T get(boost::unique_lock<boost::mutex>& lock) override
-    {
-        this->sleep_until_outcome(lock);
-        return boost::detail::shared_state<T>::get(lock);
-    }
-
-    typename boost::detail::shared_state<T>::shared_future_get_result_type
-    get_sh(boost::unique_lock<boost::mutex>& lock) override
-    {
-        this->sleep_until_outcome(lock);
-        return boost::detail::shared_state<T>::get_sh(lock);
     }
 
 private:
@@ -495,6 +498,41 @@ future_of(const boost::shared_ptr<
 {
     boost::future<T> future;
     future.future_ = result;
+    return future;
+}
+
+/**
+ * The state of a future whose value one response brings to several callers.
+ * Like invocation_result: both methods return false and do nothing if there is
+ * a continuation that a thread which must not block may not run; the call is
+ * then repeated on a user executor thread with may_block set.
+ */
+template<typename T>
+class direct_state final : public invocation_state<T>
+{
+public:
+    bool set_value(const T& value, bool may_block)
+    {
+        this->set_value_deferred(value);
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        return this->finish(lock, may_block);
+    }
+
+    bool set_exception(const boost::exception_ptr& exception, bool may_block)
+    {
+        this->set_exception_deferred(exception);
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        return this->finish(lock, may_block);
+    }
+};
+
+/// @return the future of the state; to be called once
+template<typename T>
+boost::future<T>
+future_of(const boost::shared_ptr<direct_state<T>>& state)
+{
+    boost::future<T> future;
+    future.future_ = state;
     return future;
 }
 
