@@ -45,6 +45,7 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
+#include <hazelcast/client/internal/nearcache/impl/store/NearCacheDataRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
 #include <hazelcast/client/internal/socket/SSLSocket.h>
 #include <hazelcast/client/multi_map.h>
@@ -62,6 +63,7 @@
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
+#include "hazelcast/util/read_section.h"
 #include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/striped_counter.h"
 #include <hazelcast/util/AddressHelper.h>
@@ -4654,17 +4656,387 @@ TEST(sharded_map_test, keeps_one_value_per_key)
     ASSERT_EQ(0U, map.size());
 }
 
-TEST(sharded_map_test, visits_the_value_of_a_key)
+TEST(sharded_map_test, keeps_a_removed_value_until_its_reader_is_done)
 {
     util::sharded_map<int, int> map;
     map.put(1, std::make_shared<int>(10));
-    int visited = 0;
-    auto visitor = [&](const std::shared_ptr<int>& value) { visited = *value; };
+    map.put(2, std::make_shared<int>(20));
+    std::weak_ptr<int> removed = map.get(1);
+    std::weak_ptr<int> replaced = map.get(2);
+    {
+        util::read_section section;
+        auto* one = map.find(1);
+        auto* two = map.find(2);
+        ASSERT_EQ(nullptr, map.find(3));
 
-    ASSERT_FALSE(map.visit(2, visitor));
-    ASSERT_EQ(0, visited);
-    ASSERT_TRUE(map.visit(1, visitor));
-    ASSERT_EQ(10, visited);
+        map.remove(1);
+        map.put(2, std::make_shared<int>(21));
+
+        ASSERT_EQ(nullptr, map.find(1));
+        ASSERT_EQ(21, **map.find(2));
+        ASSERT_EQ(10, **one);
+        ASSERT_EQ(20, **two);
+    }
+
+    map.put(2, std::make_shared<int>(22));
+    ASSERT_TRUE(removed.expired());
+    ASSERT_TRUE(replaced.expired());
+}
+
+TEST(sharded_map_test, frees_what_nobody_reads_at_once)
+{
+    util::sharded_map<int, int> map;
+    std::weak_ptr<int> values[3];
+    for (int i = 0; i < 3; ++i) {
+        map.put(i, std::make_shared<int>(i));
+        values[i] = map.get(i);
+    }
+
+    map.remove(0);
+    ASSERT_TRUE(values[0].expired());
+    map.put(1, std::make_shared<int>(11));
+    ASSERT_TRUE(values[1].expired());
+    map.clear();
+    ASSERT_TRUE(values[2].expired());
+}
+
+TEST(sharded_map_test, is_read_while_other_threads_write)
+{
+    const int keys = 500;
+    util::sharded_map<int, std::vector<int>> map;
+    std::atomic<bool> stop{ false };
+    std::atomic<int> wrong{ 0 };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&]() {
+            while (!stop) {
+                for (int key = 0; key < keys; ++key) {
+                    util::read_section section;
+                    auto* found = map.find(key);
+                    if (found && (*found)->at(99) != key) {
+                        ++wrong;
+                    }
+                }
+            }
+        });
+    }
+    for (int t = 0; t < 2; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < 40 * keys; ++i) {
+                int key = (i * 7 + t) % keys;
+                if (i % 3) {
+                    map.put(key, std::make_shared<std::vector<int>>(100, key));
+                } else {
+                    map.remove(key);
+                }
+                if (i % (10 * keys) == 0) {
+                    map.clear();
+                }
+            }
+        });
+    }
+    threads[4].join();
+    threads[5].join();
+    stop = true;
+    for (int t = 0; t < 4; ++t) {
+        threads[t].join();
+    }
+
+    ASSERT_EQ(0, wrong);
+    ASSERT_EQ(map.size(), map.entry_set().size());
+}
+
+TEST(removed_objects_test, waits_for_the_sections_which_were_open)
+{
+    struct counted : public util::removed_objects::object
+    {
+        explicit counted(int& count)
+          : count_(count)
+        {
+        }
+        ~counted() override { ++count_; }
+        int& count_;
+    };
+    int freed = 0;
+    boost::promise<void> in_section;
+    boost::promise<void> end_section;
+    boost::promise<void> in_next_section;
+    boost::promise<void> end_thread;
+    std::thread reader([&]() {
+        {
+            util::read_section section;
+            {
+                util::read_section nested;
+            }
+            in_section.set_value();
+            end_section.get_future().get();
+        }
+        util::read_section section;
+        in_next_section.set_value();
+        end_thread.get_future().get();
+    });
+    {
+        util::removed_objects removed;
+        in_section.get_future().get();
+
+        removed.add(
+          std::unique_ptr<util::removed_objects::object>(new counted(freed)));
+        EXPECT_EQ(0, freed);
+
+        end_section.set_value();
+        in_next_section.get_future().get();
+        // The section which is open now began after the first removal
+        removed.add(
+          std::unique_ptr<util::removed_objects::object>(new counted(freed)));
+        EXPECT_EQ(1, freed);
+
+        end_thread.set_value();
+        reader.join();
+        removed.add(
+          std::unique_ptr<util::removed_objects::object>(new counted(freed)));
+        EXPECT_EQ(3, freed);
+    }
+    ASSERT_EQ(3, freed);
+}
+
+/**
+ * A serialization service, which needs a client. That one never connects.
+ */
+class offline_serialization : public ::testing::Test
+{
+protected:
+    explicit offline_serialization(
+      boost::endian::order order = boost::endian::order::big)
+      : client_(new_client(offline_config()).get())
+      , config_(serialization_config().set_byte_order(order))
+      , service_(config_, spi::ClientContext{ client_ }.get_schema_service())
+    {
+    }
+
+    ~offline_serialization() override { client_.shutdown().get(); }
+
+private:
+    static client_config offline_config()
+    {
+        client_config config;
+        config.get_connection_strategy_config().set_async_start(true);
+        config.get_network_config().add_address(address("127.0.0.1", 1));
+        return config;
+    }
+
+    hazelcast_client client_;
+    serialization_config config_;
+
+protected:
+    serialization::pimpl::SerializationService service_;
+};
+
+class lookup_key_test
+  : public offline_serialization
+  , public ::testing::WithParamInterface<boost::endian::order>
+{
+protected:
+    lookup_key_test()
+      : offline_serialization(GetParam())
+    {
+    }
+
+    template<typename T>
+    void expect_same_as_data(T number)
+    {
+        auto data = service_.to_data(number);
+        serialization::pimpl::lookup_key of_data(data);
+        auto of_number = service_.to_lookup_key(number);
+
+        EXPECT_EQ(of_data.hash(), of_number.hash());
+        EXPECT_TRUE(of_data.bytes() == of_number.bytes());
+        EXPECT_EQ(data, *of_number.to_data());
+    }
+
+    static serialization::pimpl::lookup_key key_of(
+      const serialization::pimpl::data& data)
+    {
+        return serialization::pimpl::lookup_key(data);
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(byte_orders,
+                         lookup_key_test,
+                         ::testing::Values(boost::endian::order::big,
+                                           boost::endian::order::little));
+
+TEST_P(lookup_key_test, of_a_number_equals_the_one_of_its_data)
+{
+    for (int64_t number :
+         { INT64_C(0), INT64_C(1), INT64_C(-1), INT64_C(0x123456789ABCDEF) }) {
+        expect_same_as_data(static_cast<int16_t>(number));
+        expect_same_as_data(static_cast<int32_t>(number));
+        expect_same_as_data(number);
+    }
+}
+
+TEST_P(lookup_key_test, compares_every_byte)
+{
+    // Around the length of the bytes which are compared first
+    for (size_t length : { 1, 11, 12, 13, 100 }) {
+        const std::string text(length, 'a');
+        auto data = service_.to_data(text);
+        auto same = service_.to_data(text);
+        auto longer = service_.to_data(text + std::string(1, '\0'));
+        EXPECT_TRUE(key_of(data).bytes() == key_of(same).bytes());
+        EXPECT_FALSE(key_of(data).bytes() == key_of(longer).bytes());
+        for (size_t i = 0; i < length; ++i) {
+            auto changed = text;
+            changed[i] = 'b';
+            auto other = service_.to_data(changed);
+            EXPECT_FALSE(key_of(data).bytes() == key_of(other).bytes());
+        }
+    }
+}
+
+class near_cache_store_test
+  : public offline_serialization
+  , public ::testing::WithParamInterface<config::in_memory_format>
+{
+protected:
+    using data = serialization::pimpl::data;
+
+    near_cache_store_test()
+      : near_cache_config_("near-cache", GetParam())
+    {
+        near_cache_config_.set_eviction_config(
+          config::eviction_config().set_size(200).set_eviction_policy(
+            config::eviction_policy::LRU));
+        using namespace internal::nearcache::impl::store;
+        if (GetParam() == config::BINARY) {
+            store_.reset(new NearCacheDataRecordStore<data, data, data>(
+              "near-cache", near_cache_config_, service_));
+        } else {
+            store_.reset(new NearCacheObjectRecordStore<data, data, data>(
+              "near-cache", near_cache_config_, service_));
+        }
+        store_->initialize();
+    }
+
+    std::shared_ptr<data> shared(int value)
+    {
+        return std::make_shared<data>(service_.to_data(value));
+    }
+
+    config::near_cache_config near_cache_config_;
+    std::unique_ptr<internal::nearcache::impl::NearCacheRecordStore<data, data>>
+      store_;
+};
+
+INSTANTIATE_TEST_SUITE_P(formats,
+                         near_cache_store_test,
+                         ::testing::Values(config::BINARY, config::OBJECT));
+
+TEST_P(near_cache_store_test, finds_what_get_finds)
+{
+    store_->put(shared(1), shared(10));
+
+    util::read_section section;
+    auto* found = store_->find(service_.to_lookup_key(1));
+    ASSERT_NE(nullptr, found);
+    ASSERT_EQ(*found, store_->get(shared(1)));
+    ASSERT_EQ(nullptr, store_->find(service_.to_lookup_key(2)));
+    ASSERT_FALSE(store_->get(shared(2)));
+
+    auto stats = store_->get_near_cache_stats();
+    ASSERT_EQ(2, stats->get_hits());
+    ASSERT_EQ(2, stats->get_misses());
+}
+
+TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
+{
+    const int keys = 400;
+    std::atomic<bool> stop{ false };
+    std::atomic<int> wrong{ 0 };
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&]() {
+            while (!stop) {
+                for (int i = 0; i < keys; ++i) {
+                    util::read_section section;
+                    auto* found = store_->find(service_.to_lookup_key(i));
+                    if (found && *service_.to_object<int>(**found) != 2 * i) {
+                        ++wrong;
+                    }
+                }
+            }
+        });
+    }
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 2; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < 5 * keys; ++i) {
+                int key = (i * 7 + t) % keys;
+                store_->do_eviction_if_required();
+                store_->put(shared(key), shared(2 * key));
+                if (i % 5 == 0) {
+                    store_->invalidate(shared(key));
+                }
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    stop = true;
+    for (auto& reader : readers) {
+        reader.join();
+    }
+
+    ASSERT_EQ(0, wrong);
+    auto stats = store_->get_near_cache_stats();
+    ASSERT_EQ(store_->size(), stats->get_owned_entry_count());
+    ASSERT_LT(0, stats->get_evictions());
+    store_->clear();
+    ASSERT_EQ(0, store_->size());
+}
+
+TEST(ready_future_test, of_a_thread_do_not_share_their_values)
+{
+    using spi::impl::ready_future_of_thread;
+    auto first = ready_future_of_thread(std::string("first"));
+    auto second = ready_future_of_thread(std::string("second"));
+    ASSERT_TRUE(first.is_ready());
+    ASSERT_TRUE(second.is_ready());
+    ASSERT_EQ("second", second.get());
+    ASSERT_EQ("first", first.get());
+    ASSERT_FALSE(second.valid());
+
+    // The state of the second one again
+    second = boost::future<std::string>();
+    auto third = ready_future_of_thread(std::string("third"));
+    ASSERT_TRUE(third.valid());
+    auto shared = third.share();
+    ASSERT_EQ("third", shared.get());
+    ASSERT_EQ("fourth", ready_future_of_thread(std::string("fourth")).get());
+    ASSERT_EQ("third", shared.get());
+}
+
+TEST(ready_future_test, of_a_thread_takes_a_continuation_each_time)
+{
+    for (int i = 0; i < 3; ++i) {
+        auto next = spi::impl::ready_future_of_thread(i).then(
+          boost::launch::sync,
+          [](boost::future<int> f) { return f.get() + 1; });
+        ASSERT_EQ(i + 1, next.get());
+    }
+}
+
+TEST(ready_future_test, of_a_thread_is_read_by_another_thread)
+{
+    for (int i = 0; i < 100; ++i) {
+        auto future = spi::impl::ready_future_of_thread(std::to_string(i));
+        std::string value;
+        std::thread([&value](boost::future<std::string> f) { value = f.get(); },
+                    std::move(future))
+          .join();
+        ASSERT_EQ(std::to_string(i), value);
+    }
 }
 
 TEST(ready_future_test, has_its_value_and_takes_a_continuation)

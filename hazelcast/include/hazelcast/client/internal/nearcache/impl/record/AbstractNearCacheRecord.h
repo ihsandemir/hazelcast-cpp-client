@@ -55,6 +55,9 @@ public:
 
     std::shared_ptr<V> get_value() const override { return value_; }
 
+    /// Like get_value, but counts no reference
+    const std::shared_ptr<V>& value() const { return value_; }
+
     void set_value(const std::shared_ptr<V>& value) override
     {
         AbstractNearCacheRecord::value_ = value;

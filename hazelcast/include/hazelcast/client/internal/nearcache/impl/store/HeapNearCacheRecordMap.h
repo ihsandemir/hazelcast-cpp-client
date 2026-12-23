@@ -128,9 +128,7 @@ public:
              it != eviction_candidates->end();
              ++it) {
             const std::shared_ptr<C>& evictionCandidate = *it;
-            if (util::sharded_map<std::shared_ptr<KS>, R>::remove(
-                  evictionCandidate->get_accessor())
-                  .get() != NULL) {
+            if (this->remove(evictionCandidate->get_accessor())) {
                 actualEvictedCount++;
                 if (eviction_listener != NULL) {
                     eviction_listener->on_evict(

@@ -650,10 +650,22 @@ public:
         return this->finish(lock, may_block);
     }
 
-    /// For a state which no future refers to yet
+    /**
+     * For a ready state which no future refers to any more.
+     * @return false if it is not as good as a new one
+     */
+    bool can_be_used_again()
+    {
+        this->is_valid_ = true;
+        return !this->exception && !this->callback &&
+               this->continuations.empty() && this->external_waiters.empty();
+    }
+
+    /// For a state which no future refers to yet: takes no lock
     void make_ready(T&& value)
     {
-        this->set_value_deferred(std::move(value));
+        this->result = std::move(value);
+        this->is_constructed = true;
         this->done = true;
     }
 };
@@ -668,6 +680,15 @@ future_of(const boost::shared_ptr<direct_state<T>>& state)
     return future;
 }
 
+template<typename T>
+boost::future<T>
+future_of(boost::shared_ptr<direct_state<T>>&& state)
+{
+    boost::future<T> future;
+    future.future_ = std::move(state);
+    return future;
+}
+
 /// boost::make_ready_future without a promise and the locks of it
 template<typename T>
 boost::future<T>
@@ -675,7 +696,59 @@ ready_future(T value)
 {
     auto state = boost::make_shared<direct_state<T>>();
     state->make_ready(std::move(value));
-    return future_of(state);
+    return future_of(std::move(state));
+}
+
+/**
+ * Keeps the last state of ready_future_of_thread, and with that the mutex, the
+ * condition variable and the memory of it.
+ */
+template<typename T>
+class spare_state
+{
+public:
+    static boost::shared_ptr<direct_state<T>> take()
+    {
+        if (is_destroyed()) {
+            return boost::make_shared<direct_state<T>>();
+        }
+        static thread_local spare_state spare;
+        // With a count of one no future has it, on any thread
+        if (!spare.state_ || spare.state_.use_count() != 1 ||
+            !spare.state_->can_be_used_again()) {
+            spare.state_ = boost::make_shared<direct_state<T>>();
+        }
+        return spare.state_;
+    }
+
+private:
+    spare_state() = default;
+
+    ~spare_state() { is_destroyed() = true; }
+
+    /// Another object of a thread which ends may still make a future
+    static bool& is_destroyed()
+    {
+        static thread_local bool destroyed = false;
+        return destroyed;
+    }
+
+    boost::shared_ptr<direct_state<T>> state_;
+};
+
+/**
+ * Like ready_future, but uses the state of the last future again which this
+ * thread got here, unless that is still in use. A value which nobody took out
+ * of its future is freed later than the future: by the next call or when the
+ * thread ends. So this is for small values without a destructor of the user.
+ */
+template<typename T>
+boost::future<T>
+ready_future_of_thread(T value)
+{
+    auto state = spare_state<T>::take();
+    state->make_ready(std::move(value));
+    return future_of(std::move(state));
 }
 
 /**

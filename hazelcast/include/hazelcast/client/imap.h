@@ -31,8 +31,10 @@
 #include "hazelcast/client/proxy/IMapImpl.h"
 #include "hazelcast/client/impl/EntryEventHandler.h"
 #include "hazelcast/client/entry_listener.h"
+#include "hazelcast/client/serialization/pimpl/lookup_key.h"
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/util/exception_util.h"
+#include "hazelcast/util/read_section.h"
 #include "hazelcast/client/protocol/codec/codecs.h"
 #include "hazelcast/client/spi/ClientContext.h"
 
@@ -97,14 +99,15 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> get(const K& key)
     {
-        auto key_data = to_data(key);
         if (is_near_cached()) {
-            std::shared_ptr<serialization::pimpl::data> cached;
-            if (find_near_cached(key_data, cached)) {
-                return to_ready_future<V>(cached.get());
-            }
-            return to_object<V>(get_internal(key_data));
+            return get_through_near_cache<K, V>(
+              key,
+              std::integral_constant<bool,
+                                     std::is_same<K, int16_t>::value ||
+                                       std::is_same<K, int32_t>::value ||
+                                       std::is_same<K, int64_t>::value>());
         }
+        auto key_data = to_data(key);
         return invoke_and_get_object<V>(get_request(key_data), key_data);
     }
 
@@ -1241,15 +1244,17 @@ protected:
     monitor::impl::LocalMapStatsImpl local_map_stats_;
 
     /**
-     * @param value set if the key is found; null if the near cache knows that
-     * the map has no entry for the key
-     * @return whether the key is found in the near cache
+     * The caller must have a util::read_section and may use the result until
+     * that ends.
+     *
+     * @return null if the key is not in the near cache. The pointer which it
+     * refers to is null if the near cache knows that the map has no entry for
+     * the key.
      */
-    virtual bool find_near_cached(
-      const serialization::pimpl::data& /* key_data */,
-      std::shared_ptr<serialization::pimpl::data>& /* value */)
+    virtual const std::shared_ptr<serialization::pimpl::data>* find_near_cached(
+      const serialization::pimpl::lookup_key& /* key */)
     {
-        return false;
+        return nullptr;
     }
 
     /**
@@ -1384,6 +1389,55 @@ protected:
     }
 
 private:
+    /// For a key which is a number: a hit makes no data of it
+    template<typename K, typename V>
+    boost::future<boost::optional<V>> get_through_near_cache(const K& key,
+                                                             std::true_type)
+    {
+        boost::future<boost::optional<V>> value;
+        if (get_near_cached(serialization_service_.to_lookup_key(key), value)) {
+            return value;
+        }
+        return to_object<V>(get_internal(to_data(key)));
+    }
+
+    template<typename K, typename V>
+    boost::future<boost::optional<V>> get_through_near_cache(const K& key,
+                                                             std::false_type)
+    {
+        auto key_data = to_data(key);
+        boost::future<boost::optional<V>> value;
+        if (get_near_cached(serialization::pimpl::lookup_key(key_data),
+                            value)) {
+            return value;
+        }
+        return to_object<V>(get_internal(key_data));
+    }
+
+    /// @return whether the near cache has the key; then value is set
+    template<typename V>
+    bool get_near_cached(const serialization::pimpl::lookup_key& key,
+                         boost::future<boost::optional<V>>& value)
+    {
+        std::shared_ptr<serialization::pimpl::data> data;
+        {
+            util::read_section section;
+            auto* cached = find_near_cached(key);
+            if (!cached) {
+                return false;
+            }
+            if (std::is_base_of<serialization::builtin_serializer,
+                                serialization::hz_serializer<V>>::value) {
+                value = to_ready_future<V>(cached->get());
+                return true;
+            }
+            // A serializer of the user may take long: runs outside the section
+            data = *cached;
+        }
+        value = to_ready_future<V>(data.get());
+        return true;
+    }
+
     template<typename K, typename V>
     std::vector<std::pair<K, boost::optional<V>>> sort_and_get(
       query::paging_predicate<K, V>& predicate,

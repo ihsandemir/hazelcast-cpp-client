@@ -28,6 +28,7 @@
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/client/internal/eviction/EvictionPolicyEvaluatorProvider.h"
 #include "hazelcast/client/internal/eviction/EvictionStrategyProvider.h"
+#include "hazelcast/client/internal/nearcache/NearCache.h"
 #include "hazelcast/client/internal/nearcache/impl/NearCacheRecordStore.h"
 #include "hazelcast/client/internal/eviction/EvictionListener.h"
 #include "hazelcast/client/internal/nearcache/impl/store/BaseHeapNearCacheRecordStore.h"
@@ -109,31 +110,33 @@ public:
 
     std::shared_ptr<V> get(const std::shared_ptr<KS>& key) override
     {
+        util::read_section section;
+        auto* value = find(serialization::pimpl::lookup_key(*key));
+        return value ? *value : nullptr;
+    }
+
+    const std::shared_ptr<V>* find(
+      const serialization::pimpl::lookup_key& key) override
+    {
         check_available();
 
-        auto now = util::current_time_millis();
-        std::shared_ptr<V> value;
-        std::shared_ptr<R> expired;
-        bool found =
-          records_->visit(key, [&](const std::shared_ptr<R>& record) {
-              if (is_record_expired(record, now)) {
-                  expired = record;
-                  return;
-              }
-              on_record_access(record, now);
-              value = record_to_value(record.get());
-          });
+        auto* found = records_->find(key.bytes(), key.hash());
         if (!found) {
             near_cache_stats_->increment_misses();
             return nullptr;
         }
-        if (expired) {
-            invalidate(key);
-            on_expire(key, expired);
+        // The limits are in seconds
+        auto now = util::coarse_time_millis();
+        if (is_record_expired(*found, now)) {
+            auto shared_key = key.to_data();
+            invalidate(shared_key);
+            on_expire(shared_key, *found);
             return nullptr;
         }
+        on_record_access(*found, now);
         near_cache_stats_->increment_hits();
-        return value;
+        auto& value = (*found)->value();
+        return BOOST_LIKELY(value != nullptr) ? &value : null_value();
     }
 
     void put(const std::shared_ptr<KS>& key,
@@ -269,10 +272,10 @@ protected:
                                 }
     */
 
-    virtual std::shared_ptr<V> record_to_value(const R* /*record */)
+    /// What find returns for a record without a value
+    virtual const std::shared_ptr<V>* null_value()
     {
-        assert(0);
-        return std::shared_ptr<V>();
+        return &NearCache<K, V>::NULL_OBJECT;
     }
 
     virtual std::shared_ptr<R> put_record(
@@ -304,11 +307,17 @@ protected:
 
     void check_available() const
     {
-        if (!is_available()) {
-            BOOST_THROW_EXCEPTION(exception::illegal_state(
-              near_cache_config_.get_name() +
-              " named Near Cache record store is not available"));
+        if (BOOST_UNLIKELY(!is_available())) {
+            throw_not_available();
         }
+    }
+
+    // Not inline: with the throw in it, check_available is not inlined
+    [[noreturn]] BOOST_NOINLINE void throw_not_available() const
+    {
+        BOOST_THROW_EXCEPTION(exception::illegal_state(
+          near_cache_config_.get_name() +
+          " named Near Cache record store is not available"));
     }
 
     std::unique_ptr<eviction::EvictionPolicyEvaluator<K, V, KS, R>>
@@ -354,29 +363,6 @@ protected:
        value;
                                 }
     */
-
-    std::shared_ptr<V> data_to_value(
-      const std::shared_ptr<serialization::pimpl::data>& data,
-      const typed_data* dummy)
-    {
-        return std::shared_ptr<V>(
-          new typed_data(*data, serialization_service_));
-    }
-
-    std::shared_ptr<V> data_to_value(
-      std::shared_ptr<serialization::pimpl::data> data,
-      void* /* dummy */)
-    {
-        return data;
-        /*
-                                        if (data.get() != NULL) {
-                                            auto value =
-           serializationService.to_object<V>(data.get()); return
-           std::shared_ptr<V>(new V(std::move(value).value())); } else { return
-           std::shared_ptr<V>();
-                                        }
-        */
-    }
 
     /*
                                 const

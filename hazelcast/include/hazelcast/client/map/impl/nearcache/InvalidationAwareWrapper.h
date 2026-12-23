@@ -67,6 +67,12 @@ public:
         return near_cache_->get(key);
     }
 
+    const std::shared_ptr<V>* find(
+      const serialization::pimpl::lookup_key& key) override
+    {
+        return near_cache_->find(key);
+    }
+
     void put(const std::shared_ptr<K>& key,
              const std::shared_ptr<V>& value) override
     {

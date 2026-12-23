@@ -17,6 +17,7 @@
 #pragma once
 
 #include "hazelcast/client/internal/eviction/Expirable.h"
+#include "hazelcast/client/serialization/pimpl/lookup_key.h"
 #include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/Iterator.h"
 #include "hazelcast/util/Iterable.h"
@@ -30,7 +31,11 @@ namespace util {
  * @param <V> Type of the value
  */
 template<typename K, typename V, typename KS, typename VS>
-class SampleableConcurrentHashMap : public sharded_map<std::shared_ptr<KS>, VS>
+class SampleableConcurrentHashMap
+  : public sharded_map<std::shared_ptr<KS>,
+                       VS,
+                       std::hash<std::shared_ptr<KS>>,
+                       client::serialization::pimpl::stored_key>
 {
 public:
     SampleableConcurrentHashMap(int32_t /* initial_capacity */) {}
@@ -180,8 +185,7 @@ public:
             BOOST_THROW_EXCEPTION(client::exception::illegal_argument(
               "Sample count cannot be a negative value."));
         }
-        if (sample_count == 0 ||
-            sharded_map<std::shared_ptr<KS>, VS>::size() == 0) {
+        if (sample_count == 0 || this->size() == 0) {
             return std::unique_ptr<util::Iterable<E>>();
         }
 

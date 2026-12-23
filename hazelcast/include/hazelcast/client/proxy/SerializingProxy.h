@@ -186,7 +186,14 @@ protected:
     boost::future<boost::optional<T>> to_ready_future(
       const serialization::pimpl::data* data)
     {
+        // A thread keeps no more than this
+        constexpr size_t largest_kept = 16 * 1024;
         try {
+            if (std::is_base_of<serialization::builtin_serializer,
+                                serialization::hz_serializer<T>>::value &&
+                data && data->total_size() <= largest_kept) {
+                return spi::impl::ready_future_of_thread(to_object<T>(data));
+            }
             return spi::impl::ready_future(to_object<T>(data));
         } catch (...) {
             return boost::make_exceptional_future<boost::optional<T>>(

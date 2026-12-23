@@ -29,6 +29,7 @@
 #include "hazelcast/client/hazelcast_json_value.h"
 #include "hazelcast/client/serialization/pimpl/data_input.h"
 #include "hazelcast/client/serialization/pimpl/data.h"
+#include "hazelcast/client/serialization/pimpl/lookup_key.h"
 #include "hazelcast/client/serialization/pimpl/data_output.h"
 #include "hazelcast/client/serialization/generic_record.h"
 #include "hazelcast/client/serialization_config.h"
@@ -1903,6 +1904,15 @@ public:
 
         return { bytes_of<T>(output),
                  std::move(output.schemas_will_be_replicated_) };
+    }
+
+    /// @param number an integer of at least 16 bits
+    template<typename T>
+    lookup_key to_lookup_key(T number) const
+    {
+        return lookup_key(number,
+                          static_cast<int32_t>(hz_serializer<T>::get_type_id()),
+                          serialization_config_.get_byte_order());
     }
 
     template<typename T>

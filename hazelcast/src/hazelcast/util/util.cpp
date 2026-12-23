@@ -43,6 +43,7 @@
 #include <boost/system/system_error.hpp>
 #endif // HZ_BUILD_WITH_SSL
 
+#include "hazelcast/util/read_section.h"
 #include "hazelcast/util/striped_counter.h"
 #include "hazelcast/util/IOUtil.h"
 #include "hazelcast/util/AddressUtil.h"
@@ -466,12 +467,191 @@ striped_counter::stripe_of_this_thread()
     return stripe;
 }
 
+struct read_section::reader
+{
+    /// Odd while the thread is in a section; changes with every section
+    std::atomic<std::uint64_t> state{ 0 };
+    /// The nested sections; used by the thread only
+    int depth{ 0 };
+    std::atomic<bool> has_thread{ true };
+    reader* next{ nullptr };
+    /// No cache line is shared with another reader, nor fetched together with
+    /// the one of another reader
+    char padding[128];
+};
+
+namespace {
+/// All readers. They are never freed; a new thread takes the one of a thread
+/// which has ended.
+std::atomic<read_section::reader*> first_reader{ nullptr };
+
+read_section::reader*
+take_reader()
+{
+    for (auto* each = first_reader.load(std::memory_order_acquire); each;
+         each = each->next) {
+        bool taken = false;
+        if (!each->has_thread.load(std::memory_order_relaxed) &&
+            each->has_thread.compare_exchange_strong(
+              taken, true, std::memory_order_acquire)) {
+            return each;
+        }
+    }
+    auto* added = new read_section::reader;
+    added->next = first_reader.load(std::memory_order_relaxed);
+    // seq_cst: a thread which does not see this reader removed its object
+    // before the first section of the reader begins
+    while (!first_reader.compare_exchange_weak(
+      added->next, added, std::memory_order_seq_cst)) {
+    }
+    return added;
+}
+
+thread_local read_section::reader* reader_of_this_thread = nullptr;
+/// The thread is ending: another object of it may still read
+thread_local bool reader_returned = false;
+
+void
+return_reader()
+{
+    if (auto* reader = reader_of_this_thread) {
+        reader_of_this_thread = nullptr;
+        reader->has_thread.store(false, std::memory_order_release);
+    }
+}
+
+struct reader_return
+{
+    ~reader_return()
+    {
+        reader_returned = true;
+        return_reader();
+    }
+};
+
+BOOST_NOINLINE read_section::reader&
+new_reader_of_this_thread()
+{
+    if (!reader_returned) {
+        static thread_local reader_return at_thread_exit;
+        (void)at_thread_exit;
+    }
+    reader_of_this_thread = take_reader();
+    return *reader_of_this_thread;
+}
+} // namespace
+
+read_section::read_section()
+  : reader_(reader_of_this_thread ? *reader_of_this_thread
+                                  : new_reader_of_this_thread())
+{
+    if (reader_.depth++ == 0) {
+        // seq_cst, like the loads of the pointers that follow
+        reader_.state.exchange(reader_.state.load(std::memory_order_relaxed) +
+                                 1,
+                               std::memory_order_seq_cst);
+    }
+}
+
+read_section::~read_section()
+{
+    if (--reader_.depth == 0) {
+        reader_.state.store(reader_.state.load(std::memory_order_relaxed) + 1,
+                            std::memory_order_release);
+        if (reader_returned) {
+            // Another object of the ending thread reads: nothing returns the
+            // reader after this section
+            return_reader();
+        }
+    }
+}
+
+removed_objects::~removed_objects()
+{
+    free_all(added_);
+    free_all(waiting_);
+}
+
+void
+removed_objects::add(std::unique_ptr<object> removed)
+{
+    object* unused[2] = { nullptr, nullptr };
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        removed->next_removed_ = added_;
+        added_ = removed.release();
+
+        sections_.erase(
+          std::remove_if(
+            sections_.begin(),
+            sections_.end(),
+            [](const std::pair<const read_section::reader*, std::uint64_t>&
+                 section) {
+                return section.first->state.load(std::memory_order_seq_cst) !=
+                       section.second;
+            }),
+          sections_.end());
+        if (sections_.empty()) {
+            std::swap(unused[0], waiting_);
+            if (find_open_sections()) {
+                std::swap(added_, waiting_);
+                if (sections_.empty()) {
+                    std::swap(unused[1], waiting_);
+                }
+            }
+        }
+    }
+    // Without the mutex: a destructor may take long
+    free_all(unused[0]);
+    free_all(unused[1]);
+}
+
+bool
+removed_objects::find_open_sections()
+{
+    try {
+        for (auto* each = first_reader.load(std::memory_order_seq_cst); each;
+             each = each->next) {
+            auto state = each->state.load(std::memory_order_seq_cst);
+            if (state % 2) {
+                sections_.emplace_back(each, state);
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        sections_.clear();
+        return false;
+    }
+}
+
+void
+removed_objects::free_all(object* first)
+{
+    while (first) {
+        std::unique_ptr<object> each(first);
+        first = each->next_removed_;
+    }
+}
+
 int64_t
 current_time_millis()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+int64_t
+coarse_time_millis()
+{
+#ifdef CLOCK_REALTIME_COARSE
+    timespec now;
+    if (clock_gettime(CLOCK_REALTIME_COARSE, &now) == 0) {
+        return static_cast<int64_t>(now.tv_sec) * 1000 +
+               now.tv_nsec / (1000 * 1000);
+    }
+#endif
+    return current_time_millis();
 }
 
 int64_t

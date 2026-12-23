@@ -19,114 +19,198 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "hazelcast/util/read_section.h"
 
 namespace hazelcast {
 namespace util {
 
+/// How a sharded_map keeps a key: as it is
+template<typename K>
+class plain_key
+{
+public:
+    explicit plain_key(const K& key)
+      : key_(key)
+    {
+    }
+
+    const K& get() const { return key_; }
+
+    bool equals(const K& key) const { return std::equal_to<K>()(key_, key); }
+
+private:
+    K key_;
+};
+
 /**
- * A map for many threads which read different keys at the same time. The
- * entries are spread over shards by the hash of the key, each with a mutex of
- * its own: with one mutex for all of them the threads would wait for each other
- * on every read.
+ * A map which many threads read at the same time. A read takes no lock and
+ * writes to nothing that the threads share, so the threads do not take cache
+ * lines from each other. Writers take the mutex of one of the shards over which
+ * the entries are spread by the hash of the key. What they remove is freed
+ * when no thread reads it any more, see removed_objects.
  *
  * An operation on one key is atomic. The ones on the whole map go from shard to
  * shard, so they may miss a change which another thread makes meanwhile.
+ *
+ * @tparam StoredKey has the key, get(), and tells whether it equals() what a
+ * lookup is for: another key, or whatever else the caller of find has
  */
-template<typename K, typename V, typename Hash = std::hash<K>>
+template<typename K,
+         typename V,
+         typename Hash = std::hash<K>,
+         typename StoredKey = plain_key<K>>
 class sharded_map
 {
 public:
     using entry_type = std::pair<K, std::shared_ptr<V>>;
 
-    virtual ~sharded_map() = default;
+    sharded_map() = default;
 
-    bool contains_key(const K& key) const { return get(key) != nullptr; }
+    virtual ~sharded_map()
+    {
+        for (auto& shard : shards_) {
+            delete shard.entries.load(std::memory_order_relaxed);
+        }
+    }
+
+    sharded_map(const sharded_map&) = delete;
+    sharded_map& operator=(const sharded_map&) = delete;
+
+    bool contains_key(const K& key) const
+    {
+        read_section section;
+        return find(key) != nullptr;
+    }
 
     /// @return null if there is no such key
     std::shared_ptr<V> get(const K& key) const
     {
-        auto& shard = shard_of(key);
-        std::lock_guard<std::mutex> guard(shard.mutex);
-        auto found = shard.entries.find(key);
-        return found == shard.entries.end() ? nullptr : found->second;
+        read_section section;
+        auto* found = find(key);
+        return found ? *found : nullptr;
     }
 
     /**
-     * Calls f with the value of the key, a const std::shared_ptr<V>&, and
-     * counts no reference: the count of an entry that many threads read is a
-     * cache line which they take from each other. No other operation on the
-     * shard runs meanwhile, so f must be short and must not use the map.
+     * The caller must have a read_section: the result may be used until that
+     * ends, even if the entry is removed meanwhile.
      *
-     * @return false if there is no such key
+     * @return null if there is no such key
      */
-    template<typename F>
-    bool visit(const K& key, F f) const
+    const std::shared_ptr<V>* find(const K& key) const
     {
-        auto& shard = shard_of(key);
-        std::lock_guard<std::mutex> guard(shard.mutex);
-        auto found = shard.entries.find(key);
-        if (found == shard.entries.end()) {
-            return false;
+        return find(key, Hash()(key));
+    }
+
+    /// @param hash what Hash returns for the key which equals key
+    template<typename Lookup>
+    const std::shared_ptr<V>* find(const Lookup& key, std::size_t hash) const
+    {
+        auto mixed = mix(hash);
+        auto* entries = shard_of(mixed).entries.load(std::memory_order_seq_cst);
+        if (!entries) {
+            return nullptr;
         }
-        f(found->second);
-        return true;
+        for (auto* each =
+               entries->bucket_of(mixed).load(std::memory_order_seq_cst);
+             each;
+             each = each->next.load(std::memory_order_seq_cst)) {
+            if (each->mixed_hash == mixed && each->key.equals(key)) {
+                return &each->value;
+            }
+        }
+        return nullptr;
     }
 
     /// @return the previous value, null if there was none
     std::shared_ptr<V> put(const K& key, std::shared_ptr<V> value)
     {
-        auto& shard = shard_of(key);
-        std::lock_guard<std::mutex> guard(shard.mutex);
-        auto result = shard.entries.emplace(key, value);
-        if (result.second) {
-            size_.fetch_add(1, std::memory_order_relaxed);
-            return nullptr;
+        auto mixed = mix(Hash()(key));
+        std::unique_ptr<node> added(new node(mixed, key, std::move(value)));
+        std::unique_ptr<removed_objects::object> outgrown;
+        std::unique_ptr<node> replaced;
+        std::shared_ptr<V> previous;
+        auto& shard = shard_of(mixed);
+        {
+            std::lock_guard<std::mutex> guard(shard.mutex);
+            auto* entries = make_room(shard, outgrown);
+            auto* link = link_to(*entries, key, mixed);
+            replaced.reset(link->load(std::memory_order_relaxed));
+            if (replaced) {
+                previous = replaced->value;
+                added->next.store(
+                  replaced->next.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+            } else {
+                ++shard.size;
+                size_.fetch_add(1, std::memory_order_relaxed);
+            }
+            link->store(added.release(), std::memory_order_seq_cst);
         }
-        // The previous value is the one which is returned, and freed after the
-        // mutex is
-        result.first->second.swap(value);
-        return value;
+        free_later(std::move(outgrown));
+        free_later(std::move(replaced));
+        return previous;
     }
 
     /// @return the removed value, null if there was none
     std::shared_ptr<V> remove(const K& key)
     {
-        auto& shard = shard_of(key);
-        std::lock_guard<std::mutex> guard(shard.mutex);
-        auto found = shard.entries.find(key);
-        if (found == shard.entries.end()) {
-            return nullptr;
+        auto mixed = mix(Hash()(key));
+        auto& shard = shard_of(mixed);
+        std::unique_ptr<node> removed;
+        {
+            std::lock_guard<std::mutex> guard(shard.mutex);
+            auto* entries = shard.entries.load(std::memory_order_relaxed);
+            if (!entries) {
+                return nullptr;
+            }
+            auto* link = link_to(*entries, key, mixed);
+            removed.reset(link->load(std::memory_order_relaxed));
+            if (!removed) {
+                return nullptr;
+            }
+            link->store(removed->next.load(std::memory_order_relaxed),
+                        std::memory_order_seq_cst);
+            --shard.size;
+            size_.fetch_sub(1, std::memory_order_relaxed);
         }
-        auto value = std::move(found->second);
-        shard.entries.erase(found);
-        size_.fetch_sub(1, std::memory_order_relaxed);
+        auto value = removed->value;
+        free_later(std::move(removed));
         return value;
     }
 
     std::vector<entry_type> entry_set() const
     {
-        std::vector<entry_type> entries;
-        entries.reserve(size());
+        std::vector<entry_type> result;
+        result.reserve(size());
         for (auto& shard : shards_) {
             std::lock_guard<std::mutex> guard(shard.mutex);
-            entries.insert(
-              entries.end(), shard.entries.begin(), shard.entries.end());
+            for_each_node(shard, [&](const node& each) {
+                result.emplace_back(each.key.get(), each.value);
+                return true;
+            });
         }
-        return entries;
+        return result;
     }
 
     void clear()
     {
         for (auto& shard : shards_) {
-            std::lock_guard<std::mutex> guard(shard.mutex);
-            size_.fetch_sub(shard.entries.size(), std::memory_order_relaxed);
-            shard.entries.clear();
+            std::unique_ptr<table> removed;
+            {
+                std::lock_guard<std::mutex> guard(shard.mutex);
+                removed.reset(
+                  shard.entries.exchange(nullptr, std::memory_order_seq_cst));
+                size_.fetch_sub(shard.size, std::memory_order_relaxed);
+                shard.size = 0;
+            }
+            free_later(std::move(removed));
         }
     }
 
@@ -140,45 +224,173 @@ public:
     {
         for (auto& shard : shards_) {
             std::lock_guard<std::mutex> guard(shard.mutex);
-            if (index < shard.entries.size()) {
-                auto entry = std::next(shard.entries.begin(),
-                                       static_cast<std::ptrdiff_t>(index));
-                return std::unique_ptr<entry_type>(new entry_type(*entry));
+            if (index < shard.size) {
+                std::unique_ptr<entry_type> result;
+                for_each_node(shard, [&](const node& each) {
+                    if (index-- > 0) {
+                        return true;
+                    }
+                    result.reset(new entry_type(each.key.get(), each.value));
+                    return false;
+                });
+                return result;
             }
-            index -= shard.entries.size();
+            index -= shard.size;
         }
         return nullptr;
     }
 
 private:
-    static constexpr std::size_t SHARDS = 128;
+    static constexpr std::size_t SHARD_BITS = 7;
+    static constexpr std::size_t SHARDS = 1 << SHARD_BITS;
+
+    /// An entry. All but next stays as it is.
+    struct node final : public removed_objects::object
+    {
+        node(std::uint64_t mixed, const K& k, std::shared_ptr<V> v)
+          : mixed_hash(mixed)
+          , key(k)
+          , value(std::move(v))
+        {
+        }
+
+        std::atomic<node*> next{ nullptr };
+        const std::uint64_t mixed_hash;
+        const StoredKey key;
+        const std::shared_ptr<V> value;
+    };
+
+    /// The entries of a shard; owns the nodes
+    struct table final : public removed_objects::object
+    {
+        /// @param bucket_count a power of two
+        explicit table(std::size_t bucket_count)
+          : mask(bucket_count - 1)
+          , buckets(new std::atomic<node*>[bucket_count])
+        {
+            for (std::size_t i = 0; i < bucket_count; ++i) {
+                buckets[i].store(nullptr, std::memory_order_relaxed);
+            }
+        }
+
+        ~table() override
+        {
+            for (std::size_t i = 0; i <= mask; ++i) {
+                auto* each = buckets[i].load(std::memory_order_relaxed);
+                while (each) {
+                    std::unique_ptr<node> owned(each);
+                    each = each->next.load(std::memory_order_relaxed);
+                }
+            }
+        }
+
+        std::atomic<node*>& bucket_of(std::uint64_t mixed) const
+        {
+            return buckets[static_cast<std::size_t>(mixed >> SHARD_BITS) &
+                           mask];
+        }
+
+        const std::size_t mask;
+        const std::unique_ptr<std::atomic<node*>[]> buckets;
+    };
 
     struct shard_type
     {
+        /// Null if there never was an entry, or after a clear
+        std::atomic<table*> entries{ nullptr };
         mutable std::mutex mutex;
-        std::unordered_map<K, std::shared_ptr<V>, Hash> entries;
+        std::size_t size{ 0 };
         /// Two shards share no cache line, except at their edges
         char padding[64];
     };
 
-    shard_type& shard_of(const K& key)
+    /// The hash of a number may be the number itself: spreads it over the bits
+    static std::uint64_t mix(std::size_t hash)
     {
-        return shards_[index_of(Hash()(key))];
+        auto product =
+          static_cast<std::uint64_t>(hash) * UINT64_C(0x9E3779B97F4A7C15);
+        return product ^ (product >> 32);
     }
 
-    const shard_type& shard_of(const K& key) const
+    shard_type& shard_of(std::uint64_t mixed)
     {
-        return shards_[index_of(Hash()(key))];
+        return shards_[static_cast<std::size_t>(mixed % SHARDS)];
     }
 
-    static std::size_t index_of(std::size_t hash)
+    const shard_type& shard_of(std::uint64_t mixed) const
     {
-        // The higher bits too: the hash of a number may be the number itself
-        return (hash ^ (hash >> 7) ^ (hash >> 14)) % SHARDS;
+        return shards_[static_cast<std::size_t>(mixed % SHARDS)];
+    }
+
+    /// The functions below are called with the mutex of the shard
+
+    /// @return the pointer to the node of the key, or the one where it would be
+    static std::atomic<node*>* link_to(const table& entries,
+                                       const K& key,
+                                       std::uint64_t mixed)
+    {
+        auto* link = &entries.bucket_of(mixed);
+        for (auto* each = link->load(std::memory_order_relaxed);
+             each && !(each->mixed_hash == mixed && each->key.equals(key));
+             each = link->load(std::memory_order_relaxed)) {
+            link = &each->next;
+        }
+        return link;
+    }
+
+    /// @param removed set to the table which became too small
+    static table* make_room(shard_type& shard,
+                            std::unique_ptr<removed_objects::object>& removed)
+    {
+        auto* entries = shard.entries.load(std::memory_order_relaxed);
+        if (entries && 2 * shard.size <= entries->mask) {
+            return entries;
+        }
+        std::unique_ptr<table> larger(
+          new table(entries ? 2 * (entries->mask + 1) : 8));
+        // Copies, since a thread may be on its way through the old nodes
+        for_each_node(shard, [&](const node& each) {
+            auto& bucket = larger->bucket_of(each.mixed_hash);
+            std::unique_ptr<node> copy(
+              new node(each.mixed_hash, each.key.get(), each.value));
+            copy->next.store(bucket.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+            bucket.store(copy.release(), std::memory_order_relaxed);
+            return true;
+        });
+        removed.reset(entries);
+        entries = larger.release();
+        shard.entries.store(entries, std::memory_order_seq_cst);
+        return entries;
+    }
+
+    /// @param f returns whether to go on
+    template<typename F>
+    static void for_each_node(const shard_type& shard, F f)
+    {
+        auto* entries = shard.entries.load(std::memory_order_relaxed);
+        for (std::size_t i = 0; entries && i <= entries->mask; ++i) {
+            for (auto* each =
+                   entries->buckets[i].load(std::memory_order_relaxed);
+                 each;
+                 each = each->next.load(std::memory_order_relaxed)) {
+                if (!f(*each)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    void free_later(std::unique_ptr<removed_objects::object> removed)
+    {
+        if (removed) {
+            removed_.add(std::move(removed));
+        }
     }
 
     std::array<shard_type, SHARDS> shards_;
     std::atomic<std::size_t> size_{ 0 };
+    removed_objects removed_;
 };
 
 } // namespace util
