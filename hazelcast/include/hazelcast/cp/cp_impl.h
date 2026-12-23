@@ -126,6 +126,8 @@ private:
 
     session_state& get_or_create_session(const raft_group_id& group_id);
 
+    void check_running() const;
+
     std::unordered_map<raft_group_id, session_state>::iterator
     create_new_session(const raft_group_id& group_id);
 
