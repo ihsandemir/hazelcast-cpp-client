@@ -44,6 +44,28 @@ wake_sleepers(std::atomic<std::int32_t>& word);
 #endif
 
 /**
+ * Tells a thread which waits for each of its calls from one which has several
+ * of them in flight. The first one writes its request itself, which saves the
+ * wake-up of the IO thread. The other one would spend its time in a system call
+ * per request, while the IO thread writes all requests that are queued with
+ * one.
+ */
+class HAZELCAST_API call_pattern
+{
+public:
+    /**
+     * Called for each request.
+     * @param now the time in ns
+     * @return true if this thread has made another call whose outcome it did
+     * not read yet
+     */
+    static bool is_one_of_many(int64_t now);
+
+    /// Called when this thread reads an outcome
+    static void awaited();
+};
+
+/**
  * The receiver of the outcome of one invocation.
  *
  * The thread which reads the response from the socket delivers the outcome.
@@ -134,6 +156,7 @@ protected:
      */
     void sleep_until_outcome(boost::unique_lock<boost::mutex>& lock)
     {
+        call_pattern::awaited();
 #ifdef __linux__
         if (this->done || this->is_deferred_ || this->callback ||
             boost::this_thread::interruption_enabled()) {

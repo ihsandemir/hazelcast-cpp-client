@@ -20,6 +20,7 @@
 #include "hazelcast/client/execution_callback.h"
 #include "hazelcast/client/lifecycle_event.h"
 #include "hazelcast/client/connection/AddressProvider.h"
+#include "hazelcast/client/spi/impl/invocation_result.h"
 #include "hazelcast/client/spi/impl/ClientInvocation.h"
 #include "hazelcast/client/spi/impl/ClientResponseHandler.h"
 #include "hazelcast/client/internal/socket/BaseSocket.h"
@@ -1354,8 +1355,9 @@ Connection::write(
     auto now = client_invocation ? util::concurrency_detection::to_nanos(
                                      client_invocation->recent_time())
                                  : util::concurrency_detection::now();
+    bool one_of_many = spi::impl::call_pattern::is_one_of_many(now);
     if (connection->socket_->enqueue_write(
-          connection, entry, !detection.is_detected(now))) {
+          connection, entry, !one_of_many && !detection.is_detected(now))) {
         detection.on_detected(now);
     }
 }

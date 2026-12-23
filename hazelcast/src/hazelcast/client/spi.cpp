@@ -1877,6 +1877,35 @@ wake_sleepers(std::atomic<std::int32_t>& word)
 }
 #endif
 
+namespace {
+/// The calls of this thread whose outcome it did not read yet
+thread_local int unread_calls = 0;
+/// The time of its last call, in ns
+thread_local int64_t last_call = 0;
+
+/// After a pause this long the unread calls do not count: the thread may never
+/// read them
+constexpr int64_t PAUSE_NANOS = 100 * 1000;
+} // namespace
+
+bool
+call_pattern::is_one_of_many(int64_t now)
+{
+    if (now - last_call > PAUSE_NANOS) {
+        unread_calls = 0;
+    }
+    last_call = now;
+    return unread_calls++ > 0;
+}
+
+void
+call_pattern::awaited()
+{
+    if (unread_calls > 0) {
+        --unread_calls;
+    }
+}
+
 constexpr int ClientInvocation::MAX_FAST_INVOCATION_COUNT;
 constexpr int ClientInvocation::UNASSIGNED_PARTITION;
 

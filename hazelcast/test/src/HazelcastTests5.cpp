@@ -4615,6 +4615,28 @@ TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
     ASSERT_EQ(threads * entries_per_thread, taken);
 }
 
+TEST(call_pattern_test, tells_calls_in_flight_from_awaited_ones)
+{
+    using spi::impl::call_pattern;
+    const int64_t second = 1000 * 1000 * 1000;
+    // A thread of its own: the pattern is kept per thread
+    std::thread([&]() {
+        int64_t now = second;
+        EXPECT_FALSE(call_pattern::is_one_of_many(now));
+        call_pattern::awaited();
+        EXPECT_FALSE(call_pattern::is_one_of_many(++now));
+        EXPECT_TRUE(call_pattern::is_one_of_many(++now));
+        // One of the two is still in flight
+        call_pattern::awaited();
+        EXPECT_TRUE(call_pattern::is_one_of_many(++now));
+        call_pattern::awaited();
+        call_pattern::awaited();
+        EXPECT_FALSE(call_pattern::is_one_of_many(++now));
+        // The outcome of the last call is never read
+        EXPECT_FALSE(call_pattern::is_one_of_many(now + second));
+    }).join();
+}
+
 TEST(sharded_map_test, keeps_one_value_per_key)
 {
     util::sharded_map<int, int> map;
