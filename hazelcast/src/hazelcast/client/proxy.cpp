@@ -733,10 +733,10 @@ PNCounterImpl::get_and_update_timestamps(protocol::ClientMessage& response)
 
 void
 PNCounterImpl::update_observed_replica_timestamps(
-  const impl::vector_clock::timestamp_vector& received_logical_timestamps)
+  impl::vector_clock::timestamp_vector received_logical_timestamps)
 {
-    std::shared_ptr<impl::vector_clock> received =
-      to_vector_clock(received_logical_timestamps);
+    auto received = std::make_shared<impl::vector_clock>(
+      std::move(received_logical_timestamps));
     for (;;) {
         std::shared_ptr<impl::vector_clock> currentClock =
           this->observed_clock_;
@@ -747,14 +747,6 @@ PNCounterImpl::update_observed_replica_timestamps(
             break;
         }
     }
-}
-
-std::shared_ptr<impl::vector_clock>
-PNCounterImpl::to_vector_clock(
-  const impl::vector_clock::timestamp_vector& replica_logical_timestamps)
-{
-    return std::shared_ptr<impl::vector_clock>(
-      new impl::vector_clock(replica_logical_timestamps));
 }
 
 boost::shared_ptr<member>

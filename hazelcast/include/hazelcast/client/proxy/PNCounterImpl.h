@@ -292,17 +292,7 @@ protected:
      * replica state read
      */
     void update_observed_replica_timestamps(
-      const impl::vector_clock::timestamp_vector& received_logical_timestamps);
-
-    /**
-     * Transforms the list of replica logical timestamps to a vector clock
-     * instance.
-     *
-     * @param replicaLogicalTimestamps the logical timestamps
-     * @return a vector clock instance
-     */
-    static std::shared_ptr<impl::vector_clock> to_vector_clock(
-      const impl::vector_clock::timestamp_vector& replica_logical_timestamps);
+      impl::vector_clock::timestamp_vector received_logical_timestamps);
 
     boost::atomic_shared_ptr<member> current_target_replica_address_;
     std::mutex target_selection_mutex_;
