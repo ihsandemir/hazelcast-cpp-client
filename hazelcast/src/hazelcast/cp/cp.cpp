@@ -283,7 +283,9 @@ atomic_long::get_and_increment()
 boost::future<void>
 atomic_long::set(int64_t new_value)
 {
-    return to_void_future(get_and_set(new_value));
+    auto request =
+      atomiclong_getandset_encode(group_id_, object_name_, new_value);
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<int64_t>
@@ -297,13 +299,22 @@ atomic_long::alter_data(client::serialization::pimpl::data& function_data,
     return invoke_and_get_future<int64_t>(request);
 }
 
-boost::future<boost::optional<client::serialization::pimpl::data>>
-atomic_long::apply_data(client::serialization::pimpl::data& function_data)
+boost::future<void>
+atomic_long::alter_data(const client::serialization::pimpl::data& function_data)
 {
-    auto request =
-      atomiclong_apply_encode(group_id_, object_name_, function_data);
-    return invoke_and_get_future<
-      boost::optional<client::serialization::pimpl::data>>(request);
+    auto request = atomiclong_alter_encode(
+      group_id_,
+      object_name_,
+      function_data,
+      static_cast<int32_t>(alter_result_type::NEW_VALUE));
+    return invoke_and_get_future<void>(request);
+}
+
+client::protocol::ClientMessage
+atomic_long::apply_request(
+  const client::serialization::pimpl::data& function_data)
+{
+    return atomiclong_apply_encode(group_id_, object_name_, function_data);
 }
 
 atomic_reference::atomic_reference(const std::string& name,
@@ -314,32 +325,19 @@ atomic_reference::atomic_reference(const std::string& name,
 {
 }
 
-boost::future<boost::optional<client::serialization::pimpl::data>>
-atomic_reference::get_data()
+client::protocol::ClientMessage
+atomic_reference::get_request()
 {
-    auto request = atomicref_get_encode(group_id_, object_name_);
-    return invoke_and_get_future<
-      boost::optional<client::serialization::pimpl::data>>(request);
+    return atomicref_get_encode(group_id_, object_name_);
 }
 
-boost::future<boost::optional<client::serialization::pimpl::data>>
-atomic_reference::set_data(
-  const client::serialization::pimpl::data& new_value_data)
+client::protocol::ClientMessage
+atomic_reference::set_request(
+  const client::serialization::pimpl::data& new_value_data,
+  bool return_old_value)
 {
-    auto request =
-      atomicref_set_encode(group_id_, object_name_, &new_value_data, false);
-    return invoke_and_get_future<
-      boost::optional<client::serialization::pimpl::data>>(request);
-}
-
-boost::future<boost::optional<client::serialization::pimpl::data>>
-atomic_reference::get_and_set_data(
-  const client::serialization::pimpl::data& new_value_data)
-{
-    auto request =
-      atomicref_set_encode(group_id_, object_name_, &new_value_data, true);
-    return invoke_and_get_future<
-      boost::optional<client::serialization::pimpl::data>>(request);
+    return atomicref_set_encode(
+      group_id_, object_name_, &new_value_data, return_old_value);
 }
 
 boost::future<bool>
@@ -365,29 +363,9 @@ boost::future<void>
 atomic_reference::alter_data(
   const client::serialization::pimpl::data& function_data)
 {
-    return to_void_future(
-      invoke_apply(function_data, return_value_type::NO_VALUE, true));
-}
-
-boost::future<boost::optional<client::serialization::pimpl::data>>
-atomic_reference::alter_and_get_data(
-  const client::serialization::pimpl::data& function_data)
-{
-    return invoke_apply(function_data, return_value_type::NEW, true);
-}
-
-boost::future<boost::optional<client::serialization::pimpl::data>>
-atomic_reference::get_and_alter_data(
-  const client::serialization::pimpl::data& function_data)
-{
-    return invoke_apply(function_data, return_value_type::OLD, true);
-}
-
-boost::future<boost::optional<client::serialization::pimpl::data>>
-atomic_reference::apply_data(
-  const client::serialization::pimpl::data& function_data)
-{
-    return invoke_apply(function_data, return_value_type::NEW, false);
+    auto request =
+      apply_request(function_data, return_value_type::NO_VALUE, true);
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<bool>
@@ -399,22 +377,22 @@ atomic_reference::is_null()
 boost::future<void>
 atomic_reference::clear()
 {
-    return to_void_future(set(static_cast<byte*>(nullptr)));
+    auto request =
+      set_request(to_data<byte>(static_cast<byte*>(nullptr)), false);
+    return invoke_and_get_future<void>(request);
 }
 
-boost::future<boost::optional<client::serialization::pimpl::data>>
-atomic_reference::invoke_apply(
-  const client::serialization::pimpl::data function_data,
+client::protocol::ClientMessage
+atomic_reference::apply_request(
+  const client::serialization::pimpl::data& function_data,
   return_value_type return_type,
   bool alter)
 {
-    auto request = atomicref_apply_encode(group_id_,
-                                          object_name_,
-                                          function_data,
-                                          static_cast<int32_t>(return_type),
-                                          alter);
-    return invoke_and_get_future<
-      boost::optional<client::serialization::pimpl::data>>(request);
+    return atomicref_apply_encode(group_id_,
+                                  object_name_,
+                                  function_data,
+                                  static_cast<int32_t>(return_type),
+                                  alter);
 }
 
 latch::latch(const std::string& name,
@@ -463,9 +441,12 @@ latch::count_down()
 boost::future<bool>
 latch::try_wait()
 {
-    return get_count().then(boost::launch::sync, [](boost::future<int32_t> f) {
-        return f.get() == 0;
-    });
+    auto request = countdownlatch_getcount_encode(group_id_, object_name_);
+    return invoke_and_decode<bool>(
+      [](client::protocol::ClientMessage& response) {
+          return response.get_first_fixed_sized_field<int32_t>() == 0;
+      },
+      request);
 }
 
 boost::future<int32_t>
@@ -483,24 +464,34 @@ latch::count_down(int round, boost::uuids::uuid invocation_uid)
     invoke(request).get();
 }
 
+client::protocol::ClientMessage
+latch::await_request(std::chrono::milliseconds timeout)
+{
+    auto timeout_millis = std::max<int64_t>(0, timeout.count());
+    auto invoation_uid =
+      get_context().get_hazelcast_client_implementation()->random_uuid();
+    return countdownlatch_await_encode(
+      group_id_, object_name_, invoation_uid, timeout_millis);
+}
+
 boost::future<void>
 latch::wait()
 {
-    return to_void_future(wait_for(std::chrono::milliseconds(INT64_MAX)));
+    auto request = await_request(std::chrono::milliseconds(INT64_MAX));
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<std::cv_status>
 latch::wait_for(std::chrono::milliseconds timeout)
 {
-    auto timeout_millis = std::max<int64_t>(0, timeout.count());
-    auto invoation_uid =
-      get_context().get_hazelcast_client_implementation()->random_uuid();
-    auto request = countdownlatch_await_encode(
-      group_id_, object_name_, invoation_uid, timeout_millis);
-    return invoke_and_get_future<bool>(request).then(
-      boost::launch::sync, [](boost::future<bool> f) {
-          return f.get() ? std::cv_status::no_timeout : std::cv_status::timeout;
-      });
+    auto request = await_request(timeout);
+    return invoke_and_decode<std::cv_status>(
+      [](client::protocol::ClientMessage& response) {
+          return response.get_first_fixed_sized_field<bool>()
+                   ? std::cv_status::no_timeout
+                   : std::cv_status::timeout;
+      },
+      request);
 }
 
 bool
@@ -985,13 +976,7 @@ counting_semaphore::init(int32_t permits)
 
     auto request = client::protocol::codec::semaphore_init_encode(
       group_id_, object_name_, permits);
-    return client::spi::impl::ClientInvocation::create(
-             context_, request, object_name_)
-      ->invoke()
-      .then(boost::launch::sync,
-            [](boost::future<client::protocol::ClientMessage> f) {
-                return f.get().get_first_fixed_sized_field<bool>();
-            });
+    return invoke_and_get_future<bool>(request);
 }
 
 boost::future<bool>
@@ -1019,9 +1004,7 @@ counting_semaphore::do_release(int32_t permits,
       get_context().get_hazelcast_client_implementation()->random_uuid();
     auto request = codec::semaphore_release_encode(
       group_id_, object_name_, session_id, thread_id, invocation_uid, permits);
-    return to_void_future(client::spi::impl::ClientInvocation::create(
-                            context_, request, object_name_)
-                            ->invoke());
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<int32_t>
@@ -1029,9 +1012,7 @@ counting_semaphore::available_permits()
 {
     auto request =
       codec::semaphore_availablepermits_encode(group_id_, object_name_);
-    return decode<int32_t>(client::spi::impl::ClientInvocation::create(
-                             context_, request, object_name_)
-                             ->invoke());
+    return invoke_and_get_future<int32_t>(request);
 }
 
 boost::future<void>
@@ -1156,9 +1137,7 @@ sessionless_semaphore::drain_permits()
       internal::session::proxy_session_manager::NO_SESSION_ID,
       cluster_wide_threadId,
       invocation_uid);
-    return decode<int32_t>(client::spi::impl::ClientInvocation::create(
-                             context_, request, object_name_)
-                             ->invoke());
+    return invoke_and_get_future<int32_t>(request);
 }
 
 boost::future<void>
@@ -1174,9 +1153,7 @@ sessionless_semaphore::do_change_permits(int32_t delta)
       cluster_wide_threadId,
       invocation_uid,
       delta);
-    return to_void_future(client::spi::impl::ClientInvocation::create(
-                            context_, request, object_name_)
-                            ->invoke());
+    return invoke_and_get_future<void>(request);
 }
 
 session_semaphore::session_semaphore(

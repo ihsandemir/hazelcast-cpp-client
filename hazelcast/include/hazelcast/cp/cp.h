@@ -184,7 +184,7 @@ public:
     template<typename F>
     boost::future<void> alter(const F& function)
     {
-        return to_void_future(alter_and_get(function));
+        return alter_data(to_data(function));
     }
 
     /**
@@ -227,8 +227,7 @@ public:
     template<typename F, typename R>
     boost::future<boost::optional<R>> apply(const F& function)
     {
-        auto f = to_data(function);
-        return to_object<R>(apply_data(f));
+        return invoke_and_get_object<R>(apply_request(to_data(function)));
     }
 
 private:
@@ -252,8 +251,11 @@ private:
       client::serialization::pimpl::data& function_data,
       alter_result_type result_type);
 
-    boost::future<boost::optional<client::serialization::pimpl::data>>
-    apply_data(client::serialization::pimpl::data& function_data);
+    boost::future<void> alter_data(
+      const client::serialization::pimpl::data& function_data);
+
+    client::protocol::ClientMessage apply_request(
+      const client::serialization::pimpl::data& function_data);
 };
 
 /**
@@ -270,24 +272,26 @@ public:
     template<typename T>
     boost::future<boost::optional<typename std::remove_pointer<T>::type>> get()
     {
-        return to_object<typename std::remove_pointer<T>::type>(get_data());
+        return invoke_and_get_object<typename std::remove_pointer<T>::type>(
+          get_request());
     }
 
     template<typename T>
     boost::future<boost::optional<typename std::remove_pointer<T>::type>> set(
       T new_value)
     {
-        return to_object<typename std::remove_pointer<T>::type>(
-          set_data(to_data<typename std::remove_pointer<T>::type>(new_value)));
+        return invoke_and_get_object<typename std::remove_pointer<T>::type>(
+          set_request(to_data<typename std::remove_pointer<T>::type>(new_value),
+                      false));
     }
 
     template<typename T>
     boost::future<boost::optional<typename std::remove_pointer<T>::type>>
     get_and_set(T new_value)
     {
-        return to_object<typename std::remove_pointer<T>::type>(
-          get_and_set_data(
-            to_data<typename std::remove_pointer<T>::type>(new_value)));
+        return invoke_and_get_object<typename std::remove_pointer<T>::type>(
+          set_request(to_data<typename std::remove_pointer<T>::type>(new_value),
+                      true));
     }
 
     template<typename T, typename V>
@@ -319,22 +323,23 @@ public:
     boost::future<boost::optional<typename std::remove_pointer<T>::type>>
     alter_and_get(const F& function)
     {
-        return to_object<typename std::remove_pointer<T>::type>(
-          alter_and_get_data(to_data(function)));
+        return invoke_and_get_object<typename std::remove_pointer<T>::type>(
+          apply_request(to_data(function), return_value_type::NEW, true));
     }
 
     template<typename T, typename F>
     boost::future<boost::optional<typename std::remove_pointer<T>::type>>
     get_and_alter(const F& function)
     {
-        return to_object<typename std::remove_pointer<T>::type>(
-          get_and_alter_data(to_data(function)));
+        return invoke_and_get_object<typename std::remove_pointer<T>::type>(
+          apply_request(to_data(function), return_value_type::OLD, true));
     }
 
     template<typename R, typename F>
     boost::future<boost::optional<R>> apply(const F& function)
     {
-        return to_object<R>(apply_data(to_data(function)));
+        return invoke_and_get_object<R>(
+          apply_request(to_data(function), return_value_type::NEW, false));
     }
 
 private:
@@ -347,14 +352,11 @@ private:
         NEW
     };
 
-    boost::future<boost::optional<client::serialization::pimpl::data>>
-    get_data();
+    client::protocol::ClientMessage get_request();
 
-    boost::future<boost::optional<client::serialization::pimpl::data>> set_data(
-      const client::serialization::pimpl::data& new_value_data);
-
-    boost::future<boost::optional<client::serialization::pimpl::data>>
-    get_and_set_data(const client::serialization::pimpl::data& new_value_data);
+    client::protocol::ClientMessage set_request(
+      const client::serialization::pimpl::data& new_value_data,
+      bool return_old_value);
 
     boost::future<bool> compare_and_set_data(
       const client::serialization::pimpl::data& expect_data,
@@ -366,19 +368,10 @@ private:
     boost::future<void> alter_data(
       const client::serialization::pimpl::data& function_data);
 
-    boost::future<boost::optional<client::serialization::pimpl::data>>
-    alter_and_get_data(const client::serialization::pimpl::data& function_data);
-
-    boost::future<boost::optional<client::serialization::pimpl::data>>
-    get_and_alter_data(const client::serialization::pimpl::data& function_data);
-
-    boost::future<boost::optional<client::serialization::pimpl::data>>
-    apply_data(const client::serialization::pimpl::data& function_data);
-
-    boost::future<boost::optional<client::serialization::pimpl::data>>
-    invoke_apply(const client::serialization::pimpl::data function_data,
-                 return_value_type return_type,
-                 bool alter);
+    client::protocol::ClientMessage apply_request(
+      const client::serialization::pimpl::data& function_data,
+      return_value_type return_type,
+      bool alter);
 };
 
 class HAZELCAST_API latch : public cp_proxy
@@ -497,6 +490,9 @@ private:
     boost::future<int32_t> get_round();
 
     void count_down(int round, boost::uuids::uuid invocation_uid);
+
+    client::protocol::ClientMessage await_request(
+      std::chrono::milliseconds timeout);
 };
 
 /**
