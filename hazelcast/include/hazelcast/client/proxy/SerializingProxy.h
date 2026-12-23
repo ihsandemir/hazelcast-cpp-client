@@ -187,7 +187,7 @@ protected:
       const serialization::pimpl::data* data)
     {
         try {
-            return boost::make_ready_future(to_object<T>(data));
+            return spi::impl::ready_future(to_object<T>(data));
         } catch (...) {
             return boost::make_exceptional_future<boost::optional<T>>(
               boost::current_exception());

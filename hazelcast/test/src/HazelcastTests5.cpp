@@ -4632,6 +4632,34 @@ TEST(sharded_map_test, keeps_one_value_per_key)
     ASSERT_EQ(0U, map.size());
 }
 
+TEST(sharded_map_test, visits_the_value_of_a_key)
+{
+    util::sharded_map<int, int> map;
+    map.put(1, std::make_shared<int>(10));
+    int visited = 0;
+    auto visitor = [&](const std::shared_ptr<int>& value) { visited = *value; };
+
+    ASSERT_FALSE(map.visit(2, visitor));
+    ASSERT_EQ(0, visited);
+    ASSERT_TRUE(map.visit(1, visitor));
+    ASSERT_EQ(10, visited);
+}
+
+TEST(ready_future_test, has_its_value_and_takes_a_continuation)
+{
+    auto future = spi::impl::ready_future(7);
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_EQ(7, future.get());
+
+    auto next = spi::impl::ready_future(7).then(
+      boost::launch::sync, [](boost::future<int> f) { return f.get() + 1; });
+    ASSERT_EQ(8, next.get());
+
+    auto shared = spi::impl::ready_future(std::string("value")).share();
+    ASSERT_EQ("value", shared.get());
+    ASSERT_EQ("value", shared.get());
+}
+
 TEST(sharded_map_test, iterates_over_every_shard)
 {
     const int count = 1000;

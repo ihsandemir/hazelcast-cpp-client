@@ -524,6 +524,13 @@ public:
         boost::unique_lock<boost::mutex> lock(this->mutex);
         return this->finish(lock, may_block);
     }
+
+    /// For a state which no future refers to yet
+    void make_ready(T&& value)
+    {
+        this->set_value_deferred(std::move(value));
+        this->done = true;
+    }
 };
 
 /// @return the future of the state; to be called once
@@ -534,6 +541,16 @@ future_of(const boost::shared_ptr<direct_state<T>>& state)
     boost::future<T> future;
     future.future_ = state;
     return future;
+}
+
+/// boost::make_ready_future without a promise and the locks of it
+template<typename T>
+boost::future<T>
+ready_future(T value)
+{
+    auto state = boost::make_shared<direct_state<T>>();
+    state->make_ready(std::move(value));
+    return future_of(state);
 }
 
 /**

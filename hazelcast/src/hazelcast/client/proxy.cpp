@@ -1107,7 +1107,7 @@ auto_batcher::new_id()
     if (b) {
         int64_t v = b->next();
         if (v != INT64_MIN) {
-            return boost::make_ready_future(v);
+            return spi::impl::ready_future(v);
         }
     }
 
@@ -1121,7 +1121,7 @@ auto_batcher::new_id()
         if (b2 && b2 != b) {
             int64_t v = b2->next();
             if (v != INT64_MIN) {
-                return boost::make_ready_future(v);
+                return spi::impl::ready_future(v);
             }
         }
         waiters_.push_back(std::move(waiting));

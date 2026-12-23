@@ -111,30 +111,29 @@ public:
     {
         check_available();
 
-        std::shared_ptr<R> record;
+        auto now = util::current_time_millis();
         std::shared_ptr<V> value;
-        try {
-            record = get_record(key);
-            if (record.get() != NULL) {
-                auto now = util::current_time_millis();
-                if (is_record_expired(record, now)) {
-                    invalidate(key);
-                    on_expire(key, record);
-                    return std::shared_ptr<V>();
-                }
-                on_record_access(record, now);
-                near_cache_stats_->increment_hits();
-                value = record_to_value(record.get());
-                on_get(key, value, record);
-                return value;
-            } else {
-                near_cache_stats_->increment_misses();
-                return std::shared_ptr<V>();
-            }
-        } catch (exception::iexception& error) {
-            on_get_error(key, value, record, error);
-            throw;
+        std::shared_ptr<R> expired;
+        bool found =
+          records_->visit(key, [&](const std::shared_ptr<R>& record) {
+              if (is_record_expired(record, now)) {
+                  expired = record;
+                  return;
+              }
+              on_record_access(record, now);
+              value = record_to_value(record.get());
+          });
+        if (!found) {
+            near_cache_stats_->increment_misses();
+            return nullptr;
         }
+        if (expired) {
+            invalidate(key);
+            on_expire(key, expired);
+            return nullptr;
+        }
+        near_cache_stats_->increment_hits();
+        return value;
     }
 
     void put(const std::shared_ptr<KS>& key,
@@ -365,7 +364,7 @@ protected:
     }
 
     std::shared_ptr<V> data_to_value(
-      const std::shared_ptr<serialization::pimpl::data>& data,
+      std::shared_ptr<serialization::pimpl::data> data,
       void* /* dummy */)
     {
         return data;
@@ -438,19 +437,6 @@ protected:
     {
         record->set_access_time(now);
         record->increment_access_hit();
-    }
-
-    void on_get(const std::shared_ptr<KS>& /* key */,
-                const std::shared_ptr<V>& /* value */,
-                const std::shared_ptr<R>& /* record */)
-    {
-    }
-
-    void on_get_error(const std::shared_ptr<KS>& /* key */,
-                      const std::shared_ptr<V>& /* value */,
-                      const std::shared_ptr<R>& /* record */,
-                      const exception::iexception& /* error */)
-    {
     }
 
     void on_put(const std::shared_ptr<KS>& /* key */,

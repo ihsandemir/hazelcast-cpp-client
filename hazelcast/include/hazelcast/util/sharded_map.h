@@ -57,6 +57,27 @@ public:
         return found == shard.entries.end() ? nullptr : found->second;
     }
 
+    /**
+     * Calls f with the value of the key, a const std::shared_ptr<V>&, and
+     * counts no reference: the count of an entry that many threads read is a
+     * cache line which they take from each other. No other operation on the
+     * shard runs meanwhile, so f must be short and must not use the map.
+     *
+     * @return false if there is no such key
+     */
+    template<typename F>
+    bool visit(const K& key, F f) const
+    {
+        auto& shard = shard_of(key);
+        std::lock_guard<std::mutex> guard(shard.mutex);
+        auto found = shard.entries.find(key);
+        if (found == shard.entries.end()) {
+            return false;
+        }
+        f(found->second);
+        return true;
+    }
+
     /// @return the previous value, null if there was none
     std::shared_ptr<V> put(const K& key, std::shared_ptr<V> value)
     {
