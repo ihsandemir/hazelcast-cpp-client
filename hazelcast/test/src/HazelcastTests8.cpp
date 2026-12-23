@@ -15,6 +15,7 @@
  */
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <ostream>
@@ -2533,6 +2534,74 @@ TEST(ClientMessageTest, a_cleared_message_does_not_keep_a_very_long_buffer)
     std::memset(one_buffer.wr_ptr(very_long), 2, very_long);
     one_buffer.clear();
     ASSERT_TRUE(one_buffer.get_buffer().empty());
+}
+
+TEST(ClientMessageTest, a_thread_reuses_the_long_buffer_of_a_message_it_freed)
+{
+    const auto long_buffer_of = [](size_t length) {
+        std::unique_ptr<protocol::ClientMessage> msg(
+          new protocol::ClientMessage);
+        std::memset(msg->wr_ptr(100), 1, 100);
+        // does not fit the buffer that the first bytes took
+        std::memset(msg->wr_ptr(length), 2, length);
+        return msg;
+    };
+
+    // takes what this thread may have kept from the tests before
+    auto holds_older_buffer = long_buffer_of(5000);
+
+    long_buffer_of(5000).reset();
+    auto second = long_buffer_of(2000);
+    ASSERT_EQ(2U, second->get_buffer().size());
+    ASSERT_EQ(2000U, second->get_buffer()[1].size());
+    ASSERT_EQ(2, second->get_buffer()[1][1999]);
+    ASSERT_GE(second->get_buffer()[1].capacity(), 5000U);
+
+    // a thread keeps one buffer, and this one is in use
+    auto third = long_buffer_of(2000);
+    ASSERT_LT(third->get_buffer()[1].capacity(), 5000U);
+
+    // the buffer of a message stays with the thread that frees the message
+    std::thread([&]() { second.reset(); }).join();
+    auto fourth = long_buffer_of(2000);
+    ASSERT_LT(fourth->get_buffer()[1].capacity(), 5000U);
+
+    // a very long buffer is not kept
+    long_buffer_of(100 * 1000).reset();
+    auto fifth = long_buffer_of(2000);
+    ASSERT_LT(fifth->get_buffer()[1].capacity(), 100U * 1000);
+}
+
+TEST(ClientMessageTest, a_message_is_freed_after_the_buffer_of_its_thread)
+{
+    const auto long_message = []() {
+        std::unique_ptr<protocol::ClientMessage> msg(
+          new protocol::ClientMessage);
+        std::memset(msg->wr_ptr(100), 1, 100);
+        std::memset(msg->wr_ptr(3000), 2, 3000);
+        return msg;
+    };
+
+    // Nothing to assert: an access to the buffer which the thread no longer
+    // has is found by the address sanitizer.
+    std::thread([&]() {
+        struct frees_late
+        {
+            std::unique_ptr<protocol::ClientMessage> msg;
+            std::function<std::unique_ptr<protocol::ClientMessage>()> another;
+
+            ~frees_late()
+            {
+                msg.reset();
+                another().reset();
+            }
+        };
+        // Made before the thread keeps a buffer, so destroyed after it
+        thread_local frees_late late;
+        late.another = long_message;
+        late.msg = long_message();
+        long_message().reset();
+    }).join();
 }
 
 TEST(ClientMessageTest, test_decode_sql_column_metadata)

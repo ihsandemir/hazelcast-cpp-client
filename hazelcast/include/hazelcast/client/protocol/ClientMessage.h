@@ -279,6 +279,18 @@ public:
     explicit ClientMessage(size_t initial_frame_size,
                            bool is_fingle_frame = false);
 
+    ~ClientMessage()
+    {
+        if (data_buffer_.size() > 1) {
+            leave_last_buffer_to_thread();
+        }
+    }
+
+    ClientMessage(const ClientMessage&) = default;
+    ClientMessage(ClientMessage&&) = default;
+    ClientMessage& operator=(const ClientMessage&) = default;
+    ClientMessage& operator=(ClientMessage&&) = default;
+
     // Most messages fit in one block, which then needs no allocation of its
     // own besides the bytes.
     /// The bytes of one or more frames. Not a std::vector, which can grow
@@ -334,13 +346,26 @@ public:
         if (data_buffer_.empty() ||
             data_buffer_.back().capacity() - data_buffer_.back().size() <
               bytes_to_reserve) {
-            // add a new buffer enough size to hold the minimum requested bytes
-            data_buffer_.emplace_back();
-            data_buffer_.back().reserve(
-              (std::max)(EXPECTED_DATA_BLOCK_SIZE, bytes_to_reserve));
+            add_buffer(bytes_to_reserve);
         }
         return data_buffer_.back();
     }
+
+    /**
+     * Adds a buffer with room for the bytes. A buffer longer than the expected
+     * block is the one which this thread kept from a message it freed, if
+     * that one is long enough.
+     */
+    void add_buffer(size_t bytes_to_reserve);
+
+    /**
+     * A message that did not fit one buffer leaves its last buffer to the
+     * thread that frees it, for the next message which that thread builds:
+     * the allocator does not keep a block of that size for the thread, so
+     * a request with a value of 1 KB or more would allocate and free one
+     * through its slow path on every call.
+     */
+    void leave_last_buffer_to_thread();
 
     inline byte* rd_ptr(size_t requested_bytes)
     {

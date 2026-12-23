@@ -76,6 +76,53 @@ ClientMessage::ClientMessage(size_t initial_frame_size, bool is_fingle_frame)
         : ClientMessage::UNFRAGMENTED_MESSAGE;
 }
 
+namespace {
+// Set when the buffer below is gone. A message can still be freed on a thread
+// after that: by the destructor of another object of the thread, or of a
+// static object when the process exits.
+thread_local bool spare_buffer_destroyed = false;
+
+// The buffer which this thread kept from a message it freed
+struct spare_buffer_holder
+{
+    ClientMessage::frame_buffer buffer;
+
+    ~spare_buffer_holder() { spare_buffer_destroyed = true; }
+};
+thread_local spare_buffer_holder spare;
+
+// A buffer longer than this is not kept
+constexpr size_t LARGEST_SPARE_BUFFER = 16 * 1024;
+} // namespace
+
+void
+ClientMessage::leave_last_buffer_to_thread()
+{
+    if (spare_buffer_destroyed) {
+        return;
+    }
+    auto& last = data_buffer_.back();
+    if (last.capacity() > spare.buffer.capacity() &&
+        last.capacity() <= LARGEST_SPARE_BUFFER) {
+        last.clear();
+        last.swap(spare.buffer);
+    }
+}
+
+void
+ClientMessage::add_buffer(size_t bytes_to_reserve)
+{
+    data_buffer_.emplace_back();
+    if (bytes_to_reserve > EXPECTED_DATA_BLOCK_SIZE &&
+        !spare_buffer_destroyed &&
+        spare.buffer.capacity() >= bytes_to_reserve) {
+        data_buffer_.back().swap(spare.buffer);
+    } else {
+        data_buffer_.back().reserve(
+          (std::max)(EXPECTED_DATA_BLOCK_SIZE, bytes_to_reserve));
+    }
+}
+
 void
 ClientMessage::wrap_for_read()
 {
