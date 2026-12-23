@@ -853,6 +853,53 @@ hazelcast_client* PipeliningTest::client = nullptr;
 const char* PipeliningTest::MAP_NAME = "PipeliningTestMap";
 std::vector<int>* PipeliningTest::expected = nullptr;
 
+TEST(pipelining_test, waits_until_one_of_the_calls_completes)
+{
+    auto calls = pipelining<int>::create(2);
+    std::vector<boost::promise<boost::optional<int>>> promises(3);
+    calls->add(promises[0].get_future());
+    calls->add(promises[1].get_future());
+
+    std::atomic<bool> added{ false };
+    std::thread caller([&]() {
+        calls->add(promises[2].get_future());
+        added = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_FALSE(added);
+
+    // Not the oldest one
+    promises[1].set_value(1);
+    caller.join();
+    ASSERT_TRUE(added);
+
+    promises[2].set_value(2);
+    promises[0].set_value(0);
+    ASSERT_EQ((std::vector<boost::optional<int>>{ 0, 1, 2 }), calls->results());
+}
+
+TEST(pipelining_test, reports_an_exception_after_every_call_completed)
+{
+    auto calls = pipelining<int>::create(5);
+    std::vector<boost::promise<boost::optional<int>>> promises(2);
+    calls->add(promises[0].get_future());
+    calls->add(promises[1].get_future());
+    promises[0].set_exception(
+      boost::copy_exception(std::runtime_error("failed")));
+
+    std::atomic<bool> returned{ false };
+    std::thread caller([&]() {
+        EXPECT_THROW(calls->results(), std::runtime_error);
+        returned = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(returned);
+
+    promises[1].set_value(1);
+    caller.join();
+    ASSERT_TRUE(returned);
+}
+
 TEST_F(PipeliningTest, testConstructor_whenNegativeDepth)
 {
     ASSERT_THROW(pipelining<std::string>::create(0),
