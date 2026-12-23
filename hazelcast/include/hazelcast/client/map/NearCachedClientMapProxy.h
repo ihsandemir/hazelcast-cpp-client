@@ -137,8 +137,11 @@ protected:
         auto cached = near_cache_->get(key);
         if (cached) {
             if (internal::nearcache::NearCache<K, V>::NULL_OBJECT == cached) {
-                return boost::make_ready_future(
-                  boost::optional<serialization::pimpl::data>());
+                // not make_ready_future(), see then_optional()
+                boost::promise<boost::optional<serialization::pimpl::data>>
+                  promise;
+                promise.emplace();
+                return promise.get_future();
             }
             return boost::make_ready_future(boost::make_optional(*cached));
         }
@@ -150,8 +153,8 @@ protected:
             if (marked) {
                 // The client may drop its proxies before the call completes
                 auto self = this->shared_from_this();
-                return future.then(
-                  boost::launch::sync,
+                return then_optional(
+                  std::move(future),
                   [self, key](
                     boost::future<boost::optional<serialization::pimpl::data>>
                       f) {
