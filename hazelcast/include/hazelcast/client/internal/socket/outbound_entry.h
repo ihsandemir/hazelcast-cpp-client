@@ -81,10 +81,13 @@ public:
     bool push(OutboundEntry* entry)
     {
         auto* head = head_.entry.load(std::memory_order_relaxed);
+        // Releases the entry to the writer. Acquires as well: a thread that
+        // becomes the writer here goes on with what the writer before it left,
+        // which that one released in stop_writer.
         do {
             entry->next = head == no_writer() ? nullptr : head;
         } while (!head_.entry.compare_exchange_weak(
-          head, entry, std::memory_order_release, std::memory_order_relaxed));
+          head, entry, std::memory_order_acq_rel, std::memory_order_relaxed));
         return head == no_writer();
     }
 
