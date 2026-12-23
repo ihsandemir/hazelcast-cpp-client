@@ -873,7 +873,8 @@ public:
       pimpl::compact_stream_serializer* compact_ser = nullptr,
       std::shared_ptr<serialization::global_serializer> global_serializer =
         nullptr,
-      size_t initial_capacity = pimpl::data_output::DEFAULT_SIZE);
+      size_t initial_capacity = pimpl::data_output::DEFAULT_SIZE,
+      bool room_ahead = false);
 
     template<typename T>
     void write_object(const T* object);
@@ -949,7 +950,7 @@ public:
     inline void write_bytes(const T& s)
     {
         for (auto c : s) {
-            output_stream_.push_back(c);
+            append_few(static_cast<byte>(c));
         }
     }
 
@@ -1861,7 +1862,8 @@ public:
                                   &portable_serializer_,
                                   &compact_serializer_,
                                   serialization_config_.get_global_serializer(),
-                                  start_size<T>());
+                                  start_size<T>(),
+                                  true);
 
         write_hash<T>(object, output);
 
@@ -1879,7 +1881,8 @@ public:
                                   &portable_serializer_,
                                   &compact_serializer_,
                                   serialization_config_.get_global_serializer(),
-                                  start_size<T>());
+                                  start_size<T>(),
+                                  true);
 
         write_hash<T>(&object, output);
 
@@ -2013,7 +2016,7 @@ private:
      * data of, and at least the default. The buffer of the next one starts
      * with this size: an object larger than the default would grow its buffer
      * several times, with an allocation and a copy each time. A number never
-     * needs more than the default.
+     * needs more than its hash, its type and eight bytes.
      */
     template<typename T>
     static size_t& last_size()
@@ -2025,7 +2028,7 @@ private:
     template<typename T>
     static size_t start_size()
     {
-        return std::is_arithmetic<T>::value ? default_size() : last_size<T>();
+        return std::is_arithmetic<T>::value ? 16 : last_size<T>();
     }
 
     // By value: the constant is not defined outside its class, so nothing

@@ -282,6 +282,50 @@ private:
         read_bytes(values, len);
     }
 
+    void read_elements(std::vector<int16_t>& values, int32_t len)
+    {
+        read_numbers(values, len);
+    }
+
+    void read_elements(std::vector<int32_t>& values, int32_t len)
+    {
+        read_numbers(values, len);
+    }
+
+    void read_elements(std::vector<int64_t>& values, int32_t len)
+    {
+        read_numbers(values, len);
+    }
+
+    void read_elements(std::vector<float>& values, int32_t len)
+    {
+        read_numbers(values, len);
+    }
+
+    void read_elements(std::vector<double>& values, int32_t len)
+    {
+        read_numbers(values, len);
+    }
+
+    template<typename T>
+    void read_numbers(std::vector<T>& values, int32_t len)
+    {
+        if (BOOST_UNLIKELY((buffer_.size() - pos_) / sizeof(T) <
+                           static_cast<size_t>(len))) {
+            // One by one: throws at the first number that is not there
+            read_elements<T>(values, len);
+            return;
+        }
+        values.resize(len);
+        std::memcpy(values.data(), buffer_.data() + pos_, len * sizeof(T));
+        if (byte_order_ != boost::endian::order::native) {
+            for (T& value : values) {
+                boost::endian::endian_reverse_inplace(value);
+            }
+        }
+        pos_ += static_cast<int>(len * sizeof(T));
+    }
+
     template<typename T>
     void read_bytes(std::vector<T>& values, int32_t len)
     {
@@ -302,14 +346,23 @@ private:
     void inline check_available(int pos, size_t requested_length)
     {
         size_t available = buffer_.size() - pos;
-        if (requested_length > available) {
-            BOOST_THROW_EXCEPTION(exception::io(
-              "DataInput::checkAvailable",
-              (boost::format("Not enough bytes in internal buffer. "
-                             "Available:%1% bytes but needed %2% bytes") %
-               available % requested_length)
-                .str()));
+        if (BOOST_UNLIKELY(requested_length > available)) {
+            throw_not_enough_bytes(available, requested_length);
         }
+    }
+
+    // Not inline: with the throw in it, check_available is too large to be
+    // inlined into every read
+    [[noreturn]] BOOST_NOINLINE static void throw_not_enough_bytes(
+      size_t available,
+      size_t requested_length)
+    {
+        BOOST_THROW_EXCEPTION(exception::io(
+          "DataInput::checkAvailable",
+          (boost::format("Not enough bytes in internal buffer. "
+                         "Available:%1% bytes but needed %2% bytes") %
+           available % requested_length)
+            .str()));
     }
 
     inline std::string read_string(size_t byte_count)

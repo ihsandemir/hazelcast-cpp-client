@@ -413,8 +413,9 @@ object_data_output::object_data_output(
   pimpl::PortableSerializer* portable_ser,
   pimpl::compact_stream_serializer* compact_ser,
   std::shared_ptr<serialization::global_serializer> global_serializer,
-  size_t initial_capacity)
-  : data_output(byte_order, dont_write, initial_capacity)
+  size_t initial_capacity,
+  bool room_ahead)
+  : data_output(byte_order, dont_write, initial_capacity, room_ahead)
   , portable_serializer_(portable_ser)
   , compact_serializer_(compact_ser)
   , global_serializer_(std::move(global_serializer))
@@ -648,13 +649,19 @@ thread_local spare_bytes_holder spare;
 
 // Longer bytes are not kept
 constexpr size_t LARGEST_SPARE_BYTES = 16 * 1024;
+
+// Filling a longer buffer with zeros costs more than the calls which that
+// saves
+constexpr size_t LARGEST_BUFFER_OF_ROOM = 256;
 } // namespace
 
 data_output::data_output(boost::endian::order byte_order,
                          bool dont_write,
-                         size_t initial_capacity)
+                         size_t initial_capacity,
+                         bool room_ahead)
   : byte_order_(byte_order)
   , is_no_write_(dont_write)
+  , room_ahead_(room_ahead)
 {
     if (is_no_write_) {
         output_stream_.reserve(0);
@@ -664,117 +671,19 @@ data_output::data_output(boost::endian::order byte_order,
         // The bytes which this thread kept, when they are long enough and
         // not much longer than what the caller expects to write
         output_stream_.swap(spare.bytes);
+    } else if (room_ahead_ && initial_capacity <= LARGEST_BUFFER_OF_ROOM) {
+        // Room as a whole, which it becomes as it is allocated
+        output_stream_.resize(initial_capacity);
+        room_ = initial_capacity;
     } else {
         output_stream_.reserve(initial_capacity);
     }
-}
-
-template<>
-void
-data_output::write(byte i)
-{
-    if (is_no_write_) {
-        return;
+    if (room_ahead_ && output_stream_.empty()) {
+        // For the hash, the type and a number or a length. More could be for
+        // nothing: a string or an array of bytes goes past the room.
+        room_ = 16;
+        output_stream_.resize(room_);
     }
-    output_stream_.push_back(i);
-}
-
-template<>
-void
-data_output::write(char i)
-{
-    // C++ `char` is one byte only, `char16_t` is two bytes
-    write<int16_t>(i);
-}
-
-template<>
-void
-data_output::write(char16_t i)
-{
-    write<int16_t>(i);
-}
-
-template<>
-void
-data_output::write(int16_t value)
-{
-    if (is_no_write_) {
-        return;
-    }
-    if (byte_order_ == boost::endian::order::big) {
-        boost::endian::native_to_big_inplace(value);
-    } else {
-        boost::endian::native_to_little_inplace(value);
-    }
-    append_few((byte*)&value, util::Bits::SHORT_SIZE_IN_BYTES);
-}
-
-void
-data_output::write(int32_t value, boost::endian::order byte_order)
-{
-    if (is_no_write_) {
-        return;
-    }
-    if (byte_order == boost::endian::order::big) {
-        boost::endian::native_to_big_inplace(value);
-    } else {
-        boost::endian::native_to_little_inplace(value);
-    }
-    append_few((byte*)&value, util::Bits::INT_SIZE_IN_BYTES);
-}
-
-template<>
-void
-data_output::write(int32_t value)
-{
-    write(value, byte_order_);
-}
-
-template<>
-void
-data_output::write(int64_t value)
-{
-    if (is_no_write_) {
-        return;
-    }
-    if (byte_order_ == boost::endian::order::big) {
-        boost::endian::native_to_big_inplace(value);
-    } else {
-        boost::endian::native_to_little_inplace(value);
-    }
-    append_few((byte*)&value, util::Bits::LONG_SIZE_IN_BYTES);
-}
-
-template<>
-void
-data_output::write(float x)
-{
-    if (is_no_write_) {
-        return;
-    }
-    union
-    {
-        float f;
-        int32_t i;
-    } u;
-    u.f = x;
-    write<int32_t>(u.i);
-}
-
-template<>
-void
-data_output::write(double v)
-{
-    if (is_no_write_) {
-        return;
-    }
-    union
-    {
-        double d;
-        int64_t l;
-    } u;
-    u.d = v;
-    write<int64_t>(u.l);
 }
 
 template<>
@@ -790,29 +699,7 @@ data_output::write(boost::uuids::uuid v)
         boost::endian::endian_reverse_inplace<int64_t>(
           *reinterpret_cast<int64_t*>(&v.data[util::Bits::LONG_SIZE_IN_BYTES]));
     }
-    output_stream_.insert(output_stream_.end(),
-                          &v.data[0],
-                          &v.data[util::Bits::UUID_SIZE_IN_BYTES]);
-}
-
-template<>
-void
-data_output::write(bool value)
-{
-    if (is_no_write_) {
-        return;
-    }
-    write<byte>(value);
-}
-
-template<>
-void
-data_output::write(int8_t value)
-{
-    if (is_no_write_) {
-        return;
-    }
-    write<byte>(value);
+    append(&v.data[0], util::Bits::UUID_SIZE_IN_BYTES);
 }
 
 template<>
@@ -824,7 +711,7 @@ data_output::write(const std::string& str)
     }
 
     write<int32_t>((int32_t)str.size());
-    output_stream_.insert(output_stream_.end(), str.begin(), str.end());
+    append(reinterpret_cast<const byte*>(str.data()), str.size());
 }
 
 template<>
@@ -846,13 +733,36 @@ data_output::check_available(size_t index, int requested_length)
           (boost::format("Negative pos! -> %1%") % index).str()));
     }
 
-    size_t available = output_stream_.size() - index;
+    size_t available = position() - index;
 
     if (requested_length > (int)available) {
         BOOST_THROW_EXCEPTION(exception::illegal_argument(
           "DataOutput::checkAvailable",
           (boost::format("Cannot write %1% bytes!") % requested_length).str()));
     }
+}
+
+void
+data_output::append_few_past_room(const byte* bytes, size_t number_of_bytes)
+{
+    make_room(number_of_bytes);
+    std::memcpy(output_stream_.data() + position(), bytes, number_of_bytes);
+    room_ -= number_of_bytes;
+}
+
+void
+data_output::make_room(size_t number_of_bytes)
+{
+    const size_t pos = position();
+    size_t size = pos + number_of_bytes;
+    if (room_ahead_ && size <= output_stream_.capacity()) {
+        // As much again as is written, within the buffer that is there
+        const size_t ahead = pos > DEFAULT_SIZE ? pos : DEFAULT_SIZE;
+        size =
+          (std::min)((std::max)(size, pos + ahead), output_stream_.capacity());
+    }
+    output_stream_.resize(size);
+    room_ = size - pos;
 }
 
 void
