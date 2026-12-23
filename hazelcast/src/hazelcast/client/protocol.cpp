@@ -86,10 +86,20 @@ ClientMessage::wrap_for_read()
 void
 ClientMessage::clear()
 {
-    if (!data_buffer_.empty() &&
-        data_buffer_[0].capacity() <= 8 * EXPECTED_DATA_BLOCK_SIZE) {
+    // A buffer longer than this is not kept for the next message
+    const size_t largest_kept = 8 * EXPECTED_DATA_BLOCK_SIZE;
+
+    if (!data_buffer_.empty() && data_buffer_[0].capacity() <= largest_kept) {
+        const auto length = size();
         data_buffer_.erase(data_buffer_.begin() + 1, data_buffer_.end());
         data_buffer_[0].clear();
+        if (length <= largest_kept) {
+            // The next message read into this one is likely to be as long.
+            // With room for all of it in the buffer that is kept, a message
+            // which does not fit the first buffer does not take another
+            // buffer and free it again each time.
+            data_buffer_[0].reserve(length);
+        }
     } else {
         data_buffer_.clear();
     }

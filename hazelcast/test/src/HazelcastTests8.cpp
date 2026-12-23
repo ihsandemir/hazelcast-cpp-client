@@ -2496,6 +2496,45 @@ TEST(ClientMessageTest, leaves_no_byte_of_a_request_unset)
     EXPECT_EQ(expected_bytes, actual_bytes);
 }
 
+TEST(ClientMessageTest, a_cleared_message_has_room_for_one_as_long)
+{
+    protocol::ClientMessage msg;
+    std::memset(msg.wr_ptr(100), 1, 100);
+    // does not fit the buffer that the first bytes took
+    std::memset(msg.wr_ptr(2000), 2, 2000);
+    ASSERT_EQ(2U, msg.get_buffer().size());
+
+    msg.clear();
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_TRUE(msg.get_buffer()[0].empty());
+
+    std::memset(msg.wr_ptr(100), 1, 100);
+    std::memset(msg.wr_ptr(2000), 2, 2000);
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_EQ(2100U, msg.get_buffer()[0].size());
+    ASSERT_EQ(1, msg.get_buffer()[0][99]);
+    ASSERT_EQ(2, msg.get_buffer()[0][100]);
+    ASSERT_EQ(2, msg.get_buffer()[0][2099]);
+}
+
+TEST(ClientMessageTest, a_cleared_message_does_not_keep_a_very_long_buffer)
+{
+    const size_t very_long = 100 * 1000;
+    protocol::ClientMessage msg;
+    std::memset(msg.wr_ptr(100), 1, 100);
+    std::memset(msg.wr_ptr(very_long), 2, very_long);
+    ASSERT_EQ(2U, msg.get_buffer().size());
+
+    msg.clear();
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_LT(msg.get_buffer()[0].capacity(), very_long);
+
+    protocol::ClientMessage one_buffer;
+    std::memset(one_buffer.wr_ptr(very_long), 2, very_long);
+    one_buffer.clear();
+    ASSERT_TRUE(one_buffer.get_buffer().empty());
+}
+
 TEST(ClientMessageTest, test_decode_sql_column_metadata)
 {
     const unsigned char bytes[] = {
