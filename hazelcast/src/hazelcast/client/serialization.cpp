@@ -502,6 +502,13 @@ ClassDefinition::get_field(const std::string& name) const
         .str()));
 }
 
+const FieldDefinition*
+ClassDefinition::find_field(const std::string& field_name) const
+{
+    auto it = field_definitions_map_.find(field_name);
+    return it == field_definitions_map_.end() ? nullptr : &it->second;
+}
+
 bool
 ClassDefinition::has_field(const std::string& field_name) const
 {
@@ -956,6 +963,7 @@ DefaultPortableWriter::DefaultPortableWriter(
   , portable_serializer_(portable_ser)
   , object_data_output_(output)
   , begin_(object_data_output_.position())
+  , written_fields_(cd->get_field_count())
   , cd_(cd)
 {
     // room for final offset
@@ -982,20 +990,28 @@ DefaultPortableWriter::set_position(const std::string& field_name,
 
     try {
         FieldDefinition const& fd = cd_->get_field(field_name);
+        int32_t index = fd.get_index();
+        auto flag = static_cast<size_t>(index);
 
-        if (written_fields_.find(field_name) != written_fields_.end()) {
+        if (flag < written_fields_.size() && written_fields_[flag]) {
             BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
               "PortableWriter::setPosition",
               "Field '" + std::string(field_name) +
                 "' has already been written!"));
         }
 
-        written_fields_.insert(field_name);
         size_t pos = object_data_output_.position();
-        int32_t index = fd.get_index();
         object_data_output_.write_at(offset_ +
                                        index * util::Bits::INT_SIZE_IN_BYTES,
                                      static_cast<int32_t>(pos));
+        // The index is not below the number of fields when the class
+        // definition was made from a field name that was given twice.
+        if (index >= 0) {
+            if (flag >= written_fields_.size()) {
+                written_fields_.resize(flag + 1);
+            }
+            written_fields_[flag] = true;
+        }
         object_data_output_.write(static_cast<int16_t>(field_name.size()));
         object_data_output_.write_bytes(field_name);
         object_data_output_.write<byte>(static_cast<byte>(field_type));
@@ -1405,7 +1421,8 @@ PortableReaderBase::set_position(const std::string& field_name,
           "PortableReader::getPosition ",
           "Cannot read Portable fields after getRawDataInput() is called!"));
     }
-    if (!cd_->has_field(field_name)) {
+    const FieldDefinition* fd = cd_->find_field(field_name);
+    if (!fd) {
         // TODO: if no field def found, java client reads nested position:
         // readNestedPosition(fieldName, type);
         BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
@@ -1413,14 +1430,14 @@ PortableReaderBase::set_position(const std::string& field_name,
           "Don't have a field named " + std::string(field_name)));
     }
 
-    if (cd_->get_field_type(field_name) != field_type) {
+    if (fd->get_type() != field_type) {
         BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
           "PortableReader::getPosition ",
           "Field type did not matched for " + std::string(field_name)));
     }
 
-    data_input_->position(offset_ + cd_->get_field(field_name).get_index() *
-                                      util::Bits::INT_SIZE_IN_BYTES);
+    data_input_->position(offset_ +
+                          fd->get_index() * util::Bits::INT_SIZE_IN_BYTES);
     int32_t pos = data_input_->read<int32_t>();
 
     data_input_->position(pos);

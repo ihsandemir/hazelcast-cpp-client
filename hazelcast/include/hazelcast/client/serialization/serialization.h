@@ -21,6 +21,7 @@
 #include <algorithm>
 
 #include <boost/any.hpp>
+#include <boost/container/small_vector.hpp>
 #include <boost/optional.hpp>
 #include <boost/optional/optional_io.hpp>
 #include <boost/uuid/uuid.hpp>
@@ -185,6 +186,7 @@ class PortableContext;
 class ClassDefinitionContext;
 class ClassDefinitionWriter;
 class DefaultPortableWriter;
+class PortableReaderBase;
 class DefaultPortableReader;
 class MorphingPortableReader;
 class PortableSerializer;
@@ -664,9 +666,16 @@ public:
                                     const ClassDefinition& definition);
 
 private:
+    friend class pimpl::PortableReaderBase;
+
     int factory_id_;
     int class_id_;
     int version_;
+
+    /**
+     * @return nullptr if there is no field of this name
+     */
+    const FieldDefinition* find_field(const std::string& field_name) const;
 
     ClassDefinition(const ClassDefinition&) = delete;
 
@@ -1796,7 +1805,7 @@ public:
     object_data_output& get_raw_data_output();
 
     template<typename T>
-    void write(const std::string& field_name, T value)
+    void write(const std::string& field_name, const T& value)
     {
         typedef typename std::remove_pointer<typename std::remove_reference<
           typename std::remove_cv<T>::type>::type>::type value_type;
@@ -1828,7 +1837,11 @@ private:
     object_data_output& object_data_output_;
     size_t begin_;
     size_t offset_;
-    std::unordered_set<std::string> written_fields_;
+    /**
+     * By the index of the field in the class definition: true when the field
+     * was written.
+     */
+    boost::container::small_vector<bool, 64> written_fields_;
     std::shared_ptr<ClassDefinition> cd_;
 };
 } // namespace pimpl
