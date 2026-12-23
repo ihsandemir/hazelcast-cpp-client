@@ -95,7 +95,15 @@ public:
 
     void init();
 
+    /**
+     * Shuts the proxies down. They stay alive until release_proxies: the calls
+     * in flight fail later in the shutdown of the client, and what runs then
+     * may use the proxy of the call, which the application need not have kept.
+     */
     void destroy();
+
+    /// Called when no call is in flight any more
+    void release_proxies();
 
 private:
     boost::future<void> initialize(
@@ -113,6 +121,8 @@ private:
     }
 
     proxy_map proxies_;
+    /// Shut down, but not released yet
+    proxy_map shut_down_proxies_;
     std::recursive_mutex lock_;
     ClientContext& client_;
 };
