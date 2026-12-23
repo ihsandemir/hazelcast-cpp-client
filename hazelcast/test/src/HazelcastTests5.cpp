@@ -4878,6 +4878,174 @@ TEST_F(decoded_invocation_result_test,
 }
 
 /**
+ * Delivers to the parts of a collector the way invocations do, without a
+ * member. A response carries the index of its part as its correlation id.
+ */
+class response_collector_test : public ::testing::Test
+{
+protected:
+    using parts_t =
+      std::vector<boost::shared_ptr<spi::impl::invocation_result>>;
+
+    /// @return the future of the ids of the responses, as the merger sees them
+    boost::future<std::vector<int64_t>> collect(std::size_t count)
+    {
+        auto collector =
+          boost::make_shared<spi::impl::response_collector>(count);
+        auto merger = [this](spi::impl::response_collector& responses) {
+            ++merges_;
+            std::vector<int64_t> ids;
+            responses.for_each_response([&](protocol::ClientMessage& response) {
+                ids.push_back(response.get_correlation_id());
+            });
+            return ids;
+        };
+        auto future = spi::impl::future_of_collected<std::vector<int64_t>>(
+          collector, merger, nullptr);
+        for (std::size_t i = 0; i < count; ++i) {
+            parts_.push_back(
+              spi::impl::response_collector::part_result(collector, i));
+        }
+        return future;
+    }
+
+    static std::shared_ptr<protocol::ClientMessage> response(int64_t id)
+    {
+        auto message = std::make_shared<protocol::ClientMessage>(
+          protocol::codec::client_ping_encode());
+        message->set_correlation_id(id);
+        return message;
+    }
+
+    parts_t parts_;
+    std::atomic<int> merges_{ 0 };
+};
+
+TEST_F(response_collector_test, completes_when_the_last_response_arrived)
+{
+    auto future = collect(3);
+
+    ASSERT_TRUE(parts_[2]->set_value(response(2), false));
+    ASSERT_TRUE(parts_[0]->set_value(response(0), false));
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(parts_[1]->set_value(response(1), false));
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_EQ(0, merges_);
+
+    ASSERT_EQ((std::vector<int64_t>{ 0, 1, 2 }), future.get());
+    ASSERT_EQ(1, merges_);
+}
+
+TEST_F(response_collector_test,
+       reports_the_first_exception_of_the_parts_after_every_outcome_arrived)
+{
+    auto future = collect(3);
+
+    ASSERT_TRUE(parts_[2]->set_exception(
+      boost::copy_exception(std::runtime_error("of the last part")), false));
+    ASSERT_TRUE(parts_[1]->set_exception(
+      boost::copy_exception(std::logic_error("of the middle part")), false));
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(parts_[0]->set_value(response(0), false));
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_THROW(future.get(), std::logic_error);
+    ASSERT_EQ(0, merges_);
+}
+
+TEST_F(response_collector_test, an_abandoned_part_breaks_the_promise)
+{
+    auto future = collect(2);
+
+    parts_[0]->abandon();
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(parts_[1]->set_value(response(1), false));
+    ASSERT_THROW(future.get(), boost::broken_promise);
+}
+
+TEST_F(response_collector_test, does_not_run_a_continuation_unless_asked)
+{
+    std::atomic<int> calls{ 0 };
+    auto future = collect(2).then(boost::launch::sync,
+                                  [&](boost::future<std::vector<int64_t>> f) {
+                                      ++calls;
+                                      return f.get().size();
+                                  });
+
+    ASSERT_TRUE(parts_[0]->set_value(response(0), false));
+    auto last = response(1);
+    ASSERT_FALSE(parts_[1]->set_value(last, false));
+    ASSERT_EQ(0, calls);
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(parts_[1]->set_value(last, true));
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(2U, future.get());
+    ASSERT_EQ(1, merges_);
+}
+
+TEST_F(response_collector_test,
+       does_not_run_a_continuation_for_an_exception_unless_asked)
+{
+    std::atomic<int> calls{ 0 };
+    auto future = collect(2).then(boost::launch::sync,
+                                  [&](boost::future<std::vector<int64_t>> f) {
+                                      ++calls;
+                                      return f.get().size();
+                                  });
+    auto exception = boost::copy_exception(std::runtime_error("failed"));
+
+    ASSERT_TRUE(parts_[1]->set_exception(exception, false));
+    ASSERT_FALSE(parts_[0]->set_value(response(0), false));
+    ASSERT_EQ(0, calls);
+
+    ASSERT_TRUE(parts_[0]->set_value(response(0), true));
+    ASSERT_EQ(1, calls);
+    ASSERT_THROW(future.get(), std::runtime_error);
+}
+
+TEST_F(response_collector_test, the_future_alone_keeps_the_parts)
+{
+    auto future = collect(2);
+    boost::weak_ptr<spi::impl::invocation_result> of_an_invocation = parts_[0];
+    parts_.clear();
+    ASSERT_FALSE(of_an_invocation.expired());
+
+    future = boost::future<std::vector<int64_t>>();
+
+    ASSERT_TRUE(of_an_invocation.expired());
+}
+
+TEST_F(response_collector_test, completes_once_when_threads_deliver_together)
+{
+    const int rounds = 2000;
+    const std::size_t count = 4;
+    for (int round = 0; round < rounds; ++round) {
+        parts_.clear();
+        auto future = collect(count);
+        std::atomic<bool> go{ false };
+        std::vector<std::thread> threads;
+        for (std::size_t i = 0; i < count; ++i) {
+            threads.emplace_back([&, i]() {
+                auto message = response(static_cast<int64_t>(i));
+                while (!go.load()) {
+                }
+                ASSERT_TRUE(parts_[i]->set_value(message, false));
+            });
+        }
+        go = true;
+        auto ids = future.get();
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        ASSERT_EQ((std::vector<int64_t>{ 0, 1, 2, 3 }), ids);
+    }
+    ASSERT_EQ(rounds, merges_);
+}
+
+/**
  * Deserialized by user code, which the test provides.
  */
 struct user_deserialized

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <boost/thread/future.hpp>
 
@@ -355,6 +356,173 @@ future_of(boost::shared_ptr<decoded_invocation_result<T, Decoder>>&& result)
     boost::future<T> future;
     future.future_ = std::move(result);
     return future;
+}
+
+/**
+ * Collects the responses of several invocations and completes one result when
+ * the last of them arrived. A call which the client splits into an invocation
+ * per partition needs neither a thread which waits for all of them nor a
+ * continuation on each: boost::when_all starts a thread per call for futures
+ * which are not deferred.
+ *
+ * Each invocation gets a part of the collector as its result. The thread which
+ * delivers the last outcome completes the target: with the first exception in
+ * the order of the parts if there is one, else with a value, which the decoder
+ * of the target makes from the responses when it is read.
+ *
+ * The decoder of the target holds the collector, see future_of_collected. The
+ * collector refers to the target weakly, as an invocation does to its result.
+ */
+class response_collector
+{
+public:
+    /// @param count the number of invocations, at least one
+    explicit response_collector(std::size_t count)
+      : parts_(count)
+      , pending_(count)
+    {
+        for (auto& each : parts_) {
+            each.collector_ = this;
+        }
+    }
+
+    response_collector(const response_collector&) = delete;
+    response_collector& operator=(const response_collector&) = delete;
+
+    /// To be called before the first invocation is started
+    void deliver_to(const boost::shared_ptr<invocation_result>& target)
+    {
+        target_ = target;
+    }
+
+    /// @return the result for the invocation at the index; it shares the
+    /// ownership of the collector
+    static boost::shared_ptr<invocation_result> part_result(
+      const boost::shared_ptr<response_collector>& self,
+      std::size_t index)
+    {
+        return boost::shared_ptr<invocation_result>(self, &self->parts_[index]);
+    }
+
+    /// Calls f with each response, in the order of the parts. For the decoder
+    /// of the target, which runs after every response arrived.
+    template<typename F>
+    void for_each_response(F f)
+    {
+        for (auto& each : parts_) {
+            each.response_->wrap_for_read();
+            f(*each.response_);
+        }
+    }
+
+private:
+    class part final : public invocation_result
+    {
+    public:
+        void set_owner(std::shared_ptr<void> owner) override
+        {
+            owner_ = std::move(owner);
+        }
+
+        bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
+                       bool may_block) override
+        {
+            if (!counted_) {
+                response_ = response;
+            }
+            return collector_->outcome_arrived(*this, may_block);
+        }
+
+        bool set_exception(const boost::exception_ptr& exception,
+                           bool may_block) override
+        {
+            if (!counted_) {
+                exception_ = exception;
+            }
+            return collector_->outcome_arrived(*this, may_block);
+        }
+
+        void abandon() override
+        {
+            set_exception(boost::copy_exception(boost::broken_promise()), true);
+        }
+
+    private:
+        friend class response_collector;
+
+        response_collector* collector_{ nullptr };
+        /// The invocation, which lives as long as the outcome may be read
+        std::shared_ptr<void> owner_;
+        std::shared_ptr<protocol::ClientMessage> response_;
+        boost::exception_ptr exception_;
+        /// Whether the outcome is in. An invocation delivers from one thread
+        /// at a time, so only the count is shared between threads.
+        bool counted_{ false };
+    };
+
+    /**
+     * @return false if the target has a continuation which this thread must
+     * not run; the invocation of the part then repeats the call with may_block
+     * set.
+     */
+    bool outcome_arrived(part& arrived, bool may_block)
+    {
+        if (!arrived.counted_) {
+            arrived.counted_ = true;
+            if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+                return true;
+            }
+        }
+        // Every part has its outcome, and only the thread which delivered the
+        // last one gets here.
+        auto target = target_.lock();
+        if (!target) {
+            return true;
+        }
+        for (auto& each : parts_) {
+            if (each.exception_) {
+                return target->set_exception(each.exception_, may_block);
+            }
+        }
+        return target->set_value(parts_.front().response_, may_block);
+    }
+
+    std::vector<part> parts_;
+    std::atomic<std::size_t> pending_;
+    boost::weak_ptr<invocation_result> target_;
+};
+
+/// The decoder of a result which a response_collector completes
+template<typename Merger>
+struct collected_decoder
+{
+    boost::shared_ptr<response_collector> collector;
+    Merger merger;
+
+    auto operator()(protocol::ClientMessage&) -> decltype(merger(*collector))
+    {
+        return merger(*collector);
+    }
+};
+
+/**
+ * @param merger called with the collector when the value is read, to make the
+ * value from the responses
+ * @param guard as for make_decoded_result
+ * @return the future of what the merger returns. The invocations are to be
+ * started after this call, each with a part of the collector.
+ */
+template<typename T, typename Merger>
+boost::future<T>
+future_of_collected(const boost::shared_ptr<response_collector>& collector,
+                    Merger merger,
+                    std::shared_ptr<util::lifetime_guard> guard)
+{
+    auto result = make_decoded_result<T, collected_decoder<Merger>>(
+      collected_decoder<Merger>{ collector, std::move(merger) },
+      std::move(guard));
+    collector->deliver_to(result);
+    return future_of(std::move(result));
 }
 
 } // namespace impl

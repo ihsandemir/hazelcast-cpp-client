@@ -217,6 +217,11 @@ protected:
       int partition_id,
       const std::vector<serialization::pimpl::data>& keys);
 
+    void get_all_data(
+      int partition_id,
+      const std::vector<serialization::pimpl::data>& keys,
+      const boost::shared_ptr<spi::impl::invocation_result>& result);
+
     boost::future<std::vector<serialization::pimpl::data>> key_set_data();
 
     boost::future<std::vector<serialization::pimpl::data>> key_set_data(
@@ -252,6 +257,11 @@ protected:
     boost::future<protocol::ClientMessage> put_all_data(
       int partition_id,
       const EntryVector& entries);
+
+    void put_all_data(
+      int partition_id,
+      const EntryVector& entries,
+      const boost::shared_ptr<spi::impl::invocation_result>& result);
 
     protocol::ClientMessage execute_on_key_request(
       const serialization::pimpl::data& key,

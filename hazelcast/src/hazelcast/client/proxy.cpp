@@ -2037,6 +2037,16 @@ IMapImpl::get_all_data(int partition_id,
     return invoke_and_get_future<EntryVector>(request, partition_id);
 }
 
+void
+IMapImpl::get_all_data(
+  int partition_id,
+  const std::vector<serialization::pimpl::data>& keys,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    auto request = protocol::codec::map_getall_encode(get_name(), keys);
+    invoke_on_partition(request, partition_id, result);
+}
+
 boost::future<std::vector<serialization::pimpl::data>>
 IMapImpl::key_set_data()
 {
@@ -2153,6 +2163,17 @@ IMapImpl::put_all_data(int partition_id, const EntryVector& entries)
     auto request =
       protocol::codec::map_putall_encode(get_name(), entries, true);
     return invoke_on_partition(request, partition_id);
+}
+
+void
+IMapImpl::put_all_data(
+  int partition_id,
+  const EntryVector& entries,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    auto request =
+      protocol::codec::map_putall_encode(get_name(), entries, true);
+    invoke_on_partition(request, partition_id, result);
 }
 
 boost::future<protocol::ClientMessage>

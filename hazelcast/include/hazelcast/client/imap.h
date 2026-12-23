@@ -699,6 +699,48 @@ public:
             partition_to_key_data[partitionId].push_back(std::move(key_data));
         }
 
+        if (!is_near_cached()) {
+            auto collector = boost::make_shared<spi::impl::response_collector>(
+              partition_to_key_data.size());
+            // The merger may run after the proxy is destroyed
+            auto& serialization_service = serialization_service_;
+            auto merger = [&serialization_service](
+                            spi::impl::response_collector& responses) {
+                std::unordered_map<K, V> result;
+                responses.for_each_response(
+                  [&](protocol::ClientMessage& response) {
+                      auto entries =
+                        *response.get_first_var_sized_field<EntryVector>();
+                      for (auto& entry : entries) {
+                          // it is guaranteed that all values are non-null
+                          auto value =
+                            serialization_service.template to_object<V>(
+                              entry.second);
+                          result.emplace(
+                            std::move(serialization_service
+                                        .template to_object<K>(entry.first)
+                                        .value()),
+                            std::move(value.value()));
+                      }
+                  });
+                return result;
+            };
+            auto future =
+              spi::impl::future_of_collected<std::unordered_map<K, V>>(
+                collector,
+                std::move(merger),
+                invocation_anchors_->guard_of_this_thread());
+            std::size_t index = 0;
+            for (auto& entry : partition_to_key_data) {
+                proxy::IMapImpl::get_all_data(
+                  entry.first,
+                  entry.second,
+                  spi::impl::response_collector::part_result(collector,
+                                                             index++));
+            }
+            return future;
+        }
+
         std::vector<boost::future<EntryVector>> futures;
         futures.reserve(partition_to_key_data.size());
         for (auto& entry : partition_to_key_data) {
@@ -1086,6 +1128,22 @@ public:
             int partitionId = get_partition_id(key_data);
             entryMap[partitionId].push_back(
               std::make_pair(key_data, to_data(entry.second)));
+        }
+
+        if (!entryMap.empty() && !is_near_cached()) {
+            auto collector = boost::make_shared<spi::impl::response_collector>(
+              entryMap.size());
+            auto future = spi::impl::future_of_collected<void>(
+              collector, [](spi::impl::response_collector&) {}, nullptr);
+            std::size_t index = 0;
+            for (auto& partitionEntry : entryMap) {
+                proxy::IMapImpl::put_all_data(
+                  partitionEntry.first,
+                  partitionEntry.second,
+                  spi::impl::response_collector::part_result(collector,
+                                                             index++));
+            }
+            return future;
         }
 
         std::vector<boost::future<protocol::ClientMessage>> resultFutures;
