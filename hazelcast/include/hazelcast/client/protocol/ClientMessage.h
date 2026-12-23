@@ -1166,11 +1166,26 @@ public:
             rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
             return boost::none;
         }
-        auto f = reinterpret_cast<frame_header_type*>(
-          rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS));
-        auto size = static_cast<size_t>(static_cast<int32_t>(f->frame_len) -
-                                        SIZE_OF_FRAME_LENGTH_AND_FLAGS);
-        return boost::span<const byte>(rd_ptr(size), size);
+        return get_frame_bytes();
+    }
+
+    /**
+     * For a message whose first var-sized field is a list of entries: calls f
+     * with the bytes of each key and value where they are in the message. They
+     * are valid as long as the message.
+     */
+    template<typename F>
+    void for_each_entry(F f)
+    {
+        assert(buffer_index_ == 0 && offset_ == 0);
+        skip_frame();
+        // skip begin frame
+        rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+        while (!next_frame_is_data_structure_end_frame()) {
+            auto key = get_frame_bytes();
+            auto value = get_frame_bytes();
+            f(key, value);
+        }
     }
     //----- Getter methods end --------------------------
 
@@ -1548,6 +1563,16 @@ public:
      * message, which it does as the string literal that the encoders pass.
      */
     void set_operation_name(const char* name);
+
+    /// The content of the next frame where it is in the message
+    boost::span<const byte> get_frame_bytes()
+    {
+        auto f = reinterpret_cast<frame_header_type*>(
+          rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS));
+        auto size = static_cast<size_t>(static_cast<int32_t>(f->frame_len) -
+                                        SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+        return boost::span<const byte>(rd_ptr(size), size);
+    }
 
     inline void skip_frame()
     {

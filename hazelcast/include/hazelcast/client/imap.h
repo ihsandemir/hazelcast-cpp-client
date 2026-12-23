@@ -704,24 +704,25 @@ public:
               partition_to_key_data.size());
             // The merger may run after the proxy is destroyed
             auto& serialization_service = serialization_service_;
-            auto merger = [&serialization_service](
+            auto number_of_keys = keys.size();
+            auto merger = [&serialization_service, number_of_keys](
                             spi::impl::response_collector& responses) {
                 std::unordered_map<K, V> result;
+                result.reserve(number_of_keys);
                 responses.for_each_response(
                   [&](protocol::ClientMessage& response) {
-                      auto entries =
-                        *response.get_first_var_sized_field<EntryVector>();
-                      for (auto& entry : entries) {
-                          // it is guaranteed that all values are non-null
-                          auto value =
-                            serialization_service.template to_object<V>(
-                              entry.second);
-                          result.emplace(
-                            std::move(serialization_service
-                                        .template to_object<K>(entry.first)
-                                        .value()),
-                            std::move(value.value()));
-                      }
+                      response.for_each_entry(
+                        [&](boost::span<const byte> key,
+                            boost::span<const byte> value) {
+                            // it is guaranteed that all values are non-null
+                            result.emplace(
+                              std::move(
+                                serialization_service.template to_object<K>(key)
+                                  .value()),
+                              std::move(serialization_service
+                                          .template to_object<V>(value)
+                                          .value()));
+                        });
                   });
                 return result;
             };
