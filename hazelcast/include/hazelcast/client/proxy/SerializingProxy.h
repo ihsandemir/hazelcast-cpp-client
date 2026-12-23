@@ -90,7 +90,12 @@ protected:
       int partition_id,
       const boost::shared_ptr<spi::impl::invocation_result>& result);
 
-    /// The two below give the three routes one name, for invoke_and_decode
+    void invoke_on_member(
+      protocol::ClientMessage& request,
+      boost::uuids::uuid uuid,
+      const boost::shared_ptr<spi::impl::invocation_result>& result);
+
+    /// The three below give the four routes one name, for invoke_and_decode
     void invoke(protocol::ClientMessage& request,
                 int partition_id,
                 const boost::shared_ptr<spi::impl::invocation_result>& result)
@@ -103,6 +108,13 @@ protected:
                 const boost::shared_ptr<spi::impl::invocation_result>& result)
     {
         invoke_on_key_owner(request, key, result);
+    }
+
+    void invoke(protocol::ClientMessage& request,
+                const boost::uuids::uuid& member,
+                const boost::shared_ptr<spi::impl::invocation_result>& result)
+    {
+        invoke_on_member(request, member, result);
     }
 
     boost::future<protocol::ClientMessage> invoke_on_member(
@@ -449,6 +461,31 @@ protected:
           };
         return invoke_and_decode<boost::optional<T>>(
           std::move(decoder), request, target...);
+    }
+
+    /**
+     * For an operation that has something to do when its outcome arrives, even
+     * if the caller does not read the future.
+     *
+     * @param on_response makes the value from the response; must not block
+     * @param on_exception makes the value from a boost::exception_ptr or
+     * throws; may block
+     * @see spi::impl::handled_invocation_result
+     */
+    template<typename R,
+             typename OnResponse,
+             typename OnException,
+             typename... Target>
+    boost::future<R> invoke_and_handle(OnResponse on_response,
+                                       OnException on_exception,
+                                       protocol::ClientMessage& request,
+                                       const Target&... target)
+    {
+        auto result = spi::impl::make_handled_result<R>(
+          std::move(on_response), std::move(on_exception));
+        auto future = spi::impl::future_of(result);
+        invoke(request, target..., result);
+        return future;
     }
 
     /**

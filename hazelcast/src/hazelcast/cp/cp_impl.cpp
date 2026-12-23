@@ -41,61 +41,53 @@ proxy_session_manager::proxy_session_manager(
 int64_t
 proxy_session_manager::acquire_session(const raft_group_id& group_id)
 {
-    return get_or_create_session(group_id).acquire(1);
+    return acquire_session(group_id, 1);
 }
 
 int64_t
 proxy_session_manager::acquire_session(const raft_group_id& group_id,
                                        int32_t count)
 {
-    return get_or_create_session(group_id).acquire(count);
-}
+    auto session_id = try_acquire_session(group_id, count);
+    if (session_id != NO_SESSION_ID) {
+        return session_id;
+    }
 
-proxy_session_manager::session_state&
-proxy_session_manager::get_or_create_session(const raft_group_id& group_id)
-{
+    // lock_ is not held during the request: the thread which delivers its
+    // response may need lock_ for another response first
+    boost::lock_guard<boost::mutex> creation(creation_mutex_);
+    session_id = try_acquire_session(group_id, count);
+    if (session_id != NO_SESSION_ID) {
+        return session_id;
+    }
+    auto response = request_new_session(group_id);
     {
-        boost::shared_lock<boost::shared_mutex> read_lock(lock_);
-        check_running();
-        auto session = sessions_.find(group_id);
-        if (session != sessions_.end() && session->second.is_valid()) {
-            return session->second;
+        boost::unique_lock<boost::shared_mutex> write_lock(lock_);
+        session_state state{ response.id, response.ttl_millis };
+        auto result = sessions_.emplace(group_id, state);
+        if (!result.second) {
+            result.first->second = state;
         }
+        session_id = result.first->second.acquire(count);
     }
-    boost::unique_lock<boost::shared_mutex> write_lock(lock_);
-    check_running();
-    auto session = sessions_.find(group_id);
-    if (session == sessions_.end() || !session->second.is_valid()) {
-        session = create_new_session(group_id);
-    }
-    return session->second;
+    schedule_heartbeat_task(response.heartbeat_millis);
+    return session_id;
 }
 
-void
-proxy_session_manager::check_running() const
+int64_t
+proxy_session_manager::try_acquire_session(const raft_group_id& group_id,
+                                           int32_t count)
 {
+    boost::shared_lock<boost::shared_mutex> read_lock(lock_);
     if (!running_) {
         BOOST_THROW_EXCEPTION(client::exception::hazelcast_instance_not_active(
-          "proxy_session_manager::get_or_create_session",
+          "proxy_session_manager::acquire_session",
           "Session manager is already shut down!"));
     }
-}
-
-std::unordered_map<raft_group_id,
-                   proxy_session_manager::session_state>::iterator
-proxy_session_manager::create_new_session(const raft_group_id& group_id)
-{
-    // the lock_ is already acquired as write lock
-    auto response = request_new_session(group_id);
-    session_state state{ response.id, response.ttl_millis };
-
-    auto result = sessions_.emplace(group_id, state);
-
-    if (!result.second)
-        result.first->second = state;
-
-    schedule_heartbeat_task(response.heartbeat_millis);
-    return result.first;
+    auto session = sessions_.find(group_id);
+    return session != sessions_.end() && session->second.is_valid()
+             ? session->second.acquire(count)
+             : NO_SESSION_ID;
 }
 
 proxy_session_manager::session_response
@@ -232,13 +224,19 @@ proxy_session_manager::get_or_create_unique_thread_id(
 void
 proxy_session_manager::shutdown()
 {
-    boost::unique_lock<boost::shared_mutex> write_lock(lock_);
+    boost::lock_guard<boost::mutex> creation(creation_mutex_);
+    std::unordered_map<raft_group_id, session_state> sessions;
+    {
+        boost::unique_lock<boost::shared_mutex> write_lock(lock_);
+        running_ = false;
+        sessions.swap(sessions_);
+    }
     if (scheduled_heartbeat_ && heartbeat_timer_) {
         heartbeat_timer_->cancel();
     }
 
     std::vector<boost::future<client::protocol::ClientMessage>> invocations;
-    for (const auto& s : sessions_) {
+    for (const auto& s : sessions) {
         invocations.emplace_back(close_session(s.first, s.second.id));
     }
 
@@ -246,9 +244,6 @@ proxy_session_manager::shutdown()
       boost::when_all(invocations.begin(), invocations.end());
 
     waiting_future.wait_for(boost::chrono::seconds(SHUTDOWN_TIMEOUT_SECONDS));
-
-    sessions_.clear();
-    running_ = false;
 }
 
 boost::future<client::protocol::ClientMessage>

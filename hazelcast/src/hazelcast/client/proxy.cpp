@@ -452,7 +452,10 @@ PNCounterImpl::get()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_get_internal(EMPTY_ADDRESS_LIST, nullptr, target);
+    return invoke_on_replica(target, [this](const member& replica) {
+        return protocol::codec::pncounter_get_encode(
+          get_name(), observed_clock_.get()->entry_set(), replica.get_uuid());
+    });
 }
 
 boost::future<int64_t>
@@ -466,8 +469,7 @@ PNCounterImpl::get_and_add(int64_t delta)
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(
-      delta, true, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(delta, true, target);
 }
 
 boost::future<int64_t>
@@ -481,8 +483,7 @@ PNCounterImpl::add_and_get(int64_t delta)
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(
-      delta, false, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(delta, false, target);
 }
 
 boost::future<int64_t>
@@ -496,8 +497,7 @@ PNCounterImpl::get_and_subtract(int64_t delta)
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(
-      -delta, true, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(-delta, true, target);
 }
 
 boost::future<int64_t>
@@ -511,8 +511,7 @@ PNCounterImpl::subtract_and_get(int64_t delta)
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(
-      -delta, false, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(-delta, false, target);
 }
 
 boost::future<int64_t>
@@ -526,7 +525,7 @@ PNCounterImpl::decrement_and_get()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(-1, false, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(-1, false, target);
 }
 
 boost::future<int64_t>
@@ -540,7 +539,7 @@ PNCounterImpl::increment_and_get()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(1, false, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(1, false, target);
 }
 
 boost::future<int64_t>
@@ -554,7 +553,7 @@ PNCounterImpl::get_and_decrement()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(-1, true, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(-1, true, target);
 }
 
 boost::future<int64_t>
@@ -568,7 +567,7 @@ PNCounterImpl::get_and_increment()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(1, true, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(1, true, target);
 }
 
 boost::future<void>
@@ -651,130 +650,86 @@ PNCounterImpl::get_max_configured_replica_count()
     return max_configured_replica_count_;
 }
 
-boost::shared_ptr<member>
-PNCounterImpl::try_choose_a_new_target(
-  std::shared_ptr<std::unordered_set<member>> excluded_addresses,
-  boost::shared_ptr<member> last_target,
-  const exception::hazelcast_& last_exception)
+boost::future<int64_t>
+PNCounterImpl::add(int64_t delta,
+                   bool get_before_update,
+                   const boost::shared_ptr<member>& target)
 {
-    HZ_LOG(
-      logger_,
-      finest,
-      boost::str(boost::format(
-                   "Exception occurred while invoking operation on target %1%, "
-                   "choosing different target. Cause: %2%") %
-                 last_target % last_exception));
-    if (excluded_addresses == EMPTY_ADDRESS_LIST) {
-        // TODO: Make sure that this only affects the local variable of the
-        // method
-        excluded_addresses = std::make_shared<std::unordered_set<member>>();
-    }
-    excluded_addresses->insert(*last_target);
-    return get_crdt_operation_target(*excluded_addresses);
+    return invoke_on_replica(
+      target, [this, delta, get_before_update](const member& replica) {
+          return protocol::codec::pncounter_add_encode(
+            get_name(),
+            delta,
+            get_before_update,
+            observed_clock_.get()->entry_set(),
+            replica.get_uuid());
+      });
 }
 
 boost::future<int64_t>
-PNCounterImpl::invoke_get_internal(
-  std::shared_ptr<std::unordered_set<member>> excluded_addresses,
-  std::exception_ptr last_exception,
-  const boost::shared_ptr<member>& target)
+PNCounterImpl::invoke_on_replica(
+  const boost::shared_ptr<member>& target,
+  std::function<protocol::ClientMessage(const member&)> new_request)
 {
-    if (!target) {
-        if (last_exception) {
-            std::rethrow_exception(last_exception);
-        } else {
-            BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
-              "ClientPNCounterProxy::invokeGetInternal",
-              "Cannot invoke operations on a CRDT because the cluster does not "
-              "contain any data members"));
-        }
-    }
-    try {
-        auto timestamps = observed_clock_.get()->entry_set();
-        auto request = protocol::codec::pncounter_get_encode(
-          get_name(), timestamps, target->get_uuid());
-        return invoke_on_member(request, target->get_uuid())
-          .then(
-            boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-                try {
-                    return get_and_update_timestamps(std::move(f));
-                } catch (exception::hazelcast_& e) {
-                    return invoke_get_internal(excluded_addresses,
-                                               std::current_exception(),
-                                               try_choose_a_new_target(
-                                                 excluded_addresses, target, e))
-                      .get();
-                }
-            });
-    } catch (exception::hazelcast_& e) {
-        return invoke_get_internal(
-          excluded_addresses,
-          std::current_exception(),
-          try_choose_a_new_target(excluded_addresses, target, e));
-    }
+    auto request = new_request(*target);
+    return invoke_and_handle<int64_t>(
+      [this](protocol::ClientMessage& response) {
+          return get_and_update_timestamps(response);
+      },
+      [this, target, new_request](const boost::exception_ptr& exception) {
+          return retry_on_other_replicas(*target, new_request, exception);
+      },
+      request,
+      target->get_uuid());
 }
 
-boost::future<int64_t>
-PNCounterImpl::invoke_add_internal(
-  int64_t delta,
-  bool getBeforeUpdate,
-  std::shared_ptr<std::unordered_set<member>> excluded_addresses,
-  std::exception_ptr last_exception,
-  const boost::shared_ptr<member>& target)
+int64_t
+PNCounterImpl::retry_on_other_replicas(
+  member last_target,
+  const std::function<protocol::ClientMessage(const member&)>& new_request,
+  boost::exception_ptr exception)
 {
-    if (!target) {
-        if (last_exception) {
-            std::rethrow_exception(last_exception);
-        } else {
-            BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
-              "ClientPNCounterProxy::invokeGetInternal",
-              "Cannot invoke operations on a CRDT because the cluster does not "
-              "contain any data members"));
+    std::unordered_set<member> excluded;
+    for (;;) {
+        try {
+            boost::rethrow_exception(exception);
+        } catch (exception::hazelcast_& e) {
+            HZ_LOG(logger_,
+                   finest,
+                   boost::str(boost::format("Exception occurred while invoking "
+                                            "operation on target %1%, choosing "
+                                            "different target. Cause: %2%") %
+                              last_target % e));
+            excluded.insert(last_target);
+            auto target = get_crdt_operation_target(excluded);
+            if (!target) {
+                throw;
+            }
+            last_target = *target;
         }
-    }
-
-    try {
-        auto request = protocol::codec::pncounter_add_encode(
-          get_name(),
-          delta,
-          getBeforeUpdate,
-          observed_clock_.get()->entry_set(),
-          target->get_uuid());
-        return invoke_on_member(request, target->get_uuid())
-          .then(
-            boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-                try {
-                    return get_and_update_timestamps(std::move(f));
-                } catch (exception::hazelcast_& e) {
-                    return invoke_add_internal(delta,
-                                               getBeforeUpdate,
-                                               excluded_addresses,
-                                               std::current_exception(),
-                                               try_choose_a_new_target(
-                                                 excluded_addresses, target, e))
-                      .get();
-                }
-            });
-    } catch (exception::hazelcast_& e) {
-        return invoke_add_internal(
-          delta,
-          getBeforeUpdate,
-          excluded_addresses,
-          std::current_exception(),
-          try_choose_a_new_target(excluded_addresses, target, e));
+        try {
+            auto request = new_request(last_target);
+            return invoke_and_decode<int64_t>(
+                     [this](protocol::ClientMessage& response) {
+                         return get_and_update_timestamps(response);
+                     },
+                     request,
+                     last_target.get_uuid())
+              .get();
+        } catch (...) {
+            exception = boost::current_exception();
+        }
     }
 }
 
 int64_t
-PNCounterImpl::get_and_update_timestamps(
-  boost::future<protocol::ClientMessage> f)
+PNCounterImpl::get_and_update_timestamps(protocol::ClientMessage& response)
 {
-    auto msg = f.get();
-    auto value = msg.get_first_fixed_sized_field<int64_t>();
+    auto value = response.get_first_fixed_sized_field<int64_t>();
     // skip replica count
-    msg.get<int32_t>();
+    response.get<int32_t>();
     update_observed_replica_timestamps(
-      msg.get<impl::vector_clock::timestamp_vector>());
+      response.get<impl::vector_clock::timestamp_vector>());
     return value;
 }
 
@@ -1634,6 +1589,22 @@ SerializingProxy::invoke_on_member(protocol::ClientMessage& request,
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
         return boost::make_ready_future(protocol::ClientMessage(0));
+    }
+}
+
+void
+SerializingProxy::invoke_on_member(
+  protocol::ClientMessage& request,
+  boost::uuids::uuid uuid,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    try {
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_, request, object_name_, uuid),
+          result);
+    } catch (exception::iexception&) {
+        util::exception_util::rethrow(std::current_exception());
     }
 }
 

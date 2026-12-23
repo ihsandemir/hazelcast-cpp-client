@@ -4878,6 +4878,151 @@ TEST_F(decoded_invocation_result_test,
 }
 
 /**
+ * Completes a handled result the way the client does, without a member.
+ */
+class handled_invocation_result_test : public ::testing::Test
+{
+protected:
+    /// The response handler returns 1, or throws if fail_on_response_ is set
+    boost::shared_ptr<spi::impl::invocation_result> make_result(
+      std::function<int(const boost::exception_ptr&)> on_exception)
+    {
+        auto result = spi::impl::make_handled_result<int>(
+          [this](protocol::ClientMessage&) {
+              ++responses_;
+              if (fail_on_response_) {
+                  throw std::logic_error("of the response handler");
+              }
+              return 1;
+          },
+          [this, on_exception](const boost::exception_ptr& exception) {
+              ++exceptions_;
+              return on_exception(exception);
+          });
+        future_ = spi::impl::future_of(result);
+        return result;
+    }
+
+    boost::shared_ptr<spi::impl::invocation_result> make_result()
+    {
+        return make_result([](const boost::exception_ptr& exception) -> int {
+            boost::rethrow_exception(exception);
+        });
+    }
+
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
+    boost::exception_ptr exception_ =
+      boost::copy_exception(std::runtime_error("failed"));
+    boost::future<int> future_;
+    bool fail_on_response_{ false };
+    std::atomic<int> responses_{ 0 };
+    std::atomic<int> exceptions_{ 0 };
+};
+
+TEST_F(handled_invocation_result_test, handles_the_response_when_it_arrives)
+{
+    auto result = make_result();
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_EQ(1, responses_);
+    ASSERT_TRUE(future_.is_ready());
+    ASSERT_EQ(1, future_.get());
+    ASSERT_EQ(1, responses_);
+}
+
+TEST_F(handled_invocation_result_test, handles_the_response_without_a_future)
+{
+    auto result = make_result();
+    future_ = boost::future<int>();
+
+    ASSERT_TRUE(result->is_needed_without_future());
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_EQ(1, responses_);
+}
+
+TEST_F(handled_invocation_result_test,
+       passes_on_an_exception_of_the_response_handler)
+{
+    fail_on_response_ = true;
+    auto result = make_result();
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_THROW(future_.get(), std::logic_error);
+    ASSERT_EQ(0, exceptions_);
+}
+
+TEST_F(handled_invocation_result_test,
+       handles_an_exception_only_where_it_may_block)
+{
+    auto result = make_result([](const boost::exception_ptr&) { return 2; });
+
+    ASSERT_FALSE(result->set_exception(exception_, false));
+    ASSERT_EQ(0, exceptions_);
+    ASSERT_FALSE(future_.is_ready());
+
+    ASSERT_TRUE(result->set_exception(exception_, true));
+    ASSERT_EQ(1, exceptions_);
+    ASSERT_EQ(2, future_.get());
+}
+
+TEST_F(handled_invocation_result_test, passes_on_what_the_handler_throws)
+{
+    auto result = make_result();
+
+    ASSERT_TRUE(result->set_exception(exception_, true));
+
+    ASSERT_THROW(future_.get(), std::runtime_error);
+}
+
+TEST_F(handled_invocation_result_test,
+       handles_the_response_once_when_a_continuation_waits)
+{
+    auto result = make_result();
+    std::atomic<int> calls{ 0 };
+    auto next = future_.then(boost::launch::sync, [&](boost::future<int> f) {
+        ++calls;
+        return f.get() + 1;
+    });
+
+    ASSERT_FALSE(result->set_value(response_, false));
+    ASSERT_EQ(1, responses_);
+    ASSERT_EQ(0, calls);
+
+    ASSERT_TRUE(result->set_value(response_, true));
+    ASSERT_EQ(1, responses_);
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(2, next.get());
+}
+
+TEST_F(handled_invocation_result_test, handles_a_broken_promise)
+{
+    auto result = make_result();
+
+    result->abandon();
+
+    ASSERT_EQ(1, exceptions_);
+    ASSERT_THROW(future_.get(), boost::broken_promise);
+}
+
+TEST_F(handled_invocation_result_test, wakes_a_thread_which_waits)
+{
+    auto result = make_result();
+    std::atomic<int> value{ 0 };
+    std::thread reader([&]() { value = future_.get(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result->set_value(response_, false));
+    reader.join();
+
+    ASSERT_EQ(1, value);
+}
+
+/**
  * Delivers to the parts of a collector the way invocations do, without a
  * member. A response carries the index of its part as its correlation id.
  */

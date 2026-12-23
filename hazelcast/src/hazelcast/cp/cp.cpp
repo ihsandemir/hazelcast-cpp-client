@@ -524,67 +524,98 @@ fenced_lock::fenced_lock(const std::string& name,
 boost::future<void>
 fenced_lock::lock()
 {
-    return to_void_future(lock_and_get_fence());
+    return lock_and<void>([](int64_t) {});
 }
 
 boost::future<int64_t>
 fenced_lock::lock_and_get_fence()
 {
+    return lock_and<int64_t>([](int64_t fence) { return fence; });
+}
+
+template<typename T>
+boost::future<T>
+fenced_lock::lock_and(T (*to_result)(int64_t))
+{
     auto thread_id = util::get_current_thread_id();
     auto invocation_uid = get_context().random_uuid();
 
-    auto do_lock_once = [=]() {
+    auto new_session = [=]() {
         auto session_id = session_manager_.acquire_session(group_id_);
         verify_locked_session_id_if_present(thread_id, session_id, true);
-        return do_lock(session_id, thread_id, invocation_uid)
-          .then(boost::launch::sync, [=](boost::future<int64_t> f) {
-              try {
-                  auto fence = f.get();
-                  if (fence != INVALID_FENCE) {
-                      locked_session_ids_.put(
-                        thread_id, std::make_shared<int64_t>(session_id));
-                      return fence;
-                  }
-                  BOOST_THROW_EXCEPTION(
-                    client::exception::lock_acquire_limit_reached(
-                      "fenced_lock::lock_and_get_fence",
-                      (boost::format("Lock [%1%] reentrant lock limit is "
-                                     "already reached!") %
-                       object_name_)
-                        .str()));
-              } catch (client::exception::session_expired&) {
-                  invalidate_session(session_id);
-                  verify_no_locked_session_id_present(thread_id);
-                  return INVALID_FENCE;
-              } catch (client::exception::wait_key_cancelled&) {
-                  release_session(session_id);
-                  BOOST_THROW_EXCEPTION(
-                    client::exception::lock_acquire_limit_reached(
-                      "fenced_lock::lock_and_get_fence",
-                      (boost::format(
-                         "Lock [%1%] not acquired because the lock call on the "
-                         "CP group is cancelled, possibly because of another "
-                         "indeterminate call from the same thread.") %
-                       object_name_)
-                        .str()));
-              } catch (...) {
-                  release_session(session_id);
-                  throw;
-              }
-          });
+        return session_id;
+    };
+    auto new_request = [=](int64_t session_id) {
+        return client::protocol::codec::fencedlock_lock_encode(
+          group_id_, object_name_, session_id, thread_id, invocation_uid);
     };
 
-    return do_lock_once().then(
-      boost::launch::sync, [=](boost::future<int64_t> f) {
-          auto result = f.get();
-          if (result != INVALID_FENCE) {
-              return result;
+    auto session_id = new_session();
+    auto request = new_request(session_id);
+    return invoke_and_handle<T>(
+      [=](client::protocol::ClientMessage& response) {
+          return to_result(
+            locked(response.get_first_fixed_sized_field<int64_t>(),
+                   session_id,
+                   thread_id));
+      },
+      [=](const boost::exception_ptr& exception) {
+          auto expired = session_id;
+          auto last = exception;
+          for (;;) {
+              handle_lock_exception(last, expired, thread_id);
+              expired = new_session();
+              auto repeated = new_request(expired);
+              auto future = invoke_and_get_future<int64_t>(repeated);
+              future.wait();
+              if (!future.has_exception()) {
+                  return to_result(locked(future.get(), expired, thread_id));
+              }
+              last = future.get_exception_ptr();
           }
-          // iterate in the user thread
-          for (result = do_lock_once().get(); result == INVALID_FENCE;) {
-          }
-          return result;
-      });
+      },
+      request);
+}
+
+int64_t
+fenced_lock::locked(int64_t fence, int64_t session_id, int64_t thread_id)
+{
+    if (fence == INVALID_FENCE) {
+        release_session(session_id);
+        BOOST_THROW_EXCEPTION(client::exception::lock_acquire_limit_reached(
+          "fenced_lock::lock_and_get_fence",
+          (boost::format(
+             "Lock [%1%] reentrant lock limit is already reached!") %
+           object_name_)
+            .str()));
+    }
+    locked_session_ids_.put(thread_id, std::make_shared<int64_t>(session_id));
+    return fence;
+}
+
+void
+fenced_lock::handle_lock_exception(const boost::exception_ptr& exception,
+                                   int64_t session_id,
+                                   int64_t thread_id)
+{
+    try {
+        boost::rethrow_exception(exception);
+    } catch (client::exception::session_expired&) {
+        invalidate_session(session_id);
+        verify_no_locked_session_id_present(thread_id);
+    } catch (client::exception::wait_key_cancelled&) {
+        release_session(session_id);
+        BOOST_THROW_EXCEPTION(client::exception::lock_acquire_limit_reached(
+          "fenced_lock::lock_and_get_fence",
+          (boost::format("Lock [%1%] not acquired because the lock call on the "
+                         "CP group is cancelled, possibly because of another "
+                         "indeterminate call from the same thread.") %
+           object_name_)
+            .str()));
+    } catch (...) {
+        release_session(session_id);
+        throw;
+    }
 }
 
 void
@@ -634,58 +665,34 @@ fenced_lock::throw_illegal_monitor_state() const
         .str()));
 }
 
-boost::future<int64_t>
-fenced_lock::do_lock(int64_t session_id,
-                     int64_t thread_id,
-                     boost::uuids::uuid invocation_uid)
-{
-    auto request = client::protocol::codec::fencedlock_lock_encode(
-      group_id_, object_name_, session_id, thread_id, invocation_uid);
-    return invoke_and_get_future<int64_t>(request);
-}
-
-boost::future<int64_t>
-fenced_lock::do_try_lock(int64_t session_id,
-                         int64_t thread_id,
-                         boost::uuids::uuid invocation_uid,
-                         std::chrono::milliseconds timeout)
-{
-    auto request = client::protocol::codec::fencedlock_trylock_encode(
-      group_id_,
-      object_name_,
-      session_id,
-      thread_id,
-      invocation_uid,
-      std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count());
-    return invoke_and_get_future<int64_t>(request);
-}
-
-boost::future<bool>
-fenced_lock::do_unlock(int64_t session_id,
-                       int64_t thread_id,
-                       boost::uuids::uuid invocation_uid)
-{
-    auto request = client::protocol::codec::fencedlock_unlock_encode(
-      group_id_, object_name_, session_id, thread_id, invocation_uid);
-    return invoke_and_get_future<bool>(request);
-}
-
-boost::future<fenced_lock::lock_ownership_state>
-fenced_lock::do_get_lock_ownership_state()
+template<typename T, typename ToResult>
+boost::future<T>
+fenced_lock::ask_ownership(int64_t session_id,
+                           int64_t thread_id,
+                           ToResult to_result)
 {
     auto request = client::protocol::codec::fencedlock_getlockownership_encode(
       group_id_, object_name_);
-    return invoke(request).then(
-      boost::launch::sync,
-      [](boost::future<client::protocol::ClientMessage> f) {
-          auto msg = f.get();
-          fenced_lock::lock_ownership_state state;
-          state.fence = msg.get_first_fixed_sized_field<int64_t>();
-          state.lock_count = msg.get<int32_t>();
-          state.session_id = msg.get<int64_t>();
-          state.thread_id = msg.get<int64_t>();
-          return state;
-      });
+    return invoke_and_handle<T>(
+      [=](client::protocol::ClientMessage& response) {
+          lock_ownership_state state;
+          state.fence = response.get_first_fixed_sized_field<int64_t>();
+          state.lock_count = response.get<int32_t>();
+          state.session_id = response.get<int64_t>();
+          state.thread_id = response.get<int64_t>();
+          auto is_owner = state.is_locked_by(session_id, thread_id);
+          if (is_owner) {
+              locked_session_ids_.put(thread_id,
+                                      std::make_shared<int64_t>(session_id));
+          } else {
+              verify_no_locked_session_id_present(thread_id);
+          }
+          return to_result(state, is_owner);
+      },
+      [](const boost::exception_ptr& exception) -> T {
+          boost::rethrow_exception(exception);
+      },
+      request);
 }
 
 void
@@ -697,17 +704,14 @@ fenced_lock::invalidate_session(int64_t session_id)
 boost::future<bool>
 fenced_lock::try_lock()
 {
-    return try_lock_and_get_fence().then(
-      boost::launch::sync,
-      [](boost::future<int64_t> f) { return f.get() != INVALID_FENCE; });
+    return try_lock(std::chrono::milliseconds(0));
 }
 
 boost::future<bool>
 fenced_lock::try_lock(std::chrono::milliseconds timeout)
 {
-    return try_lock_and_get_fence(timeout).then(
-      boost::launch::sync,
-      [](boost::future<int64_t> f) { return f.get() != INVALID_FENCE; });
+    return try_lock_and<bool>(
+      timeout, [](int64_t fence) { return fence != INVALID_FENCE; });
 }
 
 boost::future<int64_t>
@@ -719,55 +723,50 @@ fenced_lock::try_lock_and_get_fence()
 boost::future<int64_t>
 fenced_lock::try_lock_and_get_fence(std::chrono::milliseconds timeout)
 {
+    return try_lock_and<int64_t>(timeout, [](int64_t fence) { return fence; });
+}
+
+template<typename T>
+boost::future<T>
+fenced_lock::try_lock_and(std::chrono::milliseconds timeout,
+                          T (*to_result)(int64_t))
+{
     auto thread_id = util::get_current_thread_id();
-    auto invocation_uid = get_context().random_uuid();
-
-    auto do_try_lock_once = [=]() {
-        using namespace std::chrono;
-        auto start = steady_clock::now();
-        auto session_id = session_manager_.acquire_session(group_id_);
-        verify_locked_session_id_if_present(thread_id, session_id, true);
-        return do_try_lock(session_id, thread_id, invocation_uid, timeout)
-          .then(boost::launch::sync, [=](boost::future<int64_t> f) {
-              try {
-                  auto fence = f.get();
-                  if (fence != INVALID_FENCE) {
-                      locked_session_ids_.put(
-                        thread_id, std::make_shared<int64_t>(session_id));
-                      return std::make_pair(fence, false);
-                  } else {
-                      release_session(session_id);
-                  }
-                  return std::make_pair(fence, false);
-              } catch (client::exception::session_expired&) {
-                  invalidate_session(session_id);
-                  verify_no_locked_session_id_present(thread_id);
-                  auto timeout_left = timeout - (steady_clock::now() - start);
-                  if (timeout_left.count() <= 0) {
-                      return std::make_pair(INVALID_FENCE, false);
-                  }
-                  return std::make_pair(INVALID_FENCE, false);
-              } catch (client::exception::wait_key_cancelled&) {
-                  release_session(session_id);
-                  return std::make_pair(INVALID_FENCE, false);
-              } catch (...) {
-                  release_session(session_id);
-                  throw;
-              }
-          });
-    };
-
-    return do_try_lock_once().then(
-      boost::launch::sync, [=](boost::future<std::pair<int64_t, bool>> f) {
-          auto result = f.get();
-          if (!result.second) {
-              return result.first;
+    auto session_id = session_manager_.acquire_session(group_id_);
+    verify_locked_session_id_if_present(thread_id, session_id, true);
+    auto request = client::protocol::codec::fencedlock_trylock_encode(
+      group_id_,
+      object_name_,
+      session_id,
+      thread_id,
+      get_context().random_uuid(),
+      timeout.count());
+    return invoke_and_handle<T>(
+      [=](client::protocol::ClientMessage& response) {
+          auto fence = response.get_first_fixed_sized_field<int64_t>();
+          if (fence != INVALID_FENCE) {
+              locked_session_ids_.put(thread_id,
+                                      std::make_shared<int64_t>(session_id));
+          } else {
+              release_session(session_id);
           }
-          // iterate in the user thread
-          for (result = do_try_lock_once().get(); result.second;) {
+          return to_result(fence);
+      },
+      [=](const boost::exception_ptr& exception) {
+          try {
+              boost::rethrow_exception(exception);
+          } catch (client::exception::session_expired&) {
+              invalidate_session(session_id);
+              verify_no_locked_session_id_present(thread_id);
+          } catch (client::exception::wait_key_cancelled&) {
+              release_session(session_id);
+          } catch (...) {
+              release_session(session_id);
+              throw;
           }
-          return result.first;
-      });
+          return to_result(INVALID_FENCE);
+      },
+      request);
 }
 
 boost::future<void>
@@ -783,28 +782,37 @@ fenced_lock::unlock()
         throw_illegal_monitor_state();
     }
 
-    return do_unlock(session_id, thread_id, get_context().random_uuid())
-      .then(boost::launch::sync, [=](boost::future<bool> f) {
+    auto request = client::protocol::codec::fencedlock_unlock_encode(
+      group_id_,
+      object_name_,
+      session_id,
+      thread_id,
+      get_context().random_uuid());
+    return invoke_and_handle<void>(
+      [=](client::protocol::ClientMessage& response) {
+          auto still_locked_by_current_thread =
+            response.get_first_fixed_sized_field<bool>();
+          if (still_locked_by_current_thread) {
+              locked_session_ids_.put(thread_id,
+                                      std::make_shared<int64_t>(session_id));
+          } else {
+              locked_session_ids_.remove(thread_id);
+          }
+          release_session(session_id);
+      },
+      [=](const boost::exception_ptr& exception) {
           try {
-              auto still_locked_by_current_thread = f.get();
-              if (still_locked_by_current_thread) {
-                  locked_session_ids_.put(
-                    thread_id, std::make_shared<int64_t>(session_id));
-              } else {
-                  locked_session_ids_.remove(thread_id);
-              }
-
-              release_session(session_id);
+              boost::rethrow_exception(exception);
           } catch (client::exception::session_expired&) {
               invalidate_session(session_id);
               locked_session_ids_.remove(thread_id);
-
               throw_lock_ownership_lost(session_id);
           } catch (client::exception::illegal_monitor_state&) {
               locked_session_ids_.remove(thread_id);
               throw;
           }
-      });
+      },
+      request);
 }
 
 boost::future<int64_t>
@@ -820,18 +828,14 @@ fenced_lock::get_fence()
         throw_illegal_monitor_state();
     }
 
-    return do_get_lock_ownership_state().then(
-      boost::launch::sync, [=](boost::future<lock_ownership_state> f) {
-          auto ownership = f.get();
-          if (ownership.is_locked_by(session_id, thread_id)) {
-              locked_session_ids_.put(thread_id,
-                                      std::make_shared<int64_t>(session_id));
-              return ownership.fence;
+    return ask_ownership<int64_t>(
+      session_id,
+      thread_id,
+      [this](const lock_ownership_state& state, bool is_owner) {
+          if (!is_owner) {
+              throw_illegal_monitor_state();
           }
-
-          verify_no_locked_session_id_present(thread_id);
-          throw_illegal_monitor_state();
-          return INVALID_FENCE;
+          return state.fence;
       });
 }
 
@@ -843,17 +847,9 @@ fenced_lock::is_locked()
 
     verify_locked_session_id_if_present(thread_id, session_id, false);
 
-    return do_get_lock_ownership_state().then(
-      boost::launch::sync, [=](boost::future<lock_ownership_state> f) {
-          auto ownership = f.get();
-          if (ownership.is_locked_by(session_id, thread_id)) {
-              locked_session_ids_.put(thread_id,
-                                      std::make_shared<int64_t>(session_id));
-              return true;
-          }
-
-          verify_no_locked_session_id_present(thread_id);
-          return ownership.is_locked();
+    return ask_ownership<bool>(
+      session_id, thread_id, [](const lock_ownership_state& state, bool) {
+          return state.is_locked();
       });
 }
 
@@ -865,19 +861,9 @@ fenced_lock::is_locked_by_current_thread()
 
     verify_locked_session_id_if_present(thread_id, session_id, false);
 
-    return do_get_lock_ownership_state().then(
-      boost::launch::sync, [=](boost::future<lock_ownership_state> f) {
-          auto ownership = f.get();
-          auto locked_by_current_thread =
-            ownership.is_locked_by(session_id, thread_id);
-          if (locked_by_current_thread) {
-              locked_session_ids_.put(thread_id,
-                                      std::make_shared<int64_t>(session_id));
-          } else {
-              verify_no_locked_session_id_present(thread_id);
-          }
-
-          return locked_by_current_thread;
+    return ask_ownership<bool>(
+      session_id, thread_id, [](const lock_ownership_state&, bool is_owner) {
+          return is_owner;
       });
 }
 
@@ -889,17 +875,9 @@ fenced_lock::get_lock_count()
 
     verify_locked_session_id_if_present(thread_id, session_id, false);
 
-    return do_get_lock_ownership_state().then(
-      boost::launch::sync, [=](boost::future<lock_ownership_state> f) {
-          auto ownership = f.get();
-          if (ownership.is_locked_by(session_id, thread_id)) {
-              locked_session_ids_.put(thread_id,
-                                      std::make_shared<int64_t>(session_id));
-          } else {
-              verify_no_locked_session_id_present(thread_id);
-          }
-
-          return ownership.lock_count;
+    return ask_ownership<int32_t>(
+      session_id, thread_id, [](const lock_ownership_state& state, bool) {
+          return state.lock_count;
       });
 }
 
@@ -942,13 +920,14 @@ session_aware_proxy::release_session(int64_t session_id)
 }
 
 bool
-fenced_lock::lock_ownership_state::is_locked_by(int64_t session, int64_t thread)
+fenced_lock::lock_ownership_state::is_locked_by(int64_t session,
+                                                int64_t thread) const
 {
     return is_locked() && session_id == session && thread_id == thread;
 }
 
 bool
-fenced_lock::lock_ownership_state::is_locked()
+fenced_lock::lock_ownership_state::is_locked() const
 {
     return fence != INVALID_FENCE;
 }
@@ -995,16 +974,15 @@ counting_semaphore::try_acquire_for(std::chrono::milliseconds rel_time,
     return try_acquire_for_millis(permits, rel_time);
 }
 
-boost::future<void>
-counting_semaphore::do_release(int32_t permits,
-                               int64_t thread_id,
-                               int64_t session_id)
+client::protocol::ClientMessage
+counting_semaphore::release_request(int32_t permits,
+                                    int64_t thread_id,
+                                    int64_t session_id)
 {
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
-    auto request = codec::semaphore_release_encode(
+    return codec::semaphore_release_encode(
       group_id_, object_name_, session_id, thread_id, invocation_uid, permits);
-    return invoke_and_get_future<void>(request);
 }
 
 boost::future<int32_t>
@@ -1057,13 +1035,15 @@ sessionless_semaphore::acquire(int32_t permits)
     util::Preconditions::check_positive(permits,
                                         "permits must be positive number.");
 
-    return to_void_future(
-      do_try_acquire(permits, std::chrono::milliseconds(-1)));
+    return do_try_acquire<void>(
+      permits, std::chrono::milliseconds(-1), [](bool) {});
 }
 
-boost::future<bool>
+template<typename T>
+boost::future<T>
 sessionless_semaphore::do_try_acquire(int32_t permits,
-                                      std::chrono::milliseconds timeout_ms)
+                                      std::chrono::milliseconds timeout_ms,
+                                      T (*to_result)(bool))
 {
     auto cluster_wide_threadId = get_thread_id();
     auto invocation_uid =
@@ -1076,25 +1056,25 @@ sessionless_semaphore::do_try_acquire(int32_t permits,
       invocation_uid,
       permits,
       timeout_ms.count());
-    return client::spi::impl::ClientInvocation::create(
-             context_, request, object_name_)
-      ->invoke()
-      .then(
-        boost::launch::sync,
-        [=](boost::future<client::protocol::ClientMessage> f) {
-            try {
-                return f.get().get_first_fixed_sized_field<bool>();
-            } catch (client::exception::wait_key_cancelled&) {
-                throw client::exception::illegal_state(
-                  "sessionless_semaphore::acquire",
-                  (boost::format(
-                     "Semaphore[%1%] ] not acquired because the acquire call "
-                     "on the CP group is cancelled, possibly because of "
-                     "another indeterminate call from the same thread.") %
-                   object_name_)
-                    .str());
-            }
-        });
+    return invoke_and_handle<T>(
+      [=](client::protocol::ClientMessage& response) {
+          return to_result(response.get_first_fixed_sized_field<bool>());
+      },
+      [=](const boost::exception_ptr& exception) -> T {
+          try {
+              boost::rethrow_exception(exception);
+          } catch (client::exception::wait_key_cancelled&) {
+              throw client::exception::illegal_state(
+                "sessionless_semaphore::acquire",
+                (boost::format(
+                   "Semaphore[%1%] ] not acquired because the acquire call "
+                   "on the CP group is cancelled, possibly because of "
+                   "another indeterminate call from the same thread.") %
+                 object_name_)
+                  .str());
+          }
+      },
+      request);
 }
 
 boost::future<bool>
@@ -1103,10 +1083,11 @@ sessionless_semaphore::try_acquire_for_millis(int32_t permits,
 {
     util::Preconditions::check_positive(permits, "Permits must be positive!");
 
-    return do_try_acquire(permits,
-                          timeout > std::chrono::milliseconds::zero()
-                            ? timeout
-                            : std::chrono::milliseconds::zero());
+    return do_try_acquire<bool>(permits,
+                                timeout > std::chrono::milliseconds::zero()
+                                  ? timeout
+                                  : std::chrono::milliseconds::zero(),
+                                [](bool acquired) { return acquired; });
 }
 
 boost::future<void>
@@ -1114,9 +1095,11 @@ sessionless_semaphore::release(int32_t permits)
 {
     util::Preconditions::check_positive(permits, "Permits must be positive!");
     auto thread_id = get_thread_id();
-    return do_release(permits,
+    auto request =
+      release_request(permits,
                       thread_id,
                       internal::session::proxy_session_manager::NO_SESSION_ID);
+    return invoke_and_get_future<void>(request);
 }
 
 int64_t
@@ -1173,13 +1156,23 @@ session_semaphore::session_semaphore(
 boost::future<void>
 session_semaphore::acquire(int32_t permits)
 {
-    return to_void_future(
-      try_acquire_for_millis(permits, std::chrono::milliseconds(-1)));
+    return acquire_and<void>(
+      permits, std::chrono::milliseconds(-1), [](bool) {});
 }
 
 boost::future<bool>
 session_semaphore::try_acquire_for_millis(int32_t permits,
                                           std::chrono::milliseconds timeout)
+{
+    return acquire_and<bool>(
+      permits, timeout, [](bool acquired) { return acquired; });
+}
+
+template<typename T>
+boost::future<T>
+session_semaphore::acquire_and(int32_t permits,
+                               std::chrono::milliseconds timeout,
+                               T (*to_result)(bool))
 {
     util::Preconditions::check_not_negative(
       permits, "permits must not be negative number.");
@@ -1188,69 +1181,84 @@ session_semaphore::try_acquire_for_millis(int32_t permits,
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
 
-    auto do_try_acquire_once = ([=]() {
-        auto start = std::chrono::steady_clock::now();
-        auto use_timeout = timeout >= std::chrono::milliseconds::zero();
-        auto session_id = session_manager_.acquire_session(group_id_, permits);
-        auto request =
-          client::protocol::codec::semaphore_acquire_encode(group_id_,
-                                                            object_name_,
-                                                            session_id,
-                                                            thread_id,
-                                                            invocation_uid,
-                                                            permits,
-                                                            timeout.count());
-        return client::spi::impl::ClientInvocation::create(
-                 context_, request, object_name_)
-          ->invoke()
-          .then(
-            boost::launch::sync,
-            [=](boost::future<client::protocol::ClientMessage> f) {
-                try {
-                    auto acquired = f.get().get_first_fixed_sized_field<bool>();
-                    if (!acquired) {
-                        session_manager_.release_session(group_id_, session_id);
-                    }
-                    // first bool means acquired or not, second bool means if
-                    // should try again
-                    return std::make_pair(acquired, false);
-                } catch (client::exception::session_expired&) {
-                    session_manager_.invalidate_session(group_id_, session_id);
-                    if (use_timeout &&
-                        (timeout - (std::chrono::steady_clock::now() - start) <=
-                         std::chrono::milliseconds::zero())) {
-                        return std::make_pair(false, false);
-                    }
-                    return std::make_pair(false, true);
-                } catch (client::exception::wait_key_cancelled&) {
-                    session_manager_.release_session(
-                      group_id_, session_id, permits);
-                    if (!use_timeout) {
-                        BOOST_THROW_EXCEPTION(client::exception::illegal_state(
-                          "session_semaphore::try_acquire_for_millis",
-                          (boost::format(
-                             "Semaphore[%1%] not acquired because the acquire "
+    auto new_request = [=](int64_t session_id) {
+        return client::protocol::codec::semaphore_acquire_encode(
+          group_id_,
+          object_name_,
+          session_id,
+          thread_id,
+          invocation_uid,
+          permits,
+          timeout.count());
+    };
+    auto finish = [=](bool acquired, int64_t session_id) {
+        if (!acquired) {
+            session_manager_.release_session(group_id_, session_id);
+        }
+        return to_result(acquired);
+    };
+
+    auto start = std::chrono::steady_clock::now();
+    auto session_id = session_manager_.acquire_session(group_id_, permits);
+    auto request = new_request(session_id);
+    return invoke_and_handle<T>(
+      [=](client::protocol::ClientMessage& response) {
+          return finish(response.get_first_fixed_sized_field<bool>(),
+                        session_id);
+      },
+      [=](const boost::exception_ptr& exception) {
+          auto expired = session_id;
+          auto started = start;
+          auto last = exception;
+          for (;;) {
+              if (!can_acquire_again(
+                    last, expired, permits, timeout, started)) {
+                  return to_result(false);
+              }
+              started = std::chrono::steady_clock::now();
+              expired = session_manager_.acquire_session(group_id_, permits);
+              auto repeated = new_request(expired);
+              auto future = invoke_and_get_future<bool>(repeated);
+              future.wait();
+              if (!future.has_exception()) {
+                  return finish(future.get(), expired);
+              }
+              last = future.get_exception_ptr();
+          }
+      },
+      request);
+}
+
+bool
+session_semaphore::can_acquire_again(
+  const boost::exception_ptr& exception,
+  int64_t session_id,
+  int32_t permits,
+  std::chrono::milliseconds timeout,
+  std::chrono::steady_clock::time_point start)
+{
+    auto use_timeout = timeout >= std::chrono::milliseconds::zero();
+    try {
+        boost::rethrow_exception(exception);
+    } catch (client::exception::session_expired&) {
+        session_manager_.invalidate_session(group_id_, session_id);
+        return !use_timeout ||
+               timeout - (std::chrono::steady_clock::now() - start) >
+                 std::chrono::milliseconds::zero();
+    } catch (client::exception::wait_key_cancelled&) {
+        session_manager_.release_session(group_id_, session_id, permits);
+        if (!use_timeout) {
+            BOOST_THROW_EXCEPTION(client::exception::illegal_state(
+              "session_semaphore::try_acquire_for_millis",
+              (boost::format("Semaphore[%1%] not acquired because the acquire "
                              "call on the CP group is cancelled, possibly "
                              "because of another indeterminate call from the "
                              "same thread.") %
-                           object_name_)
-                            .str()));
-                    }
-                    return std::make_pair(false, false);
-                }
-            });
-    });
-
-    return do_try_acquire_once().then(
-      boost::launch::sync, [=](boost::future<std::pair<bool, bool>> f) {
-          auto result = f.get();
-          if (!result.second) {
-              return result.first;
-          }
-          for (; result.second; result = do_try_acquire_once().get())
-              ;
-          return result.first;
-      });
+               object_name_)
+                .str()));
+        }
+        return false;
+    }
 }
 
 boost::future<void>
@@ -1263,17 +1271,21 @@ session_semaphore::release(int32_t permits)
     }
 
     auto thread_id = get_thread_id();
-    return do_release(permits, thread_id, session_id)
-      .then([=](boost::future<void> f) {
+    auto request = release_request(permits, thread_id, session_id);
+    return invoke_and_handle<void>(
+      [=](client::protocol::ClientMessage&) {
+          session_manager_.release_session(group_id_, session_id, permits);
+      },
+      [=](const boost::exception_ptr& exception) {
           try {
-              f.get();
-              session_manager_.release_session(group_id_, session_id, permits);
+              boost::rethrow_exception(exception);
           } catch (client::exception::session_expired&) {
               session_manager_.invalidate_session(group_id_, session_id);
               session_manager_.release_session(group_id_, session_id, permits);
               throw_illegal_state_exception(std::current_exception());
           }
-      });
+      },
+      request);
 }
 
 void
@@ -1304,39 +1316,45 @@ session_semaphore::drain_permits()
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
 
-    auto do_drain_once = ([=]() {
-        auto session_id =
-          session_manager_.acquire_session(group_id_, DRAIN_SESSION_ACQ_COUNT);
-        auto request = client::protocol::codec::semaphore_drain_encode(
+    auto new_request = [=](int64_t session_id) {
+        return client::protocol::codec::semaphore_drain_encode(
           group_id_, object_name_, session_id, thread_id, invocation_uid);
-        return client::spi::impl::ClientInvocation::create(
-                 context_, request, object_name_)
-          ->invoke()
-          .then(
-            boost::launch::sync,
-            [=](boost::future<client::protocol::ClientMessage> f) {
-                try {
-                    auto count = f.get().get_first_fixed_sized_field<int32_t>();
-                    session_manager_.release_session(
-                      group_id_, session_id, DRAIN_SESSION_ACQ_COUNT - count);
-                    return count;
-                } catch (client::exception::session_expired&) {
-                    session_manager_.invalidate_session(group_id_, session_id);
-                    return -1;
-                }
-            });
-    });
+    };
+    auto finish = [=](int32_t count, int64_t session_id) {
+        session_manager_.release_session(
+          group_id_, session_id, DRAIN_SESSION_ACQ_COUNT - count);
+        return count;
+    };
 
-    return do_drain_once().then(
-      boost::launch::sync, [=](boost::future<int32_t> f) {
-          int32_t count = f.get();
-          if (count != -1) {
-              return count;
+    auto session_id =
+      session_manager_.acquire_session(group_id_, DRAIN_SESSION_ACQ_COUNT);
+    auto request = new_request(session_id);
+    return invoke_and_handle<int32_t>(
+      [=](client::protocol::ClientMessage& response) {
+          return finish(response.get_first_fixed_sized_field<int32_t>(),
+                        session_id);
+      },
+      [=](const boost::exception_ptr& exception) {
+          auto expired = session_id;
+          auto last = exception;
+          for (;;) {
+              try {
+                  boost::rethrow_exception(last);
+              } catch (client::exception::session_expired&) {
+                  session_manager_.invalidate_session(group_id_, expired);
+              }
+              expired = session_manager_.acquire_session(
+                group_id_, DRAIN_SESSION_ACQ_COUNT);
+              auto repeated = new_request(expired);
+              auto future = invoke_and_get_future<int32_t>(repeated);
+              future.wait();
+              if (!future.has_exception()) {
+                  return finish(future.get(), expired);
+              }
+              last = future.get_exception_ptr();
           }
-          while ((count = do_drain_once().get()) == -1) {
-          }
-          return count;
-      });
+      },
+      request);
 }
 
 boost::future<void>
@@ -1350,19 +1368,19 @@ session_semaphore::do_change_permits(int32_t delta)
 
     auto request = client::protocol::codec::semaphore_change_encode(
       group_id_, object_name_, session_id, thread_id, invocation_uid, delta);
-    return client::spi::impl::ClientInvocation::create(
-             context_, request, object_name_)
-      ->invoke()
-      .then(boost::launch::sync,
-            [=](boost::future<client::protocol::ClientMessage> f) {
-                try {
-                    f.get();
-                    session_manager_.release_session(group_id_, session_id);
-                } catch (client::exception::session_expired&) {
-                    session_manager_.invalidate_session(group_id_, session_id);
-                    throw_illegal_state_exception(std::current_exception());
-                }
-            });
+    return invoke_and_handle<void>(
+      [=](client::protocol::ClientMessage&) {
+          session_manager_.release_session(group_id_, session_id);
+      },
+      [=](const boost::exception_ptr& exception) {
+          try {
+              boost::rethrow_exception(exception);
+          } catch (client::exception::session_expired&) {
+              session_manager_.invalidate_session(group_id_, session_id);
+              throw_illegal_state_exception(std::current_exception());
+          }
+      },
+      request);
 }
 } // namespace cp
 } // namespace hazelcast

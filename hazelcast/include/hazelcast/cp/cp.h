@@ -931,9 +931,9 @@ private:
         int64_t session_id;
         int64_t thread_id;
 
-        bool is_locked_by(int64_t session, int64_t thread);
+        bool is_locked_by(int64_t session, int64_t thread) const;
 
-        bool is_locked();
+        bool is_locked() const;
     };
 
     static constexpr const char* SERVICE_NAME = "hz:raft:lockService";
@@ -949,20 +949,41 @@ private:
 
     void throw_illegal_monitor_state() const;
 
-    boost::future<int64_t> do_lock(int64_t session_id,
+    /**
+     * @param to_result makes the result of the caller from the fence
+     */
+    template<typename T>
+    boost::future<T> lock_and(T (*to_result)(int64_t));
+
+    /// As lock_and, for a try. The fence is INVALID_FENCE if it failed.
+    template<typename T>
+    boost::future<T> try_lock_and(std::chrono::milliseconds timeout,
+                                  T (*to_result)(int64_t));
+
+    /**
+     * Takes note of the fence which a lock request returned.
+     * @return the fence
+     * @throws lock_acquire_limit_reached if there is none
+     */
+    int64_t locked(int64_t fence, int64_t session_id, int64_t thread_id);
+
+    /**
+     * Returns if the session expired, which means that the request can be
+     * repeated with a new one. Throws for any other exception.
+     */
+    void handle_lock_exception(const boost::exception_ptr& exception,
+                               int64_t session_id,
+                               int64_t thread_id);
+
+    /**
+     * Asks who owns the lock and notes whether this thread does.
+     * @param to_result makes the result of the caller from the state and from
+     * whether the current thread owns the lock
+     */
+    template<typename T, typename ToResult>
+    boost::future<T> ask_ownership(int64_t session_id,
                                    int64_t thread_id,
-                                   boost::uuids::uuid invocation_uid);
-
-    boost::future<int64_t> do_try_lock(int64_t session_id,
-                                       int64_t thread_id,
-                                       boost::uuids::uuid invocation_uid,
-                                       std::chrono::milliseconds timeout);
-
-    boost::future<bool> do_unlock(int64_t session_id,
-                                  int64_t thread_id,
-                                  boost::uuids::uuid invocation_uid);
-
-    boost::future<lock_ownership_state> do_get_lock_ownership_state();
+                                   ToResult to_result);
 
     void invalidate_session(int64_t session_id);
 
@@ -1231,9 +1252,9 @@ protected:
 
     virtual boost::future<void> do_change_permits(int32_t delta) = 0;
 
-    boost::future<void> do_release(int32_t permits,
-                                   int64_t thread_id,
-                                   int64_t session_id);
+    client::protocol::ClientMessage release_request(int32_t permits,
+                                                    int64_t thread_id,
+                                                    int64_t session_id);
 };
 
 class HAZELCAST_API sessionless_semaphore : public counting_semaphore
@@ -1262,8 +1283,10 @@ protected:
     boost::future<void> do_change_permits(int32_t delta) override;
 
 private:
-    boost::future<bool> do_try_acquire(int32_t permits,
-                                       std::chrono::milliseconds timeout_ms);
+    template<typename T>
+    boost::future<T> do_try_acquire(int32_t permits,
+                                    std::chrono::milliseconds timeout_ms,
+                                    T (*to_result)(bool));
 };
 
 class HAZELCAST_API session_semaphore : public counting_semaphore
@@ -1300,6 +1323,27 @@ protected:
     int64_t get_thread_id() override;
 
     boost::future<void> do_change_permits(int32_t delta) override;
+
+private:
+    /**
+     * @param timeout negative to wait without a limit
+     * @param to_result makes the result of the caller from whether the permits
+     * were acquired
+     */
+    template<typename T>
+    boost::future<T> acquire_and(int32_t permits,
+                                 std::chrono::milliseconds timeout,
+                                 T (*to_result)(bool));
+
+    /**
+     * Handles the failure of a request to acquire permits.
+     * @return whether the request is to be repeated with a new session
+     */
+    bool can_acquire_again(const boost::exception_ptr& exception,
+                           int64_t session_id,
+                           int32_t permits,
+                           std::chrono::milliseconds timeout,
+                           std::chrono::steady_clock::time_point start);
 };
 
 /**

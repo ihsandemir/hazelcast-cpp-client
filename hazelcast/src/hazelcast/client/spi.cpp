@@ -2003,7 +2003,11 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
 {
     self->result_ = result;
     self->has_result_ = true;
-    result->set_owner(self);
+    if (result->is_needed_without_future()) {
+        self->kept_result_ = result;
+    } else {
+        result->set_owner(self);
+    }
 
     const auto& schemas = self->current_message().schemas_will_be_replicated();
     if (schemas.empty()) {

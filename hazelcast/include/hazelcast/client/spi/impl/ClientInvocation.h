@@ -272,6 +272,11 @@ private:
      * invocation alive; when the future is gone nobody waits for the outcome.
      */
     boost::weak_ptr<invocation_result> result_;
+    /**
+     * The same result if it is needed without its future. Then it does not
+     * keep this invocation alive.
+     */
+    boost::shared_ptr<invocation_result> kept_result_;
     bool has_result_{ false };
     std::atomic_bool result_delivered_{ false };
     bool urgent_;

@@ -63,6 +63,12 @@ public:
      */
     virtual void set_owner(std::shared_ptr<void> owner) = 0;
 
+    /**
+     * Whether the outcome is to be delivered even if the future is gone. Then
+     * the invocation keeps the result alive, and set_owner is not called.
+     */
+    virtual bool is_needed_without_future() const { return false; }
+
     virtual bool set_value(
       const std::shared_ptr<protocol::ClientMessage>& response,
       bool may_block) = 0;
@@ -78,105 +84,15 @@ public:
 };
 
 /**
- * Completes the future that the user holds with the response, and decodes the
- * value on the thread which reads it, like the Java client: the thread which
- * received the response neither decodes nor allocates the value. No
- * intermediate future is needed, and a thread waiting on the future is woken up
- * directly by the thread which received the response. If a continuation is
- * attached, the value is decoded before the continuation runs.
- *
- * The result is the shared state of the future, so a call allocates one object
- * for both. The future owns it; the invocation refers to it weakly, and the
- * result keeps the invocation alive (set_owner). Created with
- * make_decoded_result.
+ * The shared state of a future that an invocation completes: how a thread waits
+ * for the outcome, and how it is woken up.
  */
-template<typename T, typename Decoder>
-class decoded_invocation_result final
+template<typename T>
+class invocation_state
   : public boost::detail::shared_state<T>
   , public invocation_result
 {
-public:
-    /**
-     * @param guard closed before the client destroys what the decoder uses;
-     * null if the decoder uses nothing of the client
-     */
-    decoded_invocation_result(Decoder decoder,
-                              std::shared_ptr<util::lifetime_guard> guard)
-      : decoder_(std::move(decoder))
-      , guard_(std::move(guard))
-    {
-    }
-
-    void set_owner(std::shared_ptr<void> owner) override
-    {
-        owner_ = std::move(owner);
-    }
-
-    bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
-                   bool may_block) override
-    {
-        boost::unique_lock<boost::mutex> lock(this->mutex);
-        if (this->continuations.empty()) {
-            // Without a continuation the value is decoded when it is read
-            response_ = response;
-            this->is_constructed = true;
-            return finish(lock, may_block);
-        }
-        // A continuation was attached, possibly after the first call: the
-        // value is decoded here, which only a call that may block does.
-        response_ = nullptr;
-        this->is_constructed = false;
-        lock.unlock();
-        if (!may_block) {
-            return false;
-        }
-        try {
-            response->wrap_for_read();
-            set_decoded(*response, std::is_void<T>());
-        } catch (...) {
-            return set_exception(boost::current_exception(), may_block);
-        }
-        lock.lock();
-        return finish(lock, may_block);
-    }
-
-    bool set_exception(const boost::exception_ptr& exception,
-                       bool may_block) override
-    {
-        this->set_exception_deferred(exception);
-        boost::unique_lock<boost::mutex> lock(this->mutex);
-        return finish(lock, may_block);
-    }
-
-    void abandon() override
-    {
-        boost::unique_lock<boost::mutex> lock(this->mutex);
-        if (this->done || this->is_constructed) {
-            return;
-        }
-        bool reader_sleeps = publish_to_sleeping_reader();
-        this->mark_exceptional_finish_internal(
-          boost::copy_exception(boost::broken_promise()), lock);
-        lock.unlock();
-        if (reader_sleeps) {
-            wake_sleeping_readers();
-        }
-    }
-
-    T get(boost::unique_lock<boost::mutex>& lock) override
-    {
-        decode(lock);
-        return boost::detail::shared_state<T>::get(lock);
-    }
-
-    typename boost::detail::shared_state<T>::shared_future_get_result_type
-    get_sh(boost::unique_lock<boost::mutex>& lock) override
-    {
-        decode(lock);
-        return boost::detail::shared_state<T>::get_sh(lock);
-    }
-
-private:
+protected:
     /**
      * Called with the mutex held, right before the outcome is made available.
      * @return whether wake_sleeping_readers has to be called after the mutex
@@ -222,6 +138,140 @@ private:
 #endif
     }
 
+    /// @param lock holds the mutex; released when the function returns
+    bool finish(boost::unique_lock<boost::mutex>& lock, bool may_block)
+    {
+        if (this->continuations.empty() && this->external_waiters.empty()) {
+            // Notify without the lock. Otherwise the thread which wakes up
+            // blocks again right away, on the lock.
+            bool reader_sleeps = publish_to_sleeping_reader();
+            this->done = true;
+            lock.unlock();
+            this->waiters.notify_all();
+            if (reader_sleeps) {
+                wake_sleeping_readers();
+            }
+            return true;
+        }
+        if (!may_block && !this->continuations.empty()) {
+            // If the repeated call never comes, abandon has to report a broken
+            // promise.
+            this->is_constructed = false;
+            return false;
+        }
+        bool reader_sleeps = publish_to_sleeping_reader();
+        this->mark_finished_internal(lock);
+        lock.unlock();
+        if (reader_sleeps) {
+            wake_sleeping_readers();
+        }
+        return true;
+    }
+
+private:
+    /// 0: no reader sleeps on this word, 1: at least one does, 2: the outcome
+    /// is there. Changed only with the mutex held.
+    std::atomic<std::int32_t> wait_word_{ 0 };
+};
+
+/**
+ * Completes the future that the user holds with the response, and decodes the
+ * value on the thread which reads it, like the Java client: the thread which
+ * received the response neither decodes nor allocates the value. No
+ * intermediate future is needed, and a thread waiting on the future is woken up
+ * directly by the thread which received the response. If a continuation is
+ * attached, the value is decoded before the continuation runs.
+ *
+ * The result is the shared state of the future, so a call allocates one object
+ * for both. The future owns it; the invocation refers to it weakly, and the
+ * result keeps the invocation alive (set_owner). Created with
+ * make_decoded_result.
+ */
+template<typename T, typename Decoder>
+class decoded_invocation_result final : public invocation_state<T>
+{
+public:
+    /**
+     * @param guard closed before the client destroys what the decoder uses;
+     * null if the decoder uses nothing of the client
+     */
+    decoded_invocation_result(Decoder decoder,
+                              std::shared_ptr<util::lifetime_guard> guard)
+      : decoder_(std::move(decoder))
+      , guard_(std::move(guard))
+    {
+    }
+
+    void set_owner(std::shared_ptr<void> owner) override
+    {
+        owner_ = std::move(owner);
+    }
+
+    bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
+                   bool may_block) override
+    {
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        if (this->continuations.empty()) {
+            // Without a continuation the value is decoded when it is read
+            response_ = response;
+            this->is_constructed = true;
+            return this->finish(lock, may_block);
+        }
+        // A continuation was attached, possibly after the first call: the
+        // value is decoded here, which only a call that may block does.
+        response_ = nullptr;
+        this->is_constructed = false;
+        lock.unlock();
+        if (!may_block) {
+            return false;
+        }
+        try {
+            response->wrap_for_read();
+            set_decoded(*response, std::is_void<T>());
+        } catch (...) {
+            return set_exception(boost::current_exception(), may_block);
+        }
+        lock.lock();
+        return this->finish(lock, may_block);
+    }
+
+    bool set_exception(const boost::exception_ptr& exception,
+                       bool may_block) override
+    {
+        this->set_exception_deferred(exception);
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        return this->finish(lock, may_block);
+    }
+
+    void abandon() override
+    {
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        if (this->done || this->is_constructed) {
+            return;
+        }
+        bool reader_sleeps = this->publish_to_sleeping_reader();
+        this->mark_exceptional_finish_internal(
+          boost::copy_exception(boost::broken_promise()), lock);
+        lock.unlock();
+        if (reader_sleeps) {
+            this->wake_sleeping_readers();
+        }
+    }
+
+    T get(boost::unique_lock<boost::mutex>& lock) override
+    {
+        decode(lock);
+        return boost::detail::shared_state<T>::get(lock);
+    }
+
+    typename boost::detail::shared_state<T>::shared_future_get_result_type
+    get_sh(boost::unique_lock<boost::mutex>& lock) override
+    {
+        decode(lock);
+        return boost::detail::shared_state<T>::get_sh(lock);
+    }
+
+private:
     void store(protocol::ClientMessage& message, std::false_type)
     {
         this->result = decoder_(message);
@@ -243,7 +293,7 @@ private:
     /// Decodes the response once, on the first thread which reads the value
     void decode(boost::unique_lock<boost::mutex>& lock)
     {
-        sleep_until_outcome(lock);
+        this->sleep_until_outcome(lock);
         if (!this->done) {
             // An exception is thrown by the get of the state, which follows
             this->wait_internal(lock, false);
@@ -284,45 +334,12 @@ private:
         this->set_value_deferred();
     }
 
-    /// @param lock holds the mutex; released when the function returns
-    bool finish(boost::unique_lock<boost::mutex>& lock, bool may_block)
-    {
-        if (this->continuations.empty() && this->external_waiters.empty()) {
-            // Notify without the lock. Otherwise the thread which wakes up
-            // blocks again right away, on the lock.
-            bool reader_sleeps = publish_to_sleeping_reader();
-            this->done = true;
-            lock.unlock();
-            this->waiters.notify_all();
-            if (reader_sleeps) {
-                wake_sleeping_readers();
-            }
-            return true;
-        }
-        if (!may_block && !this->continuations.empty()) {
-            // If the repeated call never comes, abandon has to report a broken
-            // promise.
-            this->is_constructed = false;
-            return false;
-        }
-        bool reader_sleeps = publish_to_sleeping_reader();
-        this->mark_finished_internal(lock);
-        lock.unlock();
-        if (reader_sleeps) {
-            wake_sleeping_readers();
-        }
-        return true;
-    }
-
     /// The invocation, which lives as long as the outcome may be read
     std::shared_ptr<void> owner_;
     Decoder decoder_;
     std::shared_ptr<util::lifetime_guard> guard_;
     /// The response to decode when the value is read
     std::shared_ptr<protocol::ClientMessage> response_;
-    /// 0: no reader sleeps on this word, 1: at least one does, 2: the outcome
-    /// is there. Changed only with the mutex held.
-    std::atomic<std::int32_t> wait_word_{ 0 };
 };
 
 template<typename T, typename Decoder>
@@ -355,6 +372,129 @@ future_of(boost::shared_ptr<decoded_invocation_result<T, Decoder>>&& result)
 {
     boost::future<T> future;
     future.future_ = std::move(result);
+    return future;
+}
+
+/**
+ * For an operation that has something to do when its outcome arrives, such as
+ * bookkeeping of the client, whether or not the caller reads or even keeps the
+ * future. Created with make_handled_result.
+ *
+ * The response handler runs on the thread which received the response, so it
+ * must not block. The exception handler may block, for instance to repeat the
+ * operation: it runs on a user executor thread. What a handler returns is the
+ * value of the future, and what it throws is its exception.
+ */
+template<typename T, typename OnResponse, typename OnException>
+class handled_invocation_result final : public invocation_state<T>
+{
+public:
+    handled_invocation_result(OnResponse on_response, OnException on_exception)
+      : on_response_(std::move(on_response))
+      , on_exception_(std::move(on_exception))
+    {
+    }
+
+    /// Not called, since the invocation owns this result
+    void set_owner(std::shared_ptr<void>) override {}
+
+    bool is_needed_without_future() const override { return true; }
+
+    bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
+                   bool may_block) override
+    {
+        if (!handled_) {
+            response->wrap_for_read();
+            handle(on_response_, *response);
+        }
+        return finish_handled(may_block);
+    }
+
+    bool set_exception(const boost::exception_ptr& exception,
+                       bool may_block) override
+    {
+        if (!handled_) {
+            if (!may_block) {
+                return false;
+            }
+            handle(on_exception_, exception);
+        }
+        return finish_handled(may_block);
+    }
+
+    void abandon() override
+    {
+        set_exception(boost::copy_exception(boost::broken_promise()), true);
+    }
+
+    T get(boost::unique_lock<boost::mutex>& lock) override
+    {
+        this->sleep_until_outcome(lock);
+        return boost::detail::shared_state<T>::get(lock);
+    }
+
+    typename boost::detail::shared_state<T>::shared_future_get_result_type
+    get_sh(boost::unique_lock<boost::mutex>& lock) override
+    {
+        this->sleep_until_outcome(lock);
+        return boost::detail::shared_state<T>::get_sh(lock);
+    }
+
+private:
+    template<typename Handler, typename Outcome>
+    void handle(Handler& handler, Outcome& outcome)
+    {
+        handled_ = true;
+        try {
+            store(handler, outcome, std::is_void<T>());
+        } catch (...) {
+            this->set_exception_deferred(boost::current_exception());
+        }
+    }
+
+    template<typename Handler, typename Outcome>
+    void store(Handler& handler, Outcome& outcome, std::false_type)
+    {
+        this->set_value_deferred(handler(outcome));
+    }
+
+    template<typename Handler, typename Outcome>
+    void store(Handler& handler, Outcome& outcome, std::true_type)
+    {
+        handler(outcome);
+        this->set_value_deferred();
+    }
+
+    bool finish_handled(bool may_block)
+    {
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        return this->finish(lock, may_block);
+    }
+
+    OnResponse on_response_;
+    OnException on_exception_;
+    /// Whether a handler ran. The invocation delivers from one thread at a
+    /// time.
+    bool handled_{ false };
+};
+
+template<typename T, typename OnResponse, typename OnException>
+boost::shared_ptr<handled_invocation_result<T, OnResponse, OnException>>
+make_handled_result(OnResponse on_response, OnException on_exception)
+{
+    return boost::make_shared<
+      handled_invocation_result<T, OnResponse, OnException>>(
+      std::move(on_response), std::move(on_exception));
+}
+
+/// @return the future of the result; to be called once
+template<typename T, typename OnResponse, typename OnException>
+boost::future<T>
+future_of(const boost::shared_ptr<
+          handled_invocation_result<T, OnResponse, OnException>>& result)
+{
+    boost::future<T> future;
+    future.future_ = result;
     return future;
 }
 
