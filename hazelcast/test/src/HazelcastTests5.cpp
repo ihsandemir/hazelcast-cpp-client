@@ -62,6 +62,8 @@
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
+#include "hazelcast/util/sharded_map.h"
+#include "hazelcast/util/striped_counter.h"
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
@@ -4611,6 +4613,98 @@ TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
     ASSERT_FALSE(two_writers);
     ASSERT_FALSE(out_of_order);
     ASSERT_EQ(threads * entries_per_thread, taken);
+}
+
+TEST(sharded_map_test, keeps_one_value_per_key)
+{
+    util::sharded_map<int, int> map;
+
+    ASSERT_EQ(nullptr, map.put(1, std::make_shared<int>(10)));
+    ASSERT_EQ(10, *map.put(1, std::make_shared<int>(11)));
+
+    ASSERT_EQ(11, *map.get(1));
+    ASSERT_TRUE(map.contains_key(1));
+    ASSERT_EQ(1U, map.size());
+
+    ASSERT_EQ(11, *map.remove(1));
+    ASSERT_EQ(nullptr, map.remove(1));
+    ASSERT_EQ(nullptr, map.get(1));
+    ASSERT_EQ(0U, map.size());
+}
+
+TEST(sharded_map_test, iterates_over_every_shard)
+{
+    const int count = 1000;
+    util::sharded_map<int, int> map;
+    for (int i = 0; i < count; ++i) {
+        map.put(i, std::make_shared<int>(i));
+    }
+
+    std::set<int> of_the_set;
+    for (const auto& entry : map.entry_set()) {
+        of_the_set.insert(entry.first);
+    }
+    std::set<int> by_index;
+    for (int i = 0; i < count; ++i) {
+        by_index.insert(map.get_entry(i)->first);
+    }
+
+    ASSERT_EQ(count, static_cast<int>(map.size()));
+    ASSERT_EQ(count, static_cast<int>(of_the_set.size()));
+    ASSERT_EQ(of_the_set, by_index);
+    ASSERT_EQ(nullptr, map.get_entry(count));
+
+    map.clear();
+    ASSERT_EQ(0U, map.size());
+    ASSERT_TRUE(map.entry_set().empty());
+}
+
+TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
+{
+    const int threads = 8;
+    const int keys_per_thread = 5000;
+    util::sharded_map<int, int> map;
+    std::vector<std::thread> workers;
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&map, t]() {
+            for (int i = 0; i < keys_per_thread; ++i) {
+                int key = t * keys_per_thread + i;
+                map.put(key, std::make_shared<int>(key));
+                map.get((key * 7) % (threads * keys_per_thread));
+                if (i % 2) {
+                    map.remove(key);
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_EQ(static_cast<size_t>(threads * keys_per_thread / 2), map.size());
+    ASSERT_EQ(map.size(), map.entry_set().size());
+}
+
+TEST(striped_counter_test, sums_what_every_thread_added)
+{
+    util::striped_counter counter;
+    counter.set(5);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 40; ++t) {
+        workers.emplace_back([&counter]() {
+            for (int i = 0; i < 1000; ++i) {
+                counter.increment();
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_EQ(40005, counter.sum());
+
+    counter.set(0);
+    ASSERT_EQ(0, counter.sum());
 }
 
 /**

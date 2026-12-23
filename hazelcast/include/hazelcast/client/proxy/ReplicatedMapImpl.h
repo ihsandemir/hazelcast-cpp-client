@@ -248,14 +248,11 @@ protected:
         return request;
     }
 
+    /// Called for a key that is not in the near cache
     boost::future<boost::optional<serialization::pimpl::data>> get_data(
       serialization::pimpl::data&& key)
     {
         auto sharedKey = std::make_shared<serialization::pimpl::data>(key);
-        auto cachedValue = get_cached_data(sharedKey);
-        if (cachedValue) {
-            return boost::make_ready_future(boost::make_optional(*cachedValue));
-        }
         auto request = get_request(*sharedKey);
         return invoke_and_get_future<
                  boost::optional<serialization::pimpl::data>>(request, key)
@@ -283,12 +280,16 @@ protected:
     }
 
     std::shared_ptr<serialization::pimpl::data> get_cached_data(
-      const std::shared_ptr<serialization::pimpl::data>& key)
+      const serialization::pimpl::data& key)
     {
         if (!near_cache_) {
             return nullptr;
         }
-        return near_cache_->get(key);
+        // The near cache does not keep the key of a lookup, so it gets a
+        // pointer which owns nothing
+        return near_cache_->get(std::shared_ptr<serialization::pimpl::data>(
+          std::shared_ptr<void>(),
+          const_cast<serialization::pimpl::data*>(&key)));
     }
 
     void on_initialize() override

@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <algorithm>
+
 #include <unordered_map>
 #include <boost/thread/future.hpp>
 
@@ -139,23 +141,57 @@ protected:
     inline boost::future<std::unordered_map<K, V>> to_object_map(
       std::vector<boost::future<EntryVector>>& futures)
     {
+        auto merge = [this](std::vector<boost::future<EntryVector>>& parts) {
+            std::unordered_map<K, V> result;
+            for (auto& part : parts) {
+                for (auto& entry : part.get()) {
+                    auto val = to_object<V>(entry.second);
+                    // it is guaranteed that all values are non-null
+                    assert(val.has_value());
+                    result.emplace(to_object<K>(entry.first).value(),
+                                   std::move(val.value()));
+                }
+            }
+            return result;
+        };
+        // All of them came from the near cache. when_all would start a thread.
+        if (std::all_of(futures.begin(),
+                        futures.end(),
+                        [](const boost::future<EntryVector>& part) {
+                            return part.is_ready();
+                        })) {
+            try {
+                return boost::make_ready_future(merge(futures));
+            } catch (...) {
+                return boost::make_exceptional_future<std::unordered_map<K, V>>(
+                  boost::current_exception());
+            }
+        }
         return boost::when_all(futures.begin(), futures.end())
           .then(boost::launch::sync,
-                [this](
+                [merge](
                   boost::future<boost::csbl::vector<boost::future<EntryVector>>>
                     results_data) {
-                    std::unordered_map<K, V> result;
-                    for (auto& entryVectorFuture : results_data.get()) {
-                        for (auto& entry : entryVectorFuture.get()) {
-                            auto val = to_object<V>(entry.second);
-                            // it is guaranteed that all values are non-null
-                            assert(val.has_value());
-                            result.emplace(to_object<K>(entry.first).value(),
-                                           std::move(val.value()));
-                        }
-                    }
-                    return result;
+                    auto parts = results_data.get();
+                    return merge(parts);
                 });
+    }
+
+    /**
+     * @param data null for no value
+     * @return a future which has the object, or the exception of its
+     * deserialization
+     */
+    template<typename T>
+    boost::future<boost::optional<T>> to_ready_future(
+      const serialization::pimpl::data* data)
+    {
+        try {
+            return boost::make_ready_future(to_object<T>(data));
+        } catch (...) {
+            return boost::make_exceptional_future<boost::optional<T>>(
+              boost::current_exception());
+        }
     }
 
     template<typename T>

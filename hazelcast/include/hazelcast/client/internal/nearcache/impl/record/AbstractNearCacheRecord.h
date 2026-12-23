@@ -85,7 +85,11 @@ public:
 
     void set_access_time(int64_t access_time) override
     {
-        AbstractNearCacheRecord::access_time_ = access_time;
+        // Every read of a popular key comes here. Within one millisecond the
+        // time is the same, and then the threads can share the cache line.
+        if (access_time_.load(std::memory_order_relaxed) != access_time) {
+            access_time_.store(access_time, std::memory_order_relaxed);
+        }
     }
 
     int32_t get_access_hit() override { return access_hit_; }
@@ -102,7 +106,10 @@ public:
                (expiration <= now);
     }
 
-    void increment_access_hit() override { ++access_hit_; }
+    void increment_access_hit() override
+    {
+        access_hit_.fetch_add(1, std::memory_order_relaxed);
+    }
 
     void reset_access_hit() override { access_hit_ = 0; }
 

@@ -124,31 +124,39 @@ protected:
     boost::future<bool> contains_key_internal(
       const serialization::pimpl::data& key_data) override
     {
-        auto key = std::make_shared<serialization::pimpl::data>(key_data);
-        std::shared_ptr<V> cached = near_cache_->get(key);
-        if (cached) {
-            return boost::make_ready_future(
-              internal::nearcache::NearCache<K, V>::NULL_OBJECT != cached);
+        std::shared_ptr<serialization::pimpl::data> cached;
+        if (find_near_cached(key_data, cached)) {
+            return boost::make_ready_future(cached != nullptr);
         }
 
-        return imap::contains_key_internal(*key);
+        return imap::contains_key_internal(key_data);
     }
 
     bool is_near_cached() const override { return true; }
 
+    bool find_near_cached(
+      const serialization::pimpl::data& key_data,
+      std::shared_ptr<serialization::pimpl::data>& value) override
+    {
+        // The near cache does not keep the key of a lookup, so it gets a
+        // pointer which owns nothing
+        value = near_cache_->get(std::shared_ptr<serialization::pimpl::data>(
+          std::shared_ptr<void>(),
+          const_cast<serialization::pimpl::data*>(&key_data)));
+        if (!value) {
+            return false;
+        }
+        if (internal::nearcache::NearCache<K, V>::NULL_OBJECT == value) {
+            value = nullptr;
+        }
+        return true;
+    }
+
+    /// Called for a key that is not in the near cache
     boost::future<boost::optional<serialization::pimpl::data>> get_internal(
       const serialization::pimpl::data& key_data) override
     {
         auto key = std::make_shared<serialization::pimpl::data>(key_data);
-        auto cached = near_cache_->get(key);
-        if (cached) {
-            if (internal::nearcache::NearCache<K, V>::NULL_OBJECT == cached) {
-                return boost::make_ready_future(
-                  boost::optional<serialization::pimpl::data>());
-            }
-            return boost::make_ready_future(boost::make_optional(*cached));
-        }
-
         bool marked = key_state_marker_->try_mark(*key);
 
         try {

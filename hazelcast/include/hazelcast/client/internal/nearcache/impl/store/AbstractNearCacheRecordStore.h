@@ -116,12 +116,13 @@ public:
         try {
             record = get_record(key);
             if (record.get() != NULL) {
-                if (is_record_expired(record)) {
+                auto now = util::current_time_millis();
+                if (is_record_expired(record, now)) {
                     invalidate(key);
                     on_expire(key, record);
                     return std::shared_ptr<V>();
                 }
-                on_record_access(record);
+                on_record_access(record, now);
                 near_cache_stats_->increment_hits();
                 value = record_to_value(record.get());
                 on_get(key, value, record);
@@ -415,7 +416,11 @@ protected:
 
     bool is_record_expired(const std::shared_ptr<R>& record) const
     {
-        int64_t now = util::current_time_millis();
+        return is_record_expired(record, util::current_time_millis());
+    }
+
+    bool is_record_expired(const std::shared_ptr<R>& record, int64_t now) const
+    {
         if (record->is_expired_at(now)) {
             return true;
         } else {
@@ -429,9 +434,9 @@ protected:
         record->set_creation_time(util::current_time_millis());
     }
 
-    void on_record_access(const std::shared_ptr<R>& record)
+    void on_record_access(const std::shared_ptr<R>& record, int64_t now)
     {
-        record->set_access_time(util::current_time_millis());
+        record->set_access_time(now);
         record->increment_access_hit();
     }
 

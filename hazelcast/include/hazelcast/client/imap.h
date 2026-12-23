@@ -99,6 +99,10 @@ public:
     {
         auto key_data = to_data(key);
         if (is_near_cached()) {
+            std::shared_ptr<serialization::pimpl::data> cached;
+            if (find_near_cached(key_data, cached)) {
+                return to_ready_future<V>(cached.get());
+            }
             return to_object<V>(get_internal(key_data));
         }
         return invoke_and_get_object<V>(get_request(key_data), key_data);
@@ -1235,6 +1239,18 @@ protected:
     static const std::chrono::milliseconds UNSET;
 
     monitor::impl::LocalMapStatsImpl local_map_stats_;
+
+    /**
+     * @param value set if the key is found; null if the near cache knows that
+     * the map has no entry for the key
+     * @return whether the key is found in the near cache
+     */
+    virtual bool find_near_cached(
+      const serialization::pimpl::data& /* key_data */,
+      std::shared_ptr<serialization::pimpl::data>& /* value */)
+    {
+        return false;
+    }
 
     /**
      * @return true if get_internal and put_internal do more than an invocation

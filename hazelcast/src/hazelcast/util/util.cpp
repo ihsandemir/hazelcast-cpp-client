@@ -43,6 +43,7 @@
 #include <boost/system/system_error.hpp>
 #endif // HZ_BUILD_WITH_SSL
 
+#include "hazelcast/util/striped_counter.h"
 #include "hazelcast/util/IOUtil.h"
 #include "hazelcast/util/AddressUtil.h"
 #include "hazelcast/util/HashUtil.h"
@@ -453,6 +454,16 @@ git_date_to_hazelcast_log_date(std::string& date)
     if (date != "NOT_FOUND") {
         date.erase(std::remove(date.begin(), date.end(), '-'), date.end());
     }
+}
+
+constexpr std::size_t striped_counter::STRIPES;
+
+std::size_t
+striped_counter::stripe_of_this_thread()
+{
+    static std::atomic<std::size_t> next_stripe{ 0 };
+    thread_local const std::size_t stripe = next_stripe.fetch_add(1) % STRIPES;
+    return stripe;
 }
 
 int64_t

@@ -284,6 +284,10 @@ public:
     {
         auto key_data = to_data(key);
         if (is_near_cached()) {
+            auto cached = get_cached_data(key_data);
+            if (cached) {
+                return to_ready_future<V>(cached.get());
+            }
             return to_object<V>(get_data(std::move(key_data)));
         }
         return invoke_and_get_object<V>(get_request(key_data), key_data);
