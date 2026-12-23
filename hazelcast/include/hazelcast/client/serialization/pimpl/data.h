@@ -49,6 +49,18 @@ public:
     data(std::vector<byte> buffer,
          schemas_t will_be_replicated_schemas = schemas_t{});
 
+    ~data()
+    {
+        if (data_.capacity() > LARGEST_BLOCK_FREED_AS_IS) {
+            leave_bytes_to_thread();
+        }
+    }
+
+    data(const data&) = default;
+    data(data&&) = default;
+    data& operator=(const data&) = default;
+    data& operator=(data&&) = default;
+
     size_t data_size() const;
 
     size_t total_size() const;
@@ -100,6 +112,17 @@ private:
 
         std::atomic<int64_t> value_{ NOT_CALCULATED };
     };
+
+    // Bytes up to this number are freed as they are. The allocator keeps a
+    // block of that size for the thread that frees it.
+    static constexpr size_t LARGEST_BLOCK_FREED_AS_IS = 1024;
+
+    /**
+     * Longer bytes are left to the thread that frees them, for the next
+     * object of that length which the thread serializes: the allocator
+     * would take and free such a block through its slow path on every call.
+     */
+    void leave_bytes_to_thread();
 
     std::vector<byte> data_;
     mutable lazy_hash hash_;

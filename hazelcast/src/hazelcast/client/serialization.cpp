@@ -631,6 +631,25 @@ ClassDefinitionWriter::end()
 {
 }
 
+namespace {
+// Set when the bytes below are gone. Data can still be freed on a thread
+// after that: by the destructor of another object of the thread, or of a
+// static object when the process exits.
+thread_local bool spare_bytes_destroyed = false;
+
+// The bytes which this thread kept from data that it freed
+struct spare_bytes_holder
+{
+    std::vector<byte> bytes;
+
+    ~spare_bytes_holder() { spare_bytes_destroyed = true; }
+};
+thread_local spare_bytes_holder spare;
+
+// Longer bytes are not kept
+constexpr size_t LARGEST_SPARE_BYTES = 16 * 1024;
+} // namespace
+
 data_output::data_output(boost::endian::order byte_order,
                          bool dont_write,
                          size_t initial_capacity)
@@ -639,6 +658,12 @@ data_output::data_output(boost::endian::order byte_order,
 {
     if (is_no_write_) {
         output_stream_.reserve(0);
+    } else if (initial_capacity > DEFAULT_SIZE && !spare_bytes_destroyed &&
+               spare.bytes.capacity() >= initial_capacity &&
+               spare.bytes.capacity() / 2 <= initial_capacity) {
+        // The bytes which this thread kept, when they are long enough and
+        // not much longer than what the caller expects to write
+        output_stream_.swap(spare.bytes);
     } else {
         output_stream_.reserve(initial_capacity);
     }
@@ -1222,6 +1247,21 @@ unsigned int data::DATA_OVERHEAD = data::DATA_OFFSET;
 data::data()
 {
     hash_.value_.store(-1, std::memory_order_relaxed);
+}
+
+constexpr size_t data::LARGEST_BLOCK_FREED_AS_IS;
+
+void
+data::leave_bytes_to_thread()
+{
+    if (spare_bytes_destroyed) {
+        return;
+    }
+    if (data_.capacity() > spare.bytes.capacity() &&
+        data_.capacity() <= LARGEST_SPARE_BYTES) {
+        data_.clear();
+        data_.swap(spare.bytes);
+    }
 }
 
 data::data(std::vector<byte> buffer, schemas_t s)

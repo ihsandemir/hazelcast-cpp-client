@@ -19,6 +19,7 @@
 #include <fstream>
 #include <ostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <boost/thread/barrier.hpp>
@@ -1401,6 +1402,56 @@ TEST_F(ClientSerializationTest,
     auto small_again = serializationService.to_data<std::string>(small);
     ASSERT_EQ(small, *serializationService.to_object<std::string>(small_again));
     ASSERT_LT(small_again.to_byte_array().capacity(), 1024U);
+}
+
+TEST_F(ClientSerializationTest, a_thread_reuses_the_bytes_of_data_it_freed)
+{
+    serialization_config serializationConfig;
+    serialization::pimpl::SerializationService serializationService(
+      serializationConfig, get_schema_service());
+
+    // The buffer of the next string starts with the size of this one
+    const std::string value(10000, 'x');
+    auto first = serializationService.to_data<std::string>(&value);
+
+    {
+        // The thread keeps these bytes when the data is freed
+        std::vector<byte> bytes;
+        bytes.reserve(16000);
+        bytes.resize(100);
+        serialization::pimpl::data freed(std::move(bytes));
+    }
+
+    auto second = serializationService.to_data<std::string>(&value);
+    ASSERT_EQ(value, *serializationService.to_object<std::string>(second));
+    ASSERT_EQ(first.to_byte_array(), second.to_byte_array());
+    ASSERT_GE(second.to_byte_array().capacity(), 16000U);
+
+    // a thread keeps the bytes of one data, and these are in use
+    auto third = serializationService.to_data<std::string>(&value);
+    ASSERT_EQ(first.to_byte_array(), third.to_byte_array());
+    ASSERT_LT(third.to_byte_array().capacity(), 16000U);
+}
+
+TEST_F(ClientSerializationTest, data_is_freed_after_the_bytes_of_its_thread)
+{
+    // Nothing to assert: an access to the bytes which the thread no longer
+    // has is found by the address sanitizer.
+    std::thread([]() {
+        struct frees_late
+        {
+            serialization::pimpl::data kept;
+
+            ~frees_late()
+            {
+                serialization::pimpl::data another(std::vector<byte>(3000));
+            }
+        };
+        // Made before the thread keeps any bytes, so destroyed after them
+        thread_local frees_late late;
+        late.kept = serialization::pimpl::data(std::vector<byte>(3000));
+        serialization::pimpl::data freed(std::vector<byte>(3000));
+    }).join();
 }
 
 TEST_F(ClientSerializationTest, testBasicFunctionality)
