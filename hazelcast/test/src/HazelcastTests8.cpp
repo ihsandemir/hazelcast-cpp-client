@@ -53,6 +53,7 @@
 #include <hazelcast/client/multi_map.h>
 #include <hazelcast/client/pipelining.h>
 #include <hazelcast/client/protocol/ClientMessage.h>
+#include <hazelcast/client/spi/impl/ClientResponseHandler.h>
 #include <hazelcast/client/reliable_topic.h>
 #include <hazelcast/client/serialization_config.h>
 #include <hazelcast/client/serialization/serialization.h>
@@ -2495,6 +2496,30 @@ TEST(ClientMessageTest, leaves_no_byte_of_a_request_unset)
         actual_bytes.insert(actual_bytes.end(), piece.begin(), piece.end());
     }
     EXPECT_EQ(expected_bytes, actual_bytes);
+}
+
+TEST(ClientMessageTest, a_response_entry_has_the_fields_of_the_header)
+{
+    const size_t header_length = protocol::ClientMessage::RESPONSE_HEADER_LEN;
+    const size_t backups_offset =
+      protocol::ClientMessage::RESPONSE_BACKUP_ACKS_FIELD_OFFSET;
+    const uint16_t flags = protocol::ClientMessage::IS_EVENT_FLAG |
+                           protocol::ClientMessage::BACKUP_EVENT_FLAG;
+
+    auto msg = std::make_shared<protocol::ClientMessage>();
+    auto header = msg->wr_ptr(header_length);
+    std::memset(header, 0, header_length);
+    msg->set_message_type(0x010200);
+    msg->set_correlation_id(123456789012LL);
+    msg->set_header_flags(flags);
+    header[backups_offset] = 2;
+
+    spi::impl::ResponseEntry entry(msg);
+    ASSERT_EQ(123456789012LL, entry.correlation_id);
+    ASSERT_EQ(0x010200, entry.message_type);
+    ASSERT_EQ(flags, entry.flags);
+    ASSERT_EQ(2, entry.number_of_backups);
+    ASSERT_EQ(msg, entry.message);
 }
 
 TEST(ClientMessageTest, a_cleared_message_has_room_for_one_as_long)

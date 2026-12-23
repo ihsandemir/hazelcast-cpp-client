@@ -1118,11 +1118,19 @@ ClientResponseHandler::offloads() const
     return !queues_.empty() && (!dynamic_ || detection_.is_detected());
 }
 
+ResponseEntry::ResponseEntry(std::shared_ptr<protocol::ClientMessage> response)
+  : correlation_id(response->get_correlation_id())
+  , message_type(response->get_message_type())
+  , flags(response->get_header_flags())
+  , number_of_backups(response->get_number_of_backups())
+  , message(std::move(response))
+{
+}
+
 void
 ClientResponseHandler::process(std::shared_ptr<protocol::ClientMessage> message)
 {
-    auto correlation_id = message->get_correlation_id();
-    process_response(ResponseEntry{ correlation_id, std::move(message) });
+    process_response(ResponseEntry{ std::move(message) });
 }
 
 void
@@ -1142,9 +1150,7 @@ ClientResponseHandler::enqueue(
     {
         std::lock_guard<std::mutex> lock(q.mutex);
         for (auto& message : messages) {
-            auto correlation_id = message->get_correlation_id();
-            q.entries.push_back(
-              ResponseEntry{ correlation_id, std::move(message) });
+            q.entries.emplace_back(std::move(message));
         }
         q.pending.store(true, std::memory_order_release);
         wake = q.sleeping.load(std::memory_order_relaxed);
@@ -1253,13 +1259,13 @@ void
 ClientResponseHandler::process_response(const ResponseEntry& entry)
 {
     try {
-        auto flags = entry.message->get_header_flags();
+        auto flags = entry.flags;
 
         // Handle backup events first — the header correlation ID belongs to
         // the backup listener registration which may no longer be in the
         // global invocation map.  The source invocation's correlation ID is
         // in the payload.
-        if (entry.message->is_flag_set(
+        if (protocol::ClientMessage::is_flag_set(
               flags, protocol::ClientMessage::BACKUP_EVENT_FLAG)) {
             entry.message->rd_ptr(protocol::ClientMessage::EVENT_HEADER_LEN);
             auto source_correlation_id = entry.message->get<int64_t>();
@@ -1285,7 +1291,7 @@ ClientResponseHandler::process_response(const ResponseEntry& entry)
         }
 
         if (protocol::codec::ErrorCodec::EXCEPTION_MESSAGE_TYPE ==
-            entry.message->get_message_type()) {
+            entry.message_type) {
             auto error_holder =
               protocol::codec::ErrorCodec::decode(*entry.message);
             invocation->notify_exception(
@@ -1294,7 +1300,8 @@ ClientResponseHandler::process_response(const ResponseEntry& entry)
                 .get_client_exception_factory()
                 .create_exception(error_holder));
         } else {
-            invocation->notify(entry.message);
+            invocation->notify(
+              entry.message, entry.correlation_id, entry.number_of_backups);
         }
     } catch (std::exception& e) {
         HZ_LOG(logger_,
@@ -2473,9 +2480,16 @@ ClientInvocation::notify(const std::shared_ptr<protocol::ClientMessage>& msg)
           exception::illegal_argument("response can't be null"));
     }
 
-    if (get_permission_to_notify(msg->get_correlation_id())) {
-        int8_t expected_backups = msg->get_number_of_backups();
-        notify_response(msg, expected_backups);
+    notify(msg, msg->get_correlation_id(), msg->get_number_of_backups());
+}
+
+void
+ClientInvocation::notify(const std::shared_ptr<protocol::ClientMessage>& msg,
+                         int64_t correlation_id,
+                         int8_t number_of_backups)
+{
+    if (get_permission_to_notify(correlation_id)) {
+        notify_response(msg, number_of_backups);
     }
 }
 

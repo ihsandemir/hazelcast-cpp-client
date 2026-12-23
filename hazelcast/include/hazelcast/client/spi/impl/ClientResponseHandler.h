@@ -37,9 +37,20 @@ namespace spi {
 namespace impl {
 class ClientInvocationServiceImpl;
 
-struct ResponseEntry
+/**
+ * A response and the fields of its header which the thread that processes it
+ * needs. The thread that read the response takes them out: it has these bytes
+ * in its cache, and the thread that processes the response then does not have
+ * to bring them into its own before the caller reads them.
+ */
+struct HAZELCAST_API ResponseEntry
 {
+    explicit ResponseEntry(std::shared_ptr<protocol::ClientMessage> response);
+
     int64_t correlation_id;
+    int32_t message_type;
+    uint16_t flags;
+    int8_t number_of_backups;
     std::shared_ptr<protocol::ClientMessage> message;
 };
 

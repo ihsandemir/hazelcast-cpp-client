@@ -140,6 +140,14 @@ public:
 
     void notify(const std::shared_ptr<protocol::ClientMessage>& client_message);
 
+    /**
+     * As notify(client_message), for a caller that has already read the
+     * correlation id and the number of backups of the response.
+     */
+    void notify(const std::shared_ptr<protocol::ClientMessage>& client_message,
+                int64_t correlation_id,
+                int8_t number_of_backups);
+
     void notify_exception(int64_t correlation_id, std::exception_ptr exception);
 
     void notify_backup();
