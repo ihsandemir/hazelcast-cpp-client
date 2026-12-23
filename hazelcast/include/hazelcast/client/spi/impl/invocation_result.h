@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -210,6 +211,30 @@ private:
 };
 
 /**
+ * Whether a decoder has something to do when the outcome arrives, even if the
+ * caller does not read or even keep the future. Such a decoder defines:
+ *
+ * - using observes_arrival = void;
+ * - void arrived(protocol::ClientMessage&): called with the response, before
+ *   the future gets ready. What it throws is the exception of the future.
+ * - boost::exception_ptr failed(const boost::exception_ptr&): called with the
+ *   exception of the invocation. What it returns is the one of the future.
+ * - void unread(protocol::ClientMessage&): called with the response if the
+ *   last owner of the future drops it without reading the value.
+ *
+ * The functions may run on the thread which received the response, so they
+ * must not block.
+ */
+template<typename Decoder, typename = void>
+struct is_arrival_observer : std::false_type
+{};
+
+template<typename Decoder>
+struct is_arrival_observer<Decoder, typename Decoder::observes_arrival>
+  : std::true_type
+{};
+
+/**
  * Completes the future that the user holds with the response, and decodes the
  * value on the thread which reads it, like the Java client: the thread which
  * received the response neither decodes nor allocates the value. No
@@ -239,15 +264,38 @@ public:
     {
     }
 
+    ~decoded_invocation_result() override
+    {
+        if (response_) {
+            notify_unread(is_observer());
+        }
+    }
+
+    /// Not called for an arrival observer, since the invocation owns the result
     void set_owner(std::shared_ptr<void> owner) override
     {
         owner_ = std::move(owner);
     }
 
+    bool is_needed_without_future() const override
+    {
+        return is_observer::value;
+    }
+
     bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
                    bool may_block) override
     {
+        try {
+            notify_arrived(*response, is_observer());
+        } catch (...) {
+            this->exception = boost::current_exception();
+        }
         boost::unique_lock<boost::mutex> lock(this->mutex);
+        if (is_observer::value && this->exception) {
+            // The decoder refused the response when it arrived
+            this->is_constructed = true;
+            return this->finish(lock, may_block);
+        }
         if (this->continuations.empty()) {
             // Without a continuation the value is decoded when it is read
             response_ = response;
@@ -266,7 +314,7 @@ public:
             response->wrap_for_read();
             set_decoded(*response, std::is_void<T>());
         } catch (...) {
-            return set_exception(boost::current_exception(), may_block);
+            return finish_with(boost::current_exception(), may_block);
         }
         lock.lock();
         return this->finish(lock, may_block);
@@ -275,9 +323,7 @@ public:
     bool set_exception(const boost::exception_ptr& exception,
                        bool may_block) override
     {
-        this->set_exception_deferred(exception);
-        boost::unique_lock<boost::mutex> lock(this->mutex);
-        return this->finish(lock, may_block);
+        return finish_with(notify_failed(exception, is_observer()), may_block);
     }
 
     void abandon() override
@@ -309,6 +355,60 @@ public:
     }
 
 private:
+    using is_observer = is_arrival_observer<Decoder>;
+
+    bool finish_with(const boost::exception_ptr& exception, bool may_block)
+    {
+        this->set_exception_deferred(exception);
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        return this->finish(lock, may_block);
+    }
+
+    void notify_arrived(protocol::ClientMessage&, std::false_type) {}
+
+    void notify_arrived(protocol::ClientMessage& response, std::true_type)
+    {
+        // The call which delivers the outcome may be repeated
+        if (!notified_) {
+            notified_ = true;
+            response.wrap_for_read();
+            decoder_.arrived(response);
+        }
+    }
+
+    static const boost::exception_ptr& notify_failed(
+      const boost::exception_ptr& exception,
+      std::false_type)
+    {
+        return exception;
+    }
+
+    boost::exception_ptr notify_failed(const boost::exception_ptr& exception,
+                                       std::true_type)
+    {
+        if (notified_) {
+            return this->exception;
+        }
+        notified_ = true;
+        return decoder_.failed(exception);
+    }
+
+    void notify_unread(std::false_type) {}
+
+    void notify_unread(std::true_type)
+    {
+        if (guard_ && !guard_->enter()) {
+            return;
+        }
+        try {
+            response_->wrap_for_read();
+            decoder_.unread(*response_);
+        } catch (...) {
+            // Nobody is left to tell
+        }
+        leave_guard();
+    }
+
     void store(protocol::ClientMessage& message, std::false_type)
     {
         this->result = decoder_(message);
@@ -377,6 +477,8 @@ private:
     std::shared_ptr<util::lifetime_guard> guard_;
     /// The response to decode when the value is read
     std::shared_ptr<protocol::ClientMessage> response_;
+    /// Whether an arrival observer was told about the outcome
+    bool notified_{ false };
 };
 
 template<typename T, typename Decoder>

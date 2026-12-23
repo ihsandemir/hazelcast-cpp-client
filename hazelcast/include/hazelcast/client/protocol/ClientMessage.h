@@ -1599,6 +1599,24 @@ public:
                SIZE_OF_FRAME_LENGTH_AND_FLAGS);
     }
 
+    inline bool next_frame_is_data_structure_end_frame()
+    {
+        return is_flag_set(
+          boost::endian::
+            endian_load<boost::uint16_t, 2, boost::endian::order::little>(
+              peek(SIZE_OF_FRAME_LENGTH_AND_FLAGS) + FLAGS_FIELD_OFFSET),
+          END_DATA_STRUCTURE_FLAG);
+    }
+
+    inline bool next_frame_is_null_frame()
+    {
+        return is_flag_set(
+          boost::endian::
+            endian_load<boost::uint16_t, 2, boost::endian::order::little>(
+              peek(SIZE_OF_FRAME_LENGTH_AND_FLAGS) + FLAGS_FIELD_OFFSET),
+          IS_NULL_FLAG);
+    }
+
     void fast_forward_to_end_frame();
     const std::vector<serialization::pimpl::schema>&
     schemas_will_be_replicated() const;
@@ -1643,24 +1661,6 @@ private:
                                                                        v);
             memory += sizeof(T);
         }
-    }
-
-    inline bool next_frame_is_data_structure_end_frame()
-    {
-        return is_flag_set(
-          boost::endian::
-            endian_load<boost::uint16_t, 2, boost::endian::order::little>(
-              peek(SIZE_OF_FRAME_LENGTH_AND_FLAGS) + FLAGS_FIELD_OFFSET),
-          END_DATA_STRUCTURE_FLAG);
-    }
-
-    inline bool next_frame_is_null_frame()
-    {
-        return is_flag_set(
-          boost::endian::
-            endian_load<boost::uint16_t, 2, boost::endian::order::little>(
-              peek(SIZE_OF_FRAME_LENGTH_AND_FLAGS) + FLAGS_FIELD_OFFSET),
-          IS_NULL_FLAG);
     }
 
     boost::uuids::uuid get_uuid()

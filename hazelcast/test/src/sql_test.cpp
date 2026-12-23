@@ -961,6 +961,43 @@ TEST_F(SqlTest, calling_iterator_next_consecutively)
     ASSERT_TRUE_EVENTUALLY(handler());
 }
 
+TEST_F(SqlTest, iterator_is_up_to_date_when_the_page_is_ready)
+{
+    create_mapping();
+    (void)populate_map(map, 100);
+
+    sql::sql_statement statement{
+        client, (boost::format(R"(SELECT * FROM %1%)") % map_name).str()
+    };
+    statement.cursor_buffer_size(10);
+
+    auto result = client.get_sql().execute(statement).get();
+    auto itr = result->iterator();
+    std::vector<boost::future<std::shared_ptr<sql::sql_page>>> pages;
+    while (itr.has_next()) {
+        // the pages are read later
+        pages.push_back(itr.next());
+        pages.back().wait();
+    }
+
+    size_t rows = 0;
+    for (auto& page : pages) {
+        rows += page.get()->row_count();
+    }
+    ASSERT_EQ(100, rows);
+    // the member closed the cursor, so this makes no request
+    ASSERT_NO_THROW(result->close().get());
+}
+
+TEST_F(SqlTest, future_has_the_error_when_it_is_ready)
+{
+    auto future = client.get_sql().execute("SELECT * FROM no_such_mapping");
+    future.wait();
+
+    ASSERT_TRUE(future.has_exception());
+    ASSERT_THROW(future.get(), sql::hazelcast_sql_exception);
+}
+
 TEST_F(SqlTest, calling_next_after_last_page_is_retrieved)
 {
     create_mapping();

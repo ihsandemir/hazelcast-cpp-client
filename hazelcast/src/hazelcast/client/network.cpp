@@ -1153,7 +1153,8 @@ ClientConnectionManagerImpl::translate(const member& m)
 
 std::shared_ptr<connection::Connection>
 ClientConnectionManagerImpl::connection_for_sql(
-  std::function<boost::optional<member>()> member_of_large_same_version_group,
+  std::function<boost::optional<boost::uuids::uuid>()>
+    member_of_large_same_version_group,
   std::function<boost::optional<member>(boost::uuids::uuid)> get_cluster_member)
 {
     if (smart_routing_enabled_) {
@@ -1166,7 +1167,7 @@ ClientConnectionManagerImpl::connection_for_sql(
             if (!member) {
                 break;
             }
-            auto connection = active_connections_.get(member->get_uuid());
+            auto connection = active_connections_.get(*member);
             if (connection) {
                 return connection;
             }

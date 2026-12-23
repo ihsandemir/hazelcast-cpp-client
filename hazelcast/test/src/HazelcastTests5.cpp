@@ -5022,6 +5022,135 @@ TEST_F(decoded_invocation_result_test,
 }
 
 /**
+ * A result whose decoder is told about the outcome when it arrives.
+ */
+class arrival_observer_test : public ::testing::Test
+{
+protected:
+    struct decoder
+    {
+        using observes_arrival = void;
+
+        void arrived(protocol::ClientMessage&)
+        {
+            ++test->arrived_;
+            if (test->fail_on_arrival_) {
+                throw std::logic_error("refused");
+            }
+        }
+
+        boost::exception_ptr failed(const boost::exception_ptr&)
+        {
+            ++test->failed_;
+            return boost::copy_exception(std::logic_error("converted"));
+        }
+
+        void unread(protocol::ClientMessage&) { ++test->unread_; }
+
+        int operator()(protocol::ClientMessage&)
+        {
+            ++test->decoded_;
+            return 7;
+        }
+
+        arrival_observer_test* test;
+    };
+
+    void make_result()
+    {
+        auto result = spi::impl::make_decoded_result<int>(
+          decoder{ this }, std::make_shared<util::lifetime_guard>());
+        result_ = result;
+        future_ = spi::impl::future_of(std::move(result));
+    }
+
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
+    boost::shared_ptr<spi::impl::invocation_result> result_;
+    boost::future<int> future_;
+    bool fail_on_arrival_{ false };
+    std::atomic<int> arrived_{ 0 }, failed_{ 0 }, unread_{ 0 }, decoded_{ 0 };
+};
+
+TEST_F(arrival_observer_test, is_told_before_the_value_is_decoded)
+{
+    make_result();
+
+    ASSERT_TRUE(result_->is_needed_without_future());
+    ASSERT_TRUE(result_->set_value(response_, false));
+    ASSERT_EQ(1, arrived_);
+    ASSERT_EQ(0, decoded_);
+
+    ASSERT_EQ(7, future_.get());
+    result_.reset();
+    ASSERT_EQ(1, arrived_);
+    ASSERT_EQ(1, decoded_);
+    ASSERT_EQ(0, unread_);
+}
+
+TEST_F(arrival_observer_test, makes_the_future_fail_when_the_response_arrives)
+{
+    fail_on_arrival_ = true;
+    make_result();
+
+    ASSERT_TRUE(result_->set_value(response_, false));
+
+    ASSERT_TRUE(future_.has_exception());
+    ASSERT_THROW(future_.get(), std::logic_error);
+    ASSERT_EQ(0, decoded_);
+}
+
+TEST_F(arrival_observer_test, is_told_once_when_a_continuation_waits)
+{
+    for (bool fail : { false, true }) {
+        arrived_ = 0;
+        fail_on_arrival_ = fail;
+        make_result();
+        auto next = future_.then(boost::launch::sync,
+                                 [](boost::future<int> f) { return f.get(); });
+
+        ASSERT_FALSE(result_->set_value(response_, false));
+        ASSERT_TRUE(result_->set_value(response_, true));
+
+        ASSERT_EQ(1, arrived_);
+        if (fail) {
+            ASSERT_THROW(next.get(), std::logic_error);
+        } else {
+            ASSERT_EQ(7, next.get());
+        }
+    }
+}
+
+TEST_F(arrival_observer_test, converts_an_exception_once)
+{
+    make_result();
+    auto next = future_.then(boost::launch::sync,
+                             [](boost::future<int> f) { return f.get(); });
+    auto exception = boost::copy_exception(std::runtime_error("failed"));
+
+    ASSERT_FALSE(result_->set_exception(exception, false));
+    ASSERT_TRUE(result_->set_exception(exception, true));
+
+    ASSERT_EQ(1, failed_);
+    ASSERT_THROW(next.get(), std::logic_error);
+}
+
+TEST_F(arrival_observer_test, is_told_about_a_response_that_nobody_reads)
+{
+    make_result();
+    future_ = boost::future<int>();
+
+    ASSERT_TRUE(result_->set_value(response_, false));
+    ASSERT_EQ(0, unread_);
+    result_.reset();
+
+    ASSERT_EQ(1, arrived_);
+    ASSERT_EQ(1, unread_);
+    ASSERT_EQ(0, decoded_);
+}
+
+/**
  * Completes a handled result the way the client does, without a member.
  */
 class handled_invocation_result_test : public ::testing::Test

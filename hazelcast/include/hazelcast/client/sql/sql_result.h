@@ -98,6 +98,8 @@ public:
         bool has_next() const;
 
     private:
+        friend class sql_result;
+
         std::shared_ptr<std::atomic<bool>> in_progress_;
         std::shared_ptr<std::atomic<bool>> last_;
         std::shared_ptr<sql_row_metadata> row_metadata_;
@@ -166,6 +168,9 @@ public:
         friend class sql_result;
         page_iterator_sync(page_iterator&&, std::chrono::milliseconds timeout);
         page_iterator_sync() = default;
+
+        /// The current page, for a caller that does not keep it
+        const std::shared_ptr<sql_page>& page() const;
 
         struct non_copyables
         {
@@ -325,6 +330,11 @@ private:
     /** Whether the result is closed. When true, there is no need to send the
      * "cancel" request to the server. */
     std::atomic<bool> closed_;
+
+    /** Whether the last page arrived. The member closes the cursor when it
+     * sends it, so there is no need to send a request to close it. */
+    std::atomic<bool> last_page_received_;
+
     std::mutex mtx_;
 
     int32_t cursor_buffer_size_;
@@ -351,7 +361,8 @@ private:
                int32_t cursor_buffer_size);
 
 private:
-    boost::future<std::shared_ptr<sql_page>> fetch_page();
+    boost::future<std::shared_ptr<sql_page>> fetch_page(
+      const page_iterator& iterator);
 
     template<typename T>
     boost::optional<T> to_object(serialization::pimpl::data data)

@@ -37,10 +37,11 @@ public:
      * Used for SqlExecute messages.
      *
      * @param members list of all members
-     * @return the chosen member or none, if no data member is found
+     * @return the uuid of the chosen member or none, if no data member is found
      */
-    static boost::optional<member> member_of_same_larger_version_group(
-      const std::vector<member>& members);
+    static boost::optional<boost::uuids::uuid>
+    member_of_same_larger_version_group(
+      const std::vector<const member*>& members);
 };
 } // namespace impl
 } // namespace sql

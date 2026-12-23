@@ -130,7 +130,7 @@ public:
      * </ol>
      */
     std::shared_ptr<connection::Connection> connection_for_sql(
-      std::function<boost::optional<member>()>
+      std::function<boost::optional<boost::uuids::uuid>()>
         member_of_large_same_version_group,
       std::function<boost::optional<member>(boost::uuids::uuid)>
         get_cluster_member);

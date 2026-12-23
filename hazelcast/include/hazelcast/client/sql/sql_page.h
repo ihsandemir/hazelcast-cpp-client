@@ -28,6 +28,7 @@
 namespace hazelcast {
 namespace client {
 namespace protocol {
+class ClientMessage;
 namespace codec {
 namespace builtin {
 class sql_page_codec;
@@ -35,6 +36,7 @@ class sql_page_codec;
 } // namespace codec
 } // namespace protocol
 namespace sql {
+class sql_service;
 
 /**
  * A finite set of rows returned to the client.
@@ -166,6 +168,7 @@ public:
 
 private:
     friend class sql_result;
+    friend class sql_service;
     friend class protocol::codec::builtin::sql_page_codec;
 
     std::shared_ptr<page_data> page_data_;
@@ -186,12 +189,23 @@ private:
 
     void construct_rows();
 
+    /// Takes over the message from which the page was decoded, if the page
+    /// refers to it. No other values are to be read from the message.
+    void keep_message(protocol::ClientMessage& message);
+
     struct HAZELCAST_API page_data
     {
         std::vector<sql_column_type> column_types_;
+        /// Empty for a column of texts or of objects
         std::vector<column> columns_;
         std::shared_ptr<sql_row_metadata> row_metadata_;
         serialization::pimpl::SerializationService* serialization_service_;
+        /// The values of the columns of texts and of objects: where they are
+        /// in the message, none for null. A value is made when it is read.
+        /// Has no columns at all if the page has none of these types.
+        std::vector<std::vector<boost::optional<boost::span<const byte>>>>
+          raw_columns_;
+        std::shared_ptr<protocol::ClientMessage> message_;
 
         template<typename T>
         boost::optional<T> get_column_value(std::size_t column_index,
@@ -199,6 +213,17 @@ private:
         {
             assert(column_index < column_count());
             assert(row_index < row_count());
+
+            if (is_raw(column_index)) {
+                auto& bytes = raw_columns_[column_index][row_index];
+                if (!bytes) {
+                    return boost::none;
+                }
+                if (column_types_[column_index] == sql_column_type::object) {
+                    return serialization_service_->to_object<T>(*bytes);
+                }
+                return to_text<T>(*bytes, std::is_same<T, std::string>());
+            }
 
             auto& any_value = columns_[column_index][row_index];
             if (any_value.empty()) {
@@ -217,6 +242,32 @@ private:
 
         std::size_t column_count() const;
         std::size_t row_count() const;
+
+    private:
+        bool is_raw(std::size_t column_index) const
+        {
+            return !raw_columns_.empty() &&
+                   (column_types_[column_index] == sql_column_type::varchar ||
+                    column_types_[column_index] == sql_column_type::object);
+        }
+
+        template<typename T>
+        static boost::optional<T> to_text(boost::span<const byte> bytes,
+                                          std::true_type)
+        {
+            return boost::optional<T>(
+              boost::in_place_init,
+              reinterpret_cast<const char*>(bytes.data()),
+              bytes.size());
+        }
+
+        template<typename T>
+        static boost::optional<T> to_text(boost::span<const byte>,
+                                          std::false_type)
+        {
+            // As for a value of another type
+            boost::throw_exception(boost::bad_any_cast());
+        }
     };
 };
 

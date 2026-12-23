@@ -301,6 +301,16 @@ ClientMessage::fill_message_from(util::ByteBuffer& byte_buff,
           static_cast<size_t>(static_cast<int32_t>(f->frame_len));
         is_final =
           ClientMessage::is_flag_set(f->flags, ClientMessage::IS_FINAL_FLAG);
+        if (data_buffer_.size() > 2 &&
+            data_buffer_.back().capacity() - data_buffer_.back().size() <
+              frame_len) {
+            // A response with many values, each in a frame: with buffers that
+            // double it takes a few of them, not one per value or two. The
+            // second one may have the size of a single large value.
+            add_buffer((std::max)(frame_len,
+                                  (std::min)(2 * data_buffer_.back().capacity(),
+                                             LARGEST_SPARE_BUFFER)));
+        }
         auto actual_bytes_to_read = (std::min)(frame_len, remaining);
         append(read_ptr, actual_bytes_to_read, frame_len);
         byte_buff.safe_increment_position(actual_bytes_to_read);
@@ -946,9 +956,8 @@ custom_type_factory::create_sql_column_metadata(std::string name,
                                 true };
 }
 
-std::shared_ptr<sql::sql_page>
-sql_page_codec::decode(ClientMessage& msg,
-                       std::shared_ptr<sql::sql_row_metadata> row_metadata)
+bool
+sql_page_codec::decode_is_last(ClientMessage& msg)
 {
     // begin frame
     msg.skip_frame();
@@ -957,6 +966,14 @@ sql_page_codec::decode(ClientMessage& msg,
                          1)[ClientMessage::SIZE_OF_FRAME_LENGTH_AND_FLAGS] == 1;
 
     msg.skip_frame();
+    return last;
+}
+
+std::shared_ptr<sql::sql_page>
+sql_page_codec::decode(ClientMessage& msg,
+                       std::shared_ptr<sql::sql_row_metadata> row_metadata)
+{
+    bool last = decode_is_last(msg);
 
     auto column_type_ids = msg.get<std::vector<int32_t>>();
 
@@ -967,29 +984,55 @@ sql_page_codec::decode(ClientMessage& msg,
     auto number_of_columns = column_type_ids.size();
     std::vector<column> columns(number_of_columns);
     std::vector<sql_column_type> column_types(number_of_columns);
+    std::vector<std::vector<boost::optional<boost::span<const byte>>>>
+      raw_columns;
 
     for (std::size_t i = 0; i < number_of_columns; ++i) {
         auto column_type = static_cast<sql_column_type>(column_type_ids[i]);
         column_types[i] = column_type;
-        columns[i] = sql_page_codec::decode_column_values(msg, column_type);
+        if (column_type == sql_column_type::varchar ||
+            column_type == sql_column_type::object) {
+            raw_columns.resize(number_of_columns);
+            raw_columns[i] = decode_raw_values(msg);
+        } else {
+            columns[i] = decode_column_values(msg, column_type);
+        }
     }
 
     msg.fast_forward_to_end_frame();
 
     auto page = std::make_shared<sql::sql_page>(
       std::move(column_types), std::move(columns), last, row_metadata);
+    page->page_data_->raw_columns_ = std::move(raw_columns);
     // se have to construct the rows properly
     page->construct_rows();
     return page;
 }
+
+std::vector<boost::optional<boost::span<const byte>>>
+sql_page_codec::decode_raw_values(ClientMessage& msg)
+{
+    std::vector<boost::optional<boost::span<const byte>>> values;
+    // begin frame
+    msg.skip_frame();
+    while (!msg.next_frame_is_data_structure_end_frame()) {
+        if (msg.next_frame_is_null_frame()) {
+            msg.skip_frame();
+            values.emplace_back();
+        } else {
+            values.emplace_back(msg.get_frame_bytes());
+        }
+    }
+    // end frame
+    msg.skip_frame();
+    return values;
+}
+
 std::vector<boost::any>
 sql_page_codec::decode_column_values(ClientMessage& msg,
                                      sql::sql_column_type column_type)
 {
     switch (column_type) {
-        case sql::sql_column_type::varchar:
-            return to_vector_of_any(
-              msg.get<std::vector<boost::optional<std::string>>>());
         case sql::sql_column_type::boolean:
             return to_vector_of_any(
               builtin::list_cn_fixed_size_codec::decode<bool>(msg));
@@ -1032,10 +1075,6 @@ sql_page_codec::decode_column_values(ClientMessage& msg,
             auto size = msg.get<int32_t>();
             return std::vector<boost::any>(static_cast<size_t>(size));
         }
-        case sql::sql_column_type::object:
-            return to_vector_of_any(
-              msg.get<
-                std::vector<boost::optional<serialization::pimpl::data>>>());
         case sql::sql_column_type::json:
             return to_vector_of_any(
               msg.get<std::vector<boost::optional<hazelcast_json_value>>>());

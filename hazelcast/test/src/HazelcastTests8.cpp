@@ -2690,6 +2690,78 @@ TEST(ClientMessageTest, test_decode_sql_page)
               row2.get_object<std::string>(0));
     ASSERT_EQ(boost::make_optional<std::string>(""),
               row2.get_object<std::string>(1));
+    ASSERT_THROW(row1.get_object<int32_t>(0), boost::bad_any_cast);
+}
+
+TEST(ClientMessageTest, test_decode_sql_page_with_null)
+{
+    const unsigned char bytes[] = {
+        6,  0, 0, 0, 0, 16, 7, 0, 0, 0, 0, 0, 0,             // not the last
+        10, 0, 0, 0, 0, 0,  0, 0, 0, 0,                      // one varchar
+        6,  0, 0, 0, 0, 16, 9, 0, 0, 0, 0, 0, 'f', 'o', 'o', // list
+        6,  0, 0, 0, 0, 4,  6, 0, 0, 0, 0, 8,                // null, end
+        6,  0, 0, 0, 0, 8,                                   // end of page
+    };
+
+    protocol::ClientMessage msg;
+    std::memcpy(msg.wr_ptr(sizeof(bytes)), bytes, sizeof(bytes));
+    msg.wrap_for_read();
+
+    auto page = protocol::codec::builtin::sql_page_codec::decode(
+      msg,
+      std::make_shared<sql::sql_row_metadata>(
+        std::vector<sql::sql_column_metadata>{
+          { "foo", sql::sql_column_type::varchar, true } }));
+
+    EXPECT_FALSE(page->last());
+    ASSERT_EQ(2, page->row_count());
+    ASSERT_EQ(boost::make_optional<std::string>("foo"),
+              page->rows()[0].get_object<std::string>(0));
+    ASSERT_EQ(boost::none, page->rows()[1].get_object<std::string>(0));
+}
+
+TEST(ClientMessageTest, the_buffers_of_a_response_with_many_frames_double)
+{
+    const size_t frame_len = 600, frames = 100;
+    std::vector<char> bytes(frame_len * frames, 'x');
+    for (size_t i = 0; i < frames; ++i) {
+        protocol::ClientMessage::frame_header_type header{};
+        header.frame_len = static_cast<int32_t>(frame_len);
+        header.flags = i + 1 == frames ? protocol::ClientMessage::IS_FINAL_FLAG
+                                       : protocol::ClientMessage::DEFAULT_FLAGS;
+        std::memcpy(&bytes[i * frame_len], &header, sizeof(header));
+        bytes[i * frame_len + 10] = static_cast<char>(i);
+    }
+
+    // all at once, and in pieces which end in the middle of a frame
+    for (size_t piece : { bytes.size(), size_t(1000), size_t(77) }) {
+        protocol::ClientMessage msg;
+        bool is_final = false;
+        size_t remaining_in_frame = 0;
+        std::vector<char> pending;
+        for (size_t read = 0; read < bytes.size();) {
+            auto length = (std::min)(piece, bytes.size() - read);
+            pending.insert(pending.end(),
+                           bytes.begin() + read,
+                           bytes.begin() + read + length);
+            read += length;
+            util::ByteBuffer buffer(pending.data(), pending.size());
+            buffer.safe_increment_position(pending.size());
+            buffer.flip();
+            msg.fill_message_from(buffer, is_final, remaining_in_frame);
+            pending.erase(pending.begin(), pending.end() - buffer.remaining());
+        }
+
+        ASSERT_TRUE(is_final);
+        ASSERT_EQ(bytes.size(), msg.size());
+        ASSERT_LT(msg.get_buffer().size(), 12U);
+        msg.wrap_for_read();
+        for (size_t i = 0; i < frames; ++i) {
+            auto frame = msg.get_frame_bytes();
+            ASSERT_EQ(frame_len - 6, frame.size());
+            ASSERT_EQ(static_cast<hazelcast::byte>(i), frame[4]);
+        }
+    }
 }
 
 TEST(ClientMessageTest, test_decode_sql_error)
