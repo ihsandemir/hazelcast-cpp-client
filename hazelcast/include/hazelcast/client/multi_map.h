@@ -59,7 +59,8 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<V>> get(const K& key)
     {
-        return to_object_vector<V>(proxy::MultiMapImpl::get_data(to_data(key)));
+        auto key_data = to_data(key);
+        return invoke_and_get_object_vector<V>(get_request(key_data), key_data);
     }
 
     /**
@@ -87,8 +88,9 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<V>> remove(const K& key)
     {
-        return to_object_vector<V>(
-          proxy::MultiMapImpl::remove_data(to_data(key)));
+        auto key_data = to_data(key);
+        return invoke_and_get_object_vector<V>(remove_request(key_data),
+                                               key_data);
     }
 
     /**

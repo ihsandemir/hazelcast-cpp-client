@@ -64,7 +64,14 @@ public:
                                           const V& value,
                                           std::chrono::milliseconds ttl)
     {
-        return to_object<R>(put_data(to_data(key), to_data(value), ttl));
+        auto key_data = to_data(key);
+        auto value_data = to_data(value);
+        if (is_near_cached()) {
+            return to_object<R>(
+              put_data(std::move(key_data), std::move(value_data), ttl));
+        }
+        return invoke_and_get_object<R>(put_request(key_data, value_data, ttl),
+                                        key_data);
     }
 
     /**
@@ -272,7 +279,11 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> get(const K& key)
     {
-        return to_object<V>(get_data(to_data(key)));
+        auto key_data = to_data(key);
+        if (is_near_cached()) {
+            return to_object<V>(get_data(std::move(key_data)));
+        }
+        return invoke_and_get_object<V>(get_request(key_data), key_data);
     }
 
     /**
@@ -296,7 +307,11 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> remove(const K& key)
     {
-        return to_object<V>(remove_data(to_data(key)));
+        auto key_data = to_data(key);
+        if (is_near_cached()) {
+            return to_object<V>(remove_data(std::move(key_data)));
+        }
+        return invoke_and_get_object<V>(remove_request(key_data), key_data);
     }
 
 private:

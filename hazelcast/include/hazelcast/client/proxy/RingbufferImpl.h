@@ -185,14 +185,10 @@ protected:
         return invoke_and_get_future<int64_t>(request, partition_id_);
     }
 
-    boost::future<boost::optional<serialization::pimpl::data>> read_one_data(
-      int64_t sequence)
+    protocol::ClientMessage read_one_request(int64_t sequence)
     {
         check_sequence(sequence);
-        auto request =
-          protocol::codec::ringbuffer_readone_encode(get_name(), sequence);
-        return invoke_and_get_future<
-          boost::optional<serialization::pimpl::data>>(request, partition_id_);
+        return protocol::codec::ringbuffer_readone_encode(get_name(), sequence);
     }
 
     boost::future<int64_t> add_all_data(

@@ -90,6 +90,21 @@ protected:
       int partition_id,
       const boost::shared_ptr<spi::impl::invocation_result>& result);
 
+    /// The two below give the three routes one name, for invoke_and_decode
+    void invoke(protocol::ClientMessage& request,
+                int partition_id,
+                const boost::shared_ptr<spi::impl::invocation_result>& result)
+    {
+        invoke_on_partition(request, partition_id, result);
+    }
+
+    void invoke(protocol::ClientMessage& request,
+                const serialization::pimpl::data& key,
+                const boost::shared_ptr<spi::impl::invocation_result>& result)
+    {
+        invoke_on_key_owner(request, key, result);
+    }
+
     boost::future<protocol::ClientMessage> invoke_on_member(
       protocol::ClientMessage& request,
       boost::uuids::uuid uuid);
@@ -288,28 +303,36 @@ protected:
 
     template<typename K, typename V>
     inline boost::future<boost::optional<entry_view<K, V>>>
-    to_object_entry_view(
-      boost::future<boost::optional<map::data_entry_view>> data_future)
+    invoke_and_get_entry_view(protocol::ClientMessage request,
+                              const serialization::pimpl::data& key)
     {
-        return data_future.then(
-          boost::launch::sync,
-          [this](boost::future<boost::optional<map::data_entry_view>> f) {
-              auto dataView = f.get();
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        return invoke_and_decode<boost::optional<entry_view<K, V>>>(
+          [&serialization_service](protocol::ClientMessage& response) {
+              auto dataView =
+                response
+                  .get_first_optional_var_sized_field<map::data_entry_view>();
               if (!dataView) {
                   return boost::optional<entry_view<K, V>>();
               }
-              return boost::make_optional(
-                entry_view<K, V>(to_object<K>(dataView->get_key()).value(),
-                                 to_object<V>(dataView->get_value()).value(),
-                                 dataView->get_cost(),
-                                 dataView->get_creation_time(),
-                                 dataView->get_expiration_time(),
-                                 dataView->get_hits(),
-                                 dataView->get_last_access_time(),
-                                 dataView->get_last_stored_time(),
-                                 dataView->get_last_update_time(),
-                                 dataView->get_version()));
-          });
+              return boost::make_optional(entry_view<K, V>(
+                serialization_service.template to_object<K>(dataView->get_key())
+                  .value(),
+                serialization_service
+                  .template to_object<V>(dataView->get_value())
+                  .value(),
+                dataView->get_cost(),
+                dataView->get_creation_time(),
+                dataView->get_expiration_time(),
+                dataView->get_hits(),
+                dataView->get_last_access_time(),
+                dataView->get_last_stored_time(),
+                dataView->get_last_update_time(),
+                dataView->get_version()));
+          },
+          request,
+          key);
     }
 
     template<typename K, typename V>
@@ -388,13 +411,33 @@ protected:
 
 protected:
     /**
+     * Invokes the request and decodes the response with the decoder directly
+     * into the returned future. The request is routed by the target, a key or
+     * a partition id; without a target it goes to any member.
+     *
+     * The decoder may run after the proxy is destroyed, so it must not use the
+     * proxy. It does not run after the client is destroyed, so it may use what
+     * the client owns.
+     */
+    template<typename R, typename Decoder, typename... Target>
+    boost::future<R> invoke_and_decode(Decoder decoder,
+                                       protocol::ClientMessage& request,
+                                       const Target&... target)
+    {
+        auto result = spi::impl::make_decoded_result<R, Decoder>(
+          std::move(decoder), invocation_anchors_->guard_of_this_thread());
+        invoke(request, target..., result);
+        return spi::impl::future_of(std::move(result));
+    }
+
+    /**
      * Invokes the request whose response is a nullable serialized object, and
      * deserializes the response directly into the returned future.
      */
-    template<typename T>
+    template<typename T, typename... Target>
     boost::future<boost::optional<T>> invoke_and_get_object(
       protocol::ClientMessage request,
-      const serialization::pimpl::data& key)
+      const Target&... target)
     {
         // The decoder may run after the proxy is destroyed
         auto& serialization_service = serialization_service_;
@@ -404,11 +447,35 @@ protected:
               return value ? serialization_service.template to_object<T>(*value)
                            : boost::none;
           };
-        auto result =
-          spi::impl::make_decoded_result<boost::optional<T>, decltype(decoder)>(
-            std::move(decoder), invocation_anchors_->guard_of_this_thread());
-        invoke_on_key_owner(request, key, result);
-        return spi::impl::future_of(std::move(result));
+        return invoke_and_decode<boost::optional<T>>(
+          std::move(decoder), request, target...);
+    }
+
+    /**
+     * Like invoke_and_get_object, for a response which is a list of serialized
+     * objects, none of them null.
+     */
+    template<typename T, typename... Target>
+    boost::future<std::vector<T>> invoke_and_get_object_vector(
+      protocol::ClientMessage request,
+      const Target&... target)
+    {
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto decoder =
+          [&serialization_service](protocol::ClientMessage& response) {
+              auto datas = *response.get_first_var_sized_field<
+                std::vector<serialization::pimpl::data>>();
+              std::vector<T> result;
+              result.reserve(datas.size());
+              for (const auto& d : datas) {
+                  result.push_back(std::move(
+                    serialization_service.template to_object<T>(d).value()));
+              }
+              return result;
+          };
+        return invoke_and_decode<std::vector<T>>(
+          std::move(decoder), request, target...);
     }
 
     template<typename T>
@@ -552,11 +619,6 @@ private:
 template<>
 boost::future<boost::optional<serialization::pimpl::data>> HAZELCAST_API
 SerializingProxy::invoke_and_get_future(protocol::ClientMessage& request);
-
-template<>
-boost::future<boost::optional<map::data_entry_view>> HAZELCAST_API
-SerializingProxy::invoke_and_get_future(protocol::ClientMessage& request,
-                                        const serialization::pimpl::data& key);
 
 template<>
 boost::future<boost::optional<serialization::pimpl::data>> HAZELCAST_API

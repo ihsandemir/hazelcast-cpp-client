@@ -86,18 +86,43 @@ public:
     }
 
 protected:
+    /**
+     * @return true if get_data, put_data and remove_data do more than an
+     * invocation
+     */
+    bool is_near_cached() const { return near_cache_ != nullptr; }
+
+    protocol::ClientMessage put_request(
+      const serialization::pimpl::data& key_data,
+      const serialization::pimpl::data& value_data,
+      std::chrono::milliseconds ttl)
+    {
+        return protocol::codec::replicatedmap_put_encode(
+          name_,
+          key_data,
+          value_data,
+          std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
+    }
+
+    protocol::ClientMessage remove_request(
+      const serialization::pimpl::data& key_data)
+    {
+        return protocol::codec::replicatedmap_remove_encode(name_, key_data);
+    }
+
+    protocol::ClientMessage get_request(
+      const serialization::pimpl::data& key_data)
+    {
+        return protocol::codec::replicatedmap_get_encode(get_name(), key_data);
+    }
+
     boost::future<boost::optional<serialization::pimpl::data>> put_data(
       serialization::pimpl::data&& key_data,
       serialization::pimpl::data&& value_data,
       std::chrono::milliseconds ttl)
     {
         try {
-            auto request = protocol::codec::replicatedmap_put_encode(
-              name_,
-              key_data,
-              value_data,
-              std::chrono::duration_cast<std::chrono::milliseconds>(ttl)
-                .count());
+            auto request = put_request(key_data, value_data, ttl);
             auto result = invoke_and_get_future<
               boost::optional<serialization::pimpl::data>>(request, key_data);
 
@@ -116,8 +141,7 @@ protected:
         std::shared_ptr<serialization::pimpl::data> sharedKey(
           new serialization::pimpl::data(std::move(key_data)));
         try {
-            auto request =
-              protocol::codec::replicatedmap_remove_encode(name_, *sharedKey);
+            auto request = remove_request(*sharedKey);
             auto result = invoke_and_get_future<
               boost::optional<serialization::pimpl::data>>(request, *sharedKey);
 
@@ -235,8 +259,7 @@ protected:
         if (cachedValue) {
             return boost::make_ready_future(boost::make_optional(*cachedValue));
         }
-        auto request =
-          protocol::codec::replicatedmap_get_encode(get_name(), *sharedKey);
+        auto request = get_request(*sharedKey);
         return invoke_and_get_future<
                  boost::optional<serialization::pimpl::data>>(request, key)
           .then(

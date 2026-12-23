@@ -114,7 +114,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> take()
     {
-        return to_object<E>(proxy::IQueueImpl::take_data());
+        return invoke_and_get_object<E>(take_request(), partition_id_);
     }
 
     /**
@@ -126,7 +126,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> poll(std::chrono::milliseconds timeout)
     {
-        return to_object<E>(proxy::IQueueImpl::poll_data(timeout));
+        return invoke_and_get_object<E>(poll_request(timeout), partition_id_);
     }
 
     /**
@@ -199,7 +199,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> peek()
     {
-        return to_object<E>(proxy::IQueueImpl::peek_data());
+        return invoke_and_get_object<E>(peek_request(), partition_id_);
     }
 
     /**

@@ -208,7 +208,7 @@ protected:
       serialization::pimpl::data&& key,
       int32_t listener_flags);
 
-    boost::future<boost::optional<map::data_entry_view>> get_entry_view_data(
+    protocol::ClientMessage get_entry_view_request(
       const serialization::pimpl::data& key);
 
     boost::future<bool> evict(const serialization::pimpl::data& key);
@@ -253,13 +253,17 @@ protected:
       int partition_id,
       const EntryVector& entries);
 
+    protocol::ClientMessage execute_on_key_request(
+      const serialization::pimpl::data& key,
+      const serialization::pimpl::data& processor);
+
     boost::future<boost::optional<serialization::pimpl::data>>
     execute_on_key_data(const serialization::pimpl::data& key,
                         const serialization::pimpl::data& processor);
 
-    boost::future<boost::optional<serialization::pimpl::data>>
-    submit_to_key_data(const serialization::pimpl::data& key,
-                       const serialization::pimpl::data& processor);
+    protocol::ClientMessage submit_to_key_request(
+      const serialization::pimpl::data& key,
+      const serialization::pimpl::data& processor);
 
     boost::future<EntryVector> execute_on_keys_data(
       const std::vector<serialization::pimpl::data>& keys,

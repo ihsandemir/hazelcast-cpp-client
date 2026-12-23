@@ -186,7 +186,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> get(int32_t index)
     {
-        return to_object<E>(proxy::IListImpl::get_data(index));
+        return invoke_and_get_object<E>(get_request(index), partition_id_);
     }
 
     /**
@@ -203,8 +203,8 @@ public:
     template<typename E, typename R = E>
     boost::future<boost::optional<R>> set(int32_t index, const E& element)
     {
-        return to_object<R>(
-          proxy::IListImpl::set_data(index, to_data(element)));
+        return invoke_and_get_object<R>(set_request(index, to_data(element)),
+                                        partition_id_);
     }
 
     /**
@@ -233,7 +233,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> remove(int32_t index)
     {
-        return to_object<E>(proxy::IListImpl::remove_data(index));
+        return invoke_and_get_object<E>(remove_request(index), partition_id_);
     }
 
     /**

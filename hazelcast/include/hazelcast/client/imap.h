@@ -654,8 +654,9 @@ public:
     boost::future<boost::optional<entry_view<K, V>>> get_entry_view(
       const K& key)
     {
-        auto f = proxy::IMapImpl::get_entry_view_data(to_data(key));
-        return to_object_entry_view<K, V>(std::move(f));
+        auto key_data = to_data(key);
+        return invoke_and_get_entry_view<K, V>(get_entry_view_request(key_data),
+                                               key_data);
     }
 
     /**
@@ -964,8 +965,15 @@ public:
       const K& key,
       const EntryProcessor& entry_processor)
     {
-        return to_object<ResultType>(
-          execute_on_key_internal(to_data(key), to_data(entry_processor)));
+        auto key_data = to_data(key);
+        auto processor_data = to_data(entry_processor);
+        if (is_near_cached()) {
+            return to_object<ResultType>(
+              execute_on_key_internal(key_data, processor_data));
+        }
+        return invoke_and_get_object<ResultType>(
+          execute_on_key_request(key_data, processor_data),
+          get_partition_id(key_data));
     }
 
     /**
@@ -982,8 +990,10 @@ public:
       const K& key,
       const EntryProcessor& entry_processor)
     {
-        return to_object<ResultType>(
-          submit_to_key_internal(to_data(key), to_data(entry_processor)));
+        auto key_data = to_data(key);
+        return invoke_and_get_object<ResultType>(
+          submit_to_key_request(key_data, to_data(entry_processor)),
+          get_partition_id(key_data));
     }
 
     /**
@@ -1280,13 +1290,6 @@ protected:
                             const serialization::pimpl::data& processor)
     {
         return proxy::IMapImpl::execute_on_key_data(key_data, processor);
-    }
-
-    boost::future<boost::optional<serialization::pimpl::data>>
-    submit_to_key_internal(const serialization::pimpl::data& key_data,
-                           const serialization::pimpl::data& processor)
-    {
-        return submit_to_key_data(key_data, processor);
     }
 
     template<typename K, typename EntryProcessor>

@@ -132,7 +132,8 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> read_one(int64_t sequence)
     {
-        return to_object<E>(read_one_data(sequence));
+        return invoke_and_get_object<E>(read_one_request(sequence),
+                                        partition_id_);
     }
 
     /**
