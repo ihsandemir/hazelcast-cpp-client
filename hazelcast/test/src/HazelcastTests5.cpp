@@ -5173,12 +5173,20 @@ TEST_P(map_response_processing_test, sequential_use_is_not_detected)
 
 TEST_P(map_response_processing_test, concurrent_use_is_detected)
 {
+    // Looked at while the threads make their calls: the detection lasts for a
+    // time after the last two calls that met, and on a slow run the responses
+    // take longer than that to arrive.
+    auto& concurrency = detection();
+    std::atomic<bool> detected{ false };
     std::vector<std::thread> threads;
     for (int t = 0; t < 8; ++t) {
-        threads.emplace_back([this]() {
+        threads.emplace_back([this, &concurrency, &detected]() {
             std::vector<boost::future<boost::optional<std::string>>> futures;
             for (int i = 0; i < 500; ++i) {
                 futures.push_back(map_->get<int, std::string>(1));
+                if (concurrency.is_detected()) {
+                    detected = true;
+                }
             }
             for (auto& f : futures) {
                 f.get();
@@ -5188,7 +5196,7 @@ TEST_P(map_response_processing_test, concurrent_use_is_detected)
     for (auto& t : threads) {
         t.join();
     }
-    ASSERT_TRUE(detection().is_detected());
+    ASSERT_TRUE(detected);
 }
 
 // The caller allocated the invocation, so the caller should free it: freeing
