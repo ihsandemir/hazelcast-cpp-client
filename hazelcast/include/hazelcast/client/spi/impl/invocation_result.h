@@ -129,6 +129,22 @@ public:
 
 protected:
     /**
+     * set_value_deferred, but it constructs the value in the state. With Boost
+     * 1.91 and later the assignment of an empty optional leaves the state
+     * without a value.
+     */
+    template<typename Value>
+    void emplace_deferred(Value&& value)
+    {
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        if (this->has_value(lock)) {
+            boost::throw_exception(boost::promise_already_satisfied());
+        }
+        this->result.emplace(std::forward<Value>(value));
+        this->is_constructed = true;
+    }
+
+    /**
      * Called with the mutex held, right before the outcome is made available.
      * @return whether wake_sleeping_readers has to be called after the mutex
      * is released
@@ -411,7 +427,7 @@ private:
 
     void store(protocol::ClientMessage& message, std::false_type)
     {
-        this->result = decoder_(message);
+        this->result.emplace(decoder_(message));
     }
 
     /// A response without a value
@@ -462,7 +478,7 @@ private:
 
     void set_decoded(protocol::ClientMessage& response, std::false_type)
     {
-        this->set_value_deferred(decoder_(response));
+        this->emplace_deferred(decoder_(response));
     }
 
     void set_decoded(protocol::ClientMessage& response, std::true_type)
@@ -583,7 +599,7 @@ private:
     template<typename Handler, typename Outcome>
     void store(Handler& handler, Outcome& outcome, std::false_type)
     {
-        this->set_value_deferred(handler(outcome));
+        this->emplace_deferred(handler(outcome));
     }
 
     template<typename Handler, typename Outcome>
@@ -638,7 +654,7 @@ class direct_state final : public invocation_state<T>
 public:
     bool set_value(const T& value, bool may_block)
     {
-        this->set_value_deferred(value);
+        this->emplace_deferred(value);
         boost::unique_lock<boost::mutex> lock(this->mutex);
         return this->finish(lock, may_block);
     }
@@ -664,7 +680,7 @@ public:
     /// For a state which no future refers to yet: takes no lock
     void make_ready(T&& value)
     {
-        this->result = std::move(value);
+        this->result.emplace(std::move(value));
         this->is_constructed = true;
         this->done = true;
     }

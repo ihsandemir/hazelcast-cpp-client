@@ -157,8 +157,8 @@ protected:
             if (marked) {
                 // The client may drop its proxies before the call completes
                 auto self = this->shared_from_this();
-                return future.then(
-                  boost::launch::sync,
+                return then_optional(
+                  std::move(future),
                   [self, key](
                     boost::future<boost::optional<serialization::pimpl::data>>
                       f) {

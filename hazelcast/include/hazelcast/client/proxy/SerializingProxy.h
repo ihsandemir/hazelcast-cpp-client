@@ -19,6 +19,7 @@
 
 #include <unordered_map>
 #include <boost/thread/future.hpp>
+#include <boost/version.hpp>
 
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/client/protocol/ClientMessage.h"
@@ -293,8 +294,8 @@ protected:
     inline boost::future<boost::optional<T>> to_object(
       boost::future<boost::optional<serialization::pimpl::data>> f)
     {
-        return f.then(
-          boost::launch::sync,
+        return then_optional(
+          std::move(f),
           [this](boost::future<boost::optional<serialization::pimpl::data>> f) {
               return to_object<T>(f.get().get_ptr());
           });
@@ -304,18 +305,18 @@ protected:
     boost::future<boost::optional<T>> to_object(
       boost::future<serialization::pimpl::data> f)
     {
-        return f.then(boost::launch::sync,
-                      [this](boost::future<serialization::pimpl::data> f) {
-                          return to_object<T>(f.get());
-                      });
+        return then_optional(
+          std::move(f), [this](boost::future<serialization::pimpl::data> f) {
+              return to_object<T>(f.get());
+          });
     }
 
     template<typename T>
     boost::future<boost::optional<T>> to_object(
       boost::future<std::unique_ptr<serialization::pimpl::data>> f)
     {
-        return f.then(
-          boost::launch::sync,
+        return then_optional(
+          std::move(f),
           [this](boost::future<std::unique_ptr<serialization::pimpl::data>> f) {
               return to_object<T>(f.get());
           });
@@ -411,6 +412,37 @@ protected:
     }
 
 protected:
+    /**
+     * f.then(boost::launch::sync, func) for a func that returns an optional.
+     *
+     * Since Boost 1.91 a future that is completed with an empty optional by
+     * then(), make_ready_future() or promise::set_value() is ready but has no
+     * value: these assign the optional to an optional of it, which now leaves
+     * the outer one empty. Its get() fails an assertion, or is undefined
+     * without assertions. promise::emplace() does not assign.
+     */
+    template<typename T, typename F>
+    static auto then_optional(boost::future<T> f, F func)
+      -> boost::future<decltype(func(std::move(f)))>
+    {
+#if BOOST_VERSION < 109100
+        return f.then(boost::launch::sync, std::move(func));
+#else
+        boost::promise<decltype(func(std::move(f)))> promise;
+        auto result = promise.get_future();
+        f.then(boost::launch::sync,
+               [func = std::move(func),
+                promise = std::move(promise)](boost::future<T> f) mutable {
+                   try {
+                       promise.emplace(func(std::move(f)));
+                   } catch (...) {
+                       promise.set_exception(boost::current_exception());
+                   }
+               });
+        return result;
+#endif
+    }
+
     /**
      * Invokes the request and decodes the response with the decoder directly
      * into the returned future. The request is routed by the target, a key or
@@ -557,11 +589,11 @@ protected:
     static boost::future<boost::optional<T>> decode_optional_var_sized(
       boost::future<protocol::ClientMessage> f)
     {
-        return f.then(boost::launch::sync,
-                      [](boost::future<protocol::ClientMessage> f) {
-                          auto msg = f.get();
-                          return msg.get_first_optional_var_sized_field<T>();
-                      });
+        return then_optional(
+          std::move(f), [](boost::future<protocol::ClientMessage> f) {
+              auto msg = f.get();
+              return msg.get_first_optional_var_sized_field<T>();
+          });
     }
 
     template<typename T>
