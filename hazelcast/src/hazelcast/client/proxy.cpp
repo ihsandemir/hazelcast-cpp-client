@@ -1749,11 +1749,34 @@ IMapImpl::get_data(const serialization::pimpl::data& key)
       request, key);
 }
 
+protocol::ClientMessage
+IMapImpl::remove_request(const serialization::pimpl::data& key)
+{
+    return protocol::codec::map_remove_encode(
+      get_name(), key, util::get_current_thread_id());
+}
+
+protocol::ClientMessage
+IMapImpl::put_if_absent_request(const serialization::pimpl::data& key,
+                                const serialization::pimpl::data& value,
+                                std::chrono::milliseconds ttl)
+{
+    return protocol::codec::map_putifabsent_encode(
+      get_name(), key, value, util::get_current_thread_id(), ttl.count());
+}
+
+protocol::ClientMessage
+IMapImpl::replace_request(const serialization::pimpl::data& key,
+                          const serialization::pimpl::data& value)
+{
+    return protocol::codec::map_replace_encode(
+      get_name(), key, value, util::get_current_thread_id());
+}
+
 boost::future<boost::optional<serialization::pimpl::data>>
 IMapImpl::remove_data(const serialization::pimpl::data& key)
 {
-    auto request = protocol::codec::map_remove_encode(
-      get_name(), key, util::get_current_thread_id());
+    auto request = remove_request(key);
     return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
       request, key);
 }
@@ -1775,12 +1798,12 @@ IMapImpl::remove_all(const serialization::pimpl::data& predicate_data)
     return invoke(request);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::delete_entry(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_delete_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<protocol::ClientMessage>
@@ -1828,7 +1851,7 @@ IMapImpl::put_data(const serialization::pimpl::data& key,
       request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::put_transient(const serialization::pimpl::data& key,
                         const serialization::pimpl::data& value,
                         std::chrono::milliseconds ttl)
@@ -1839,7 +1862,7 @@ IMapImpl::put_transient(const serialization::pimpl::data& key,
       value,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<boost::optional<serialization::pimpl::data>>
@@ -1847,12 +1870,7 @@ IMapImpl::put_if_absent_data(const serialization::pimpl::data& key,
                              const serialization::pimpl::data& value,
                              std::chrono::milliseconds ttl)
 {
-    auto request = protocol::codec::map_putifabsent_encode(
-      get_name(),
-      key,
-      value,
-      util::get_current_thread_id(),
-      std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
+    auto request = put_if_absent_request(key, value, ttl);
     return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
       request, key);
 }
@@ -1872,9 +1890,7 @@ boost::future<boost::optional<serialization::pimpl::data>>
 IMapImpl::replace_data(const serialization::pimpl::data& key,
                        const serialization::pimpl::data& value)
 {
-    auto request = protocol::codec::map_replace_encode(
-      get_name(), key, value, util::get_current_thread_id());
-
+    auto request = replace_request(key, value);
     return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
       request, key);
 }

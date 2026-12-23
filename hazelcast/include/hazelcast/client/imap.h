@@ -152,7 +152,11 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> remove(const K& key)
     {
-        return to_object<V>(remove_internal(to_data(key)));
+        auto key_data = to_data(key);
+        if (is_near_cached()) {
+            return to_object<V>(remove_internal(key_data));
+        }
+        return invoke_and_get_object<V>(remove_request(key_data), key_data);
     }
 
     /**
@@ -193,7 +197,7 @@ public:
     template<typename K>
     boost::future<void> delete_entry(const K& key)
     {
-        return to_void_future(delete_internal(to_data(key)));
+        return delete_internal(to_data(key));
     }
 
     /**
@@ -247,8 +251,7 @@ public:
                                       const V& value,
                                       std::chrono::milliseconds ttl)
     {
-        return to_void_future(
-          try_put_transient_internal(to_data(key), to_data(value), ttl));
+        return try_put_transient_internal(to_data(key), to_data(value), ttl);
     }
 
     /**
@@ -282,8 +285,14 @@ public:
     boost::future<boost::optional<V>>
     put_if_absent(const K& key, const V& value, std::chrono::milliseconds ttl)
     {
-        return to_object<R>(
-          put_if_absent_internal(to_data(key), to_data(value), ttl));
+        auto key_data = to_data(key);
+        auto value_data = to_data(value);
+        if (is_near_cached()) {
+            return to_object<R>(
+              put_if_absent_internal(key_data, value_data, ttl));
+        }
+        return invoke_and_get_object<R>(
+          put_if_absent_request(key_data, value_data, ttl), key_data);
     }
 
     /**
@@ -312,7 +321,13 @@ public:
     template<typename K, typename V, typename R = V>
     boost::future<boost::optional<R>> replace(const K& key, const V& value)
     {
-        return to_object<R>(replace_internal(to_data(key), to_data(value)));
+        auto key_data = to_data(key);
+        auto value_data = to_data(value);
+        if (is_near_cached()) {
+            return to_object<R>(replace_internal(key_data, value_data));
+        }
+        return invoke_and_get_object<R>(replace_request(key_data, value_data),
+                                        key_data);
     }
 
     /**
@@ -1179,7 +1194,7 @@ protected:
         return proxy::IMapImpl::remove_all(predicate_data);
     }
 
-    virtual boost::future<protocol::ClientMessage> delete_internal(
+    virtual boost::future<void> delete_internal(
       const serialization::pimpl::data& key_data)
     {
         return proxy::IMapImpl::delete_entry(key_data);
@@ -1208,7 +1223,7 @@ protected:
         return proxy::IMapImpl::put_data(key_data, value_data, ttl);
     }
 
-    virtual boost::future<protocol::ClientMessage> try_put_transient_internal(
+    virtual boost::future<void> try_put_transient_internal(
       const serialization::pimpl::data& key_data,
       const serialization::pimpl::data& value_data,
       std::chrono::milliseconds ttl)

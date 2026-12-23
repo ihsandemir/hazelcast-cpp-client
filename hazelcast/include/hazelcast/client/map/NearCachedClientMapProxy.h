@@ -214,7 +214,7 @@ protected:
         }
     }
 
-    boost::future<protocol::ClientMessage> delete_internal(
+    boost::future<void> delete_internal(
       const serialization::pimpl::data& key) override
     {
         try {
@@ -272,7 +272,7 @@ protected:
         }
     }
 
-    boost::future<protocol::ClientMessage> try_put_transient_internal(
+    boost::future<void> try_put_transient_internal(
       const serialization::pimpl::data& key_data,
       const serialization::pimpl::data& value_data,
       std::chrono::milliseconds ttl) override

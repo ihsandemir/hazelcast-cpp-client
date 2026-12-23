@@ -111,6 +111,18 @@ protected:
                                         const serialization::pimpl::data& value,
                                         std::chrono::milliseconds ttl);
 
+    protocol::ClientMessage remove_request(
+      const serialization::pimpl::data& key);
+
+    protocol::ClientMessage put_if_absent_request(
+      const serialization::pimpl::data& key,
+      const serialization::pimpl::data& value,
+      std::chrono::milliseconds ttl);
+
+    protocol::ClientMessage replace_request(
+      const serialization::pimpl::data& key,
+      const serialization::pimpl::data& value);
+
     boost::future<boost::optional<serialization::pimpl::data>> get_data(
       const serialization::pimpl::data& key);
 
@@ -123,8 +135,7 @@ protected:
     boost::future<protocol::ClientMessage> remove_all(
       const serialization::pimpl::data& predicate_data);
 
-    boost::future<protocol::ClientMessage> delete_entry(
-      const serialization::pimpl::data& key);
+    boost::future<void> delete_entry(const serialization::pimpl::data& key);
 
     boost::future<bool> try_remove(const serialization::pimpl::data& key,
                                    std::chrono::milliseconds timeout);
@@ -138,10 +149,9 @@ protected:
       const serialization::pimpl::data& value,
       std::chrono::milliseconds ttl);
 
-    boost::future<protocol::ClientMessage> put_transient(
-      const serialization::pimpl::data& key,
-      const serialization::pimpl::data& value,
-      std::chrono::milliseconds ttl);
+    boost::future<void> put_transient(const serialization::pimpl::data& key,
+                                      const serialization::pimpl::data& value,
+                                      std::chrono::milliseconds ttl);
 
     boost::future<boost::optional<serialization::pimpl::data>>
     put_if_absent_data(const serialization::pimpl::data& key,
