@@ -231,7 +231,7 @@ boost::future<void>
 MultiMapImpl::clear()
 {
     auto request = protocol::codec::multimap_clear_encode(get_name());
-    return to_void_future(invoke(request));
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<int>
@@ -286,7 +286,7 @@ MultiMapImpl::lock(const serialization::pimpl::data& key,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(lease_time).count(),
       lock_reference_id_generator_->get_next_reference_id());
-    return to_void_future(invoke_on_partition(request, get_partition_id(key)));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<bool>
@@ -339,7 +339,7 @@ MultiMapImpl::unlock(const serialization::pimpl::data& key)
       key,
       util::get_current_thread_id(),
       lock_reference_id_generator_->get_next_reference_id());
-    return to_void_future(invoke_on_partition(request, get_partition_id(key)));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<void>
@@ -347,7 +347,7 @@ MultiMapImpl::force_unlock(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::multimap_forceunlock_encode(
       get_name(), key, lock_reference_id_generator_->get_next_reference_id());
-    return to_void_future(invoke_on_partition(request, get_partition_id(key)));
+    return invoke_and_get_future<void>(request, key);
 }
 
 std::shared_ptr<spi::impl::ListenerMessageCodec>
@@ -921,7 +921,7 @@ boost::future<void>
 IListImpl::clear()
 {
     auto request = protocol::codec::list_clear_encode(get_name());
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 boost::future<boost::optional<serialization::pimpl::data>>
@@ -945,7 +945,7 @@ IListImpl::add(int index, const serialization::pimpl::data& element)
 {
     auto request =
       protocol::codec::list_addwithindex_encode(get_name(), index, element);
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 boost::future<boost::optional<serialization::pimpl::data>>
@@ -1344,7 +1344,7 @@ boost::future<void>
 IQueueImpl::put(const serialization::pimpl::data& element)
 {
     auto request = protocol::codec::queue_put_encode(get_name(), element);
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 boost::future<boost::optional<serialization::pimpl::data>>
@@ -1473,7 +1473,7 @@ boost::future<void>
 IQueueImpl::clear()
 {
     auto request = protocol::codec::queue_clear_encode(get_name());
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 std::shared_ptr<spi::impl::ListenerMessageCodec>
@@ -1909,13 +1909,13 @@ IMapImpl::set(const serialization::pimpl::data& key,
     return invoke_and_get_future<void>(request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::lock(const serialization::pimpl::data& key)
 {
     return lock(key, std::chrono::milliseconds(-1));
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::lock(const serialization::pimpl::data& key,
                std::chrono::milliseconds lease_time)
 {
@@ -1925,7 +1925,7 @@ IMapImpl::lock(const serialization::pimpl::data& key,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(lease_time).count(),
       lock_reference_id_generator_->get_next_reference_id());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<bool>
@@ -1958,7 +1958,7 @@ IMapImpl::try_lock(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::unlock(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_unlock_encode(
@@ -1966,15 +1966,15 @@ IMapImpl::unlock(const serialization::pimpl::data& key)
       key,
       util::get_current_thread_id(),
       lock_reference_id_generator_->get_next_reference_id());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_and_get_future<void>(request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::force_unlock(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_forceunlock_encode(
       get_name(), key, lock_reference_id_generator_->get_next_reference_id());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<std::string>
@@ -2514,7 +2514,7 @@ boost::future<void>
 ISetImpl::clear()
 {
     auto request = protocol::codec::set_clear_encode(get_name());
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 std::shared_ptr<spi::impl::ListenerMessageCodec>
@@ -2557,7 +2557,7 @@ boost::future<void>
 ITopicImpl::publish(const serialization::pimpl::data& data)
 {
     auto request = protocol::codec::topic_publish_encode(get_name(), data);
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 boost::future<boost::uuids::uuid>

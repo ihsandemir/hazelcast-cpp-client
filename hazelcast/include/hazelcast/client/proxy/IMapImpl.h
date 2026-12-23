@@ -170,12 +170,10 @@ protected:
                             const serialization::pimpl::data& value,
                             std::chrono::milliseconds ttl);
 
-    boost::future<protocol::ClientMessage> lock(
-      const serialization::pimpl::data& key);
+    boost::future<void> lock(const serialization::pimpl::data& key);
 
-    boost::future<protocol::ClientMessage> lock(
-      const serialization::pimpl::data& key,
-      std::chrono::milliseconds lease_time);
+    boost::future<void> lock(const serialization::pimpl::data& key,
+                             std::chrono::milliseconds lease_time);
 
     boost::future<bool> is_locked(const serialization::pimpl::data& key);
 
@@ -186,11 +184,9 @@ protected:
                                  std::chrono::milliseconds timeout,
                                  std::chrono::milliseconds lease_time);
 
-    boost::future<protocol::ClientMessage> unlock(
-      const serialization::pimpl::data& key);
+    boost::future<void> unlock(const serialization::pimpl::data& key);
 
-    boost::future<protocol::ClientMessage> force_unlock(
-      const serialization::pimpl::data& key);
+    boost::future<void> force_unlock(const serialization::pimpl::data& key);
 
     boost::future<std::string> add_interceptor(
       const serialization::pimpl::data& interceptor);
