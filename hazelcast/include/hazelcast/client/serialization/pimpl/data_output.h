@@ -38,7 +38,12 @@ class HAZELCAST_API data_output
 public:
     static constexpr const size_t DEFAULT_SIZE = 256;
 
-    data_output(boost::endian::order byte_order, bool dont_write = false);
+    /**
+     * @param initial_capacity the bytes to reserve; more are taken as needed
+     */
+    data_output(boost::endian::order byte_order,
+                bool dont_write = false,
+                size_t initial_capacity = DEFAULT_SIZE);
 
     /**
      *

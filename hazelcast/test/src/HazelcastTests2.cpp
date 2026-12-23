@@ -1377,6 +1377,32 @@ TEST_F(ClientSerializationTest, reads_an_object_from_bytes_it_does_not_own)
     EXPECT_FALSE(service.to_object<TestNamedPortable>(bytes()));
 }
 
+TEST_F(ClientSerializationTest,
+       a_small_object_does_not_keep_the_room_of_a_large_one_before_it)
+{
+    serialization_config serializationConfig;
+    serialization::pimpl::SerializationService serializationService(
+      serializationConfig, get_schema_service());
+
+    // The buffer of an object starts with the size which the object of its
+    // type took that this thread serialized before
+    const std::string large(60000, 'x');
+    auto large_data = serializationService.to_data<std::string>(&large);
+    ASSERT_EQ(large, *serializationService.to_object<std::string>(large_data));
+
+    const std::string small("small");
+    auto small_data = serializationService.to_data<std::string>(&small);
+    ASSERT_EQ(small, *serializationService.to_object<std::string>(small_data));
+    ASSERT_LT(small_data.to_byte_array().capacity(), 1024U);
+
+    auto large_again = serializationService.to_data<std::string>(large);
+    ASSERT_EQ(large, *serializationService.to_object<std::string>(large_again));
+
+    auto small_again = serializationService.to_data<std::string>(small);
+    ASSERT_EQ(small, *serializationService.to_object<std::string>(small_again));
+    ASSERT_LT(small_again.to_byte_array().capacity(), 1024U);
+}
+
 TEST_F(ClientSerializationTest, testBasicFunctionality)
 {
     serialization_config serializationConfig;

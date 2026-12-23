@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <type_traits>
+#include <algorithm>
 
 #include <boost/any.hpp>
 #include <boost/optional.hpp>
@@ -871,7 +872,8 @@ public:
       pimpl::PortableSerializer* portable_ser = nullptr,
       pimpl::compact_stream_serializer* compact_ser = nullptr,
       std::shared_ptr<serialization::global_serializer> global_serializer =
-        nullptr);
+        nullptr,
+      size_t initial_capacity = pimpl::data_output::DEFAULT_SIZE);
 
     template<typename T>
     void write_object(const T* object);
@@ -1854,36 +1856,36 @@ public:
     template<typename T>
     inline data to_data(const T* object)
     {
-        object_data_output output(
-          serialization_config_.get_byte_order(),
-          false,
-          &portable_serializer_,
-          &compact_serializer_,
-          serialization_config_.get_global_serializer());
+        object_data_output output(serialization_config_.get_byte_order(),
+                                  false,
+                                  &portable_serializer_,
+                                  &compact_serializer_,
+                                  serialization_config_.get_global_serializer(),
+                                  start_size<T>());
 
         write_hash<T>(object, output);
 
         output.write_object<T>(object);
 
-        return { std::move(output).to_byte_array(),
+        return { bytes_of<T>(output),
                  std::move(output.schemas_will_be_replicated_) };
     }
 
     template<typename T>
     inline data to_data(const T& object)
     {
-        object_data_output output(
-          serialization_config_.get_byte_order(),
-          false,
-          &portable_serializer_,
-          &compact_serializer_,
-          serialization_config_.get_global_serializer());
+        object_data_output output(serialization_config_.get_byte_order(),
+                                  false,
+                                  &portable_serializer_,
+                                  &compact_serializer_,
+                                  serialization_config_.get_global_serializer(),
+                                  start_size<T>());
 
         write_hash<T>(&object, output);
 
         output.write_object<T>(object);
 
-        return { std::move(output).to_byte_array(),
+        return { bytes_of<T>(output),
                  std::move(output.schemas_will_be_replicated_) };
     }
 
@@ -2006,6 +2008,51 @@ public:
     object_data_output new_output_stream();
 
 private:
+    /**
+     * The size which the last object of type T took that this thread made
+     * data of, and at least the default. The buffer of the next one starts
+     * with this size: an object larger than the default would grow its buffer
+     * several times, with an allocation and a copy each time. A number never
+     * needs more than the default.
+     */
+    template<typename T>
+    static size_t& last_size()
+    {
+        static thread_local size_t size = default_size();
+        return size;
+    }
+
+    template<typename T>
+    static size_t start_size()
+    {
+        return std::is_arithmetic<T>::value ? default_size() : last_size<T>();
+    }
+
+    // By value: the constant is not defined outside its class, so nothing
+    // here may refer to it
+    static size_t default_size() { return pimpl::data_output::DEFAULT_SIZE; }
+
+    /// @return the bytes written to the output; remembers their number
+    template<typename T>
+    static std::vector<byte> bytes_of(object_data_output& output)
+    {
+        auto bytes = std::move(output).to_byte_array();
+        if (std::is_arithmetic<T>::value) {
+            return bytes;
+        }
+        // An object which is larger than this starts with this size
+        const size_t largest_start = 64 * 1024;
+        last_size<T>() =
+          (std::min)((std::max)(bytes.size(), default_size()), largest_start);
+        if (bytes.capacity() > default_size() &&
+            bytes.capacity() / 2 > bytes.size()) {
+            // Much smaller than the object before it: does not keep the room
+            // which that one needed
+            std::vector<byte>(bytes.begin(), bytes.end()).swap(bytes);
+        }
+        return bytes;
+    }
+
     SerializationService(const SerializationService&) = delete;
 
     SerializationService& operator=(const SerializationService&) = delete;

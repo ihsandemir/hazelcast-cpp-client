@@ -412,8 +412,9 @@ object_data_output::object_data_output(
   bool dont_write,
   pimpl::PortableSerializer* portable_ser,
   pimpl::compact_stream_serializer* compact_ser,
-  std::shared_ptr<serialization::global_serializer> global_serializer)
-  : data_output(byte_order, dont_write)
+  std::shared_ptr<serialization::global_serializer> global_serializer,
+  size_t initial_capacity)
+  : data_output(byte_order, dont_write, initial_capacity)
   , portable_serializer_(portable_ser)
   , compact_serializer_(compact_ser)
   , global_serializer_(std::move(global_serializer))
@@ -630,14 +631,16 @@ ClassDefinitionWriter::end()
 {
 }
 
-data_output::data_output(boost::endian::order byte_order, bool dont_write)
+data_output::data_output(boost::endian::order byte_order,
+                         bool dont_write,
+                         size_t initial_capacity)
   : byte_order_(byte_order)
   , is_no_write_(dont_write)
 {
     if (is_no_write_) {
         output_stream_.reserve(0);
     } else {
-        output_stream_.reserve(DEFAULT_SIZE);
+        output_stream_.reserve(initial_capacity);
     }
 }
 
