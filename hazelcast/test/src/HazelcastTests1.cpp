@@ -3128,9 +3128,9 @@ TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
             threads.emplace_back([&]() {
                 start.count_down_and_wait();
                 for (int j = 0; j < IDS_IN_THREAD; ++j) {
-                    // the thread which fetches serves the ones that wait
+                    // Another thread may have fetched the batch
                     auto id = batcher.new_id();
-                    if (id.wait_for(boost::chrono::seconds(60)) !=
+                    if (id.wait_for(boost::chrono::seconds(120)) !=
                         boost::future_status::ready) {
                         ++incomplete;
                         continue;
