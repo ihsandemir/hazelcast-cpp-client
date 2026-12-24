@@ -7599,6 +7599,81 @@ TEST_F(near_cache_write_test, invalidates_after_sending_or_failing_to)
     ASSERT_EQ(nullptr, cached());
 }
 
+/// For a call which may change any entry
+class near_cache_clear_test : public near_cache_write_test
+{
+protected:
+    near_cache_clear_test()
+    {
+        auto decode = [this](protocol::ClientMessage&) {
+            return static_cast<int>(plain_->entries_.size());
+        };
+        auto result = spi::impl::make_decoded_result<int>(
+          map::impl::nearcache::near_cache_clearing_decoder<decltype(decode)>{
+            near_cache_, decode },
+          nullptr);
+        result_ =
+          boost::make_shared<map::impl::nearcache::near_cache_clear_result>(
+            near_cache_, result);
+        future_ = spi::impl::future_of(std::move(result));
+        cache(1);
+        cache(2);
+    }
+
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
+    boost::shared_ptr<spi::impl::invocation_result> result_;
+    /// How many entries the near cache had after the clear
+    boost::future<int> future_;
+};
+
+TEST_F(near_cache_clear_test, clears_on_a_user_thread_if_nobody_reads)
+{
+    ASSERT_TRUE(result_->is_needed_without_future());
+    ASSERT_FALSE(result_->set_value(response_, false));
+    ASSERT_EQ(2U, plain_->entries_.size());
+    ASSERT_FALSE(future_.is_ready());
+
+    ASSERT_TRUE(result_->set_value(response_, true));
+    ASSERT_TRUE(future_.is_ready());
+    ASSERT_EQ(0U, plain_->entries_.size());
+    ASSERT_EQ(0, future_.get());
+}
+
+TEST_F(near_cache_clear_test, clears_on_the_thread_that_reads)
+{
+    // So the call needs no user thread: this one may be the only one
+    std::thread responder([this]() {
+        // Accepted as soon as the reader waits
+        while (!result_->set_value(response_, false)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    ASSERT_EQ(0, future_.get());
+
+    responder.join();
+    ASSERT_EQ(0U, plain_->entries_.size());
+}
+
+TEST_F(near_cache_clear_test, clears_where_a_failure_arrives)
+{
+    ASSERT_TRUE(result_->set_exception(
+      boost::copy_exception(std::runtime_error("failed")), false));
+
+    ASSERT_EQ(0U, plain_->entries_.size());
+    ASSERT_THROW(future_.get(), std::runtime_error);
+}
+
+TEST_F(near_cache_clear_test, clears_when_no_outcome_comes)
+{
+    result_->abandon();
+
+    ASSERT_EQ(0U, plain_->entries_.size());
+    ASSERT_THROW(future_.get(), boost::broken_promise);
+}
+
 TEST_F(near_cache_write_test, does_nothing_without_a_near_cache)
 {
     write keys(nullptr, key_);

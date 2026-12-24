@@ -997,14 +997,7 @@ public:
           config::index_config(type, std::forward<T>(attributes)...));
     }
 
-    boost::future<void> clear()
-    {
-        if (get_near_cache()) {
-            return to_void_future(proxy::IMapImpl::clear_data());
-        }
-        auto request = protocol::codec::map_clear_encode(get_name());
-        return invoke_and_get_future<void>(request);
-    }
+    boost::future<void> clear() { return proxy::IMapImpl::clear_data(); }
 
     /**
      * Applies the user defined EntryProcessor to the entry mapped by the key.
@@ -1295,26 +1288,9 @@ protected:
     boost::future<std::unordered_map<K, boost::optional<R>>> invoke_on_entries(
       protocol::ClientMessage request)
     {
-        auto near_cache = get_near_cache();
-        if (!near_cache) {
-            return invoke_and_get_object_map<K, R>(std::move(request));
-        }
-        using result_type = std::unordered_map<K, boost::optional<R>>;
-        boost::future<result_type> call;
-        try {
-            call = invoke_and_get_object_map<K, R>(std::move(request));
-        } catch (...) {
-            near_cache->clear();
-            throw;
-        }
-        near_cache->clear();
-        // As in near_cache_write; the continuation runs on the user executor or
-        // on the thread which reads the value
-        return call.then(boost::launch::sync,
-                         [near_cache](boost::future<result_type> f) {
-                             near_cache->clear();
-                             return f.get();
-                         });
+        return invoke_and_clear_near_cache<
+          std::unordered_map<K, boost::optional<R>>>(object_map_decoder<K, R>(),
+                                                     request);
     }
 
     virtual boost::future<bool> contains_key_internal(

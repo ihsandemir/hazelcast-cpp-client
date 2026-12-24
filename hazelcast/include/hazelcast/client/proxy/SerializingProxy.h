@@ -630,14 +630,12 @@ protected:
      * Like invoke_and_get_entry_vector, for a response with one entry per key,
      * whose value may be null.
      */
-    template<typename K, typename V, typename... Target>
-    boost::future<std::unordered_map<K, boost::optional<V>>>
-    invoke_and_get_object_map(protocol::ClientMessage request,
-                              const Target&... target)
+    /// The decoder may run after the proxy is destroyed
+    template<typename K, typename V>
+    auto object_map_decoder()
     {
-        // The decoder may run after the proxy is destroyed
         auto& serialization_service = serialization_service_;
-        auto decoder =
+        return
           [&serialization_service](protocol::ClientMessage& response) {
               std::unordered_map<K, boost::optional<V>> result;
               response.for_each_entry([&](boost::span<const byte> key,
@@ -649,8 +647,15 @@ protected:
               });
               return result;
           };
+    }
+
+    template<typename K, typename V, typename... Target>
+    boost::future<std::unordered_map<K, boost::optional<V>>>
+    invoke_and_get_object_map(protocol::ClientMessage request,
+                              const Target&... target)
+    {
         return invoke_and_decode<std::unordered_map<K, boost::optional<V>>>(
-          std::move(decoder), request, target...);
+          object_map_decoder<K, V>(), request, target...);
     }
 
     template<typename T>

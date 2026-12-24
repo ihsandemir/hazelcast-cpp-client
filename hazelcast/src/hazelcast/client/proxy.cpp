@@ -1740,32 +1740,6 @@ IMapImpl::replace_request(const serialization::pimpl::data& key,
       get_name(), key, value, util::get_current_thread_id());
 }
 
-boost::future<protocol::ClientMessage>
-IMapImpl::invoke_and_clear_near_cache(protocol::ClientMessage& request)
-{
-    auto near_cache = get_near_cache();
-    if (!near_cache) {
-        return invoke(request);
-    }
-    boost::future<protocol::ClientMessage> call;
-    try {
-        call = invoke(request);
-    } catch (...) {
-        near_cache->clear();
-        throw;
-    }
-    near_cache->clear();
-    // As in near_cache_write. Not on the thread which receives the response,
-    // since a clear frees all entries.
-    auto clear_again = [near_cache](boost::future<protocol::ClientMessage> f) {
-        near_cache->clear();
-        return f.get();
-    };
-    return call.then(
-      get_context().get_client_execution_service().get_user_executor(),
-      std::move(clear_again));
-}
-
 boost::future<bool>
 IMapImpl::remove(const serialization::pimpl::data& key,
                  const serialization::pimpl::data& value)
@@ -1780,10 +1754,8 @@ IMapImpl::remove_all(const serialization::pimpl::data& predicate_data)
 {
     auto request =
       protocol::codec::map_removeall_encode(get_name(), predicate_data);
-    if (get_near_cache()) {
-        return to_void_future(invoke_and_clear_near_cache(request));
-    }
-    return invoke_and_get_future<void>(request);
+    return invoke_and_clear_near_cache<void>([](protocol::ClientMessage&) {},
+                                             request);
 }
 
 boost::future<void>
@@ -2008,7 +1980,8 @@ boost::future<protocol::ClientMessage>
 IMapImpl::evict_all()
 {
     auto request = protocol::codec::map_evictall_encode(get_name());
-    return invoke_and_clear_near_cache(request);
+    return invoke_and_clear_near_cache<protocol::ClientMessage>(
+      spi::impl::whole_response(), request);
 }
 
 void
@@ -2122,11 +2095,12 @@ IMapImpl::put_all_data(
     invoke_on_partition(request, partition_id, result);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::clear_data()
 {
     auto request = protocol::codec::map_clear_encode(get_name());
-    return invoke_and_clear_near_cache(request);
+    return invoke_and_clear_near_cache<void>([](protocol::ClientMessage&) {},
+                                             request);
 }
 
 protocol::ClientMessage
