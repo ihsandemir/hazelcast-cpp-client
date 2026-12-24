@@ -1559,9 +1559,16 @@ hz_thread_pool::~hz_thread_pool()
     // Running work, and queued work while it is dropped, may still use the
     // members. End both before the members go away.
     closed_ = true;
+    {
+        std::lock_guard<std::mutex> lock(frequent_mutex_);
+        is_stopped_ = true;
+    }
     pool_->stop();
     pool_->join();
     pool_.reset();
+    // Work which is dropped may submit other work, which then runs right away
+    auto dropped = std::move(frequent_);
+    dropped.clear();
 }
 
 void
@@ -1593,6 +1600,64 @@ hz_thread_pool::submit(boost::executors::work&& closure)
         }
     }
     closure();
+}
+
+void
+hz_thread_pool::submit_frequent(boost::executors::work&& closure)
+{
+    {
+        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+        if (!closed_) {
+            std::unique_lock<std::mutex> lock(frequent_mutex_);
+            frequent_.push_back(std::move(closure));
+            wake_one_if_needed(lock);
+            return;
+        }
+    }
+    closure();
+}
+
+void
+hz_thread_pool::wake_one_if_needed(std::unique_lock<std::mutex>& lock)
+{
+    if (is_waking_ || is_stopped_ || frequent_.empty()) {
+        lock.unlock();
+        return;
+    }
+    is_waking_ = true;
+    lock.unlock();
+    try {
+        boost::asio::post(*pool_, [this]() { run_frequent(); });
+    } catch (...) {
+        // Or no thread would be woken up any more
+        lock.lock();
+        is_waking_ = false;
+        lock.unlock();
+        throw;
+    }
+}
+
+void
+hz_thread_pool::run_frequent()
+{
+    // Other work of the pool, such as a timer, gets its turn after this many
+    constexpr int MAX_IN_A_ROW = 64;
+
+    std::unique_lock<std::mutex> lock(frequent_mutex_);
+    is_waking_ = false;
+    for (int i = 0; i < MAX_IN_A_ROW && !frequent_.empty() && !is_stopped_;
+         ++i) {
+        {
+            auto next = std::move(frequent_.front());
+            frequent_.pop_front();
+            // This work may block, so another thread takes what is left
+            wake_one_if_needed(lock);
+            next();
+        }
+        lock.lock();
+    }
+    // If work is left, another thread is on its way: woken above, or by the one
+    // who submitted it since
 }
 
 void

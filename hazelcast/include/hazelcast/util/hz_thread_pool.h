@@ -15,7 +15,11 @@
  */
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <shared_mutex>
 
 #include <boost/asio/thread_pool.hpp>
@@ -41,6 +45,15 @@ public:
     /** Runs the closure on the calling thread if the pool is closed. */
     void submit(boost::executors::work&& closure);
 
+    /**
+     * Like submit(), for work that comes often and is mostly short. The thread
+     * that submits it wakes at most one thread of the pool. That one wakes the
+     * next before it runs anything, and goes on while there is such work.
+     * So this work keeps its order among itself, but not the one with other
+     * work of the pool.
+     */
+    void submit_frequent(boost::executors::work&& closure);
+
     /** Runs the closure after the delay, or like submit() on a closed pool. */
     void submit_after(const std::chrono::milliseconds& delay,
                       boost::executors::work&& closure);
@@ -53,11 +66,26 @@ public:
     bool running_in_this_thread() const;
 
 private:
+    /// Runs frequent work on a thread of the pool
+    void run_frequent();
+
+    /// @param lock holds frequent_mutex_; released when the function returns
+    void wake_one_if_needed(std::unique_lock<std::mutex>& lock);
+
     std::unique_ptr<boost::asio::thread_pool> pool_;
     std::atomic<bool> closed_{ false };
     // a closed pool never runs new work, so handing it over must not race
     // close()
     std::shared_timed_mutex close_mutex_;
+
+    std::mutex frequent_mutex_;
+    std::deque<boost::executors::work> frequent_;
+    /// Whether a thread was woken up and did not get to the work yet. It wakes
+    /// the next one before it runs anything, so more work needs no other
+    /// wake-up
+    bool is_waking_{ false };
+    /// Whether the work that is left is dropped
+    bool is_stopped_{ false };
 };
 } // namespace util
 } // namespace hazelcast

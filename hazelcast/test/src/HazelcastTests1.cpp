@@ -3109,6 +3109,142 @@ TEST(HzThreadPoolTest, queued_work_can_use_the_pool_while_it_is_destroyed)
               result.wait_for(boost::chrono::seconds(120)));
 }
 
+TEST(HzThreadPoolTest, frequent_work_that_waits_for_other_work_gets_all_threads)
+{
+    constexpr int NUM_THREADS = 4;
+    util::hz_thread_pool pool(NUM_THREADS);
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < 1000 && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        // shared: the threads may still use them when the round ends
+        auto all_run = std::make_shared<boost::latch>(NUM_THREADS);
+        auto done = std::make_shared<boost::latch>(NUM_THREADS);
+        for (int i = 0; i < NUM_THREADS; ++i) {
+            pool.submit_frequent([all_run, done]() {
+                all_run->count_down_and_wait();
+                done->count_down();
+            });
+        }
+        ASSERT_OPEN_EVENTUALLY(*done);
+    }
+}
+
+TEST(HzThreadPoolTest, frequent_work_that_blocks_holds_up_no_other_work)
+{
+    constexpr int WORK_COUNT = 1000;
+    boost::latch go(1);
+    boost::latch done(WORK_COUNT);
+    util::hz_thread_pool pool(4);
+    for (int i = 0; i < 3; ++i) {
+        pool.submit_frequent([&]() { go.wait(); });
+    }
+
+    for (int i = 0; i < WORK_COUNT; ++i) {
+        pool.submit_frequent([&]() { done.count_down(); });
+    }
+
+    bool finished = done.wait_for(boost::chrono::seconds(120)) ==
+                    boost::cv_status::no_timeout;
+    go.count_down();
+    ASSERT_TRUE(finished);
+}
+
+TEST(HzThreadPoolTest,
+     one_thread_runs_frequent_work_in_the_order_of_its_arrival)
+{
+    std::vector<int> order;
+    util::hz_thread_pool pool(1);
+    for (int i = 0; i < 1000; ++i) {
+        pool.submit_frequent([&order, i]() { order.push_back(i); });
+    }
+    pool.close();
+
+    ASSERT_EQ(1000U, order.size());
+    ASSERT_TRUE(std::is_sorted(order.begin(), order.end()));
+}
+
+TEST(HzThreadPoolTest, delayed_work_runs_beside_a_stream_of_frequent_work)
+{
+    std::atomic<bool> ran{ false };
+    std::atomic<bool> ran_beside{ false };
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    boost::latch done(1);
+    util::hz_thread_pool pool(1);
+    // Each run submits the next one, so there is always some
+    std::function<void()> next = [&]() {
+        if (ran || std::chrono::steady_clock::now() > deadline) {
+            ran_beside = ran.load();
+            done.count_down();
+            return;
+        }
+        pool.submit_frequent([&next]() { next(); });
+    };
+    pool.submit_after(std::chrono::milliseconds(1), [&ran]() { ran = true; });
+    pool.submit_frequent([&next]() { next(); });
+
+    ASSERT_OPEN_EVENTUALLY(done);
+    ASSERT_TRUE(ran_beside);
+}
+
+TEST(HzThreadPoolTest, submit_frequent_on_a_closed_pool_runs_the_work)
+{
+    util::hz_thread_pool pool(1);
+    pool.close();
+
+    bool ran = false;
+    pool.submit_frequent([&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST(HzThreadPoolTest, submit_frequent_during_close_loses_no_work)
+{
+    constexpr int ROUNDS = 500;
+    constexpr int WORK_COUNT = 200;
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < ROUNDS && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        util::hz_thread_pool pool(2);
+        std::atomic<int> ran{ 0 };
+        boost::latch started(1);
+        std::thread submitter([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit_frequent([&ran]() { ++ran; });
+            }
+        });
+
+        started.wait();
+        pool.close();
+        submitter.join();
+
+        ASSERT_EQ(WORK_COUNT, ran.load()) << "round " << round;
+    }
+}
+
+// Work that is dropped with the pool may use the pool once more
+TEST(HzThreadPoolTest, dropped_frequent_work_can_use_the_pool)
+{
+    constexpr int ROUNDS = 1000;
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < ROUNDS && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        util::hz_thread_pool pool(1);
+        auto on_drop = [&pool](int*) { pool.submit_frequent([]() {}); };
+        for (int i = 0; i < 100; ++i) {
+            std::shared_ptr<int> guard(nullptr, on_drop);
+            pool.submit_frequent([guard]() {});
+        }
+    }
+}
+
 // With one ID per batch some callers lose the race for it and must retry. The
 // race is not forced, but 100 rounds make it near certain.
 TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)

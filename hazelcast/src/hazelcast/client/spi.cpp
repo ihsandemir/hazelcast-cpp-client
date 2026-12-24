@@ -2284,7 +2284,7 @@ ClientInvocation::deliver_to_result(
     }
     // On this thread if the pool is closed, which must not be asked first: it
     // can close in between, and a closed pool drops what is posted to it
-    anchor_->execution_service->get_user_executor().submit(
+    anchor_->execution_service->get_user_executor().submit_frequent(
       [set]() mutable { set(true); });
 }
 
