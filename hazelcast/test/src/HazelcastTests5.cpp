@@ -4690,6 +4690,51 @@ client_invocation_test::check_response_while_connection_closes(
     ASSERT_FALSE(service.get_invocation(ids[second]));
 }
 
+TEST_F(client_invocation_test, a_thread_finds_the_new_connection_of_a_member)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    auto& manager = context.get_connection_manager();
+    auto member = client.get_cluster().get_members().at(0).get_uuid();
+    // This thread has a copy of it from now on
+    auto first = manager.get_connection(member);
+    ASSERT_TRUE(first);
+
+    first->close("test");
+    ASSERT_NE(first, manager.get_connection(member));
+
+    // The client connects again
+    auto has_new_one = [&]() {
+        auto found = manager.get_connection(member);
+        return found && found != first && found->is_alive();
+    };
+    ASSERT_TRUE_EVENTUALLY(has_new_one());
+    first.reset();
+    client.shutdown().get();
+}
+
+// The lookup gives a thread a handle of its own, which goes away with the next
+// change of the connections. A call has to refer to the connection itself.
+TEST_F(client_invocation_test,
+       a_call_for_one_connection_survives_a_change_of_the_others)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    auto& manager = context.get_connection_manager();
+    auto request = protocol::codec::client_ping_encode();
+    auto invocation = spi::impl::ClientInvocation::create(
+      context, request, "ping", manager.get_random_connection());
+
+    HazelcastServer second_member{ default_server_factory() };
+    ASSERT_EQ_EVENTUALLY(2U, manager.get_active_connections().size());
+
+    auto result = invocation->invoke();
+    ASSERT_EQ(boost::future_status::ready,
+              result.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(result.get());
+    client.shutdown().get();
+}
+
 TEST_F(client_invocation_test,
        call_answered_while_the_connection_closes_ends_with_the_backup_ack)
 {
