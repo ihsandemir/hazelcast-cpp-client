@@ -852,6 +852,9 @@ boost::future<T>
 fenced_lock::try_lock_and(std::chrono::milliseconds timeout,
                           T (*to_result)(int64_t))
 {
+    // the server takes a negative timeout as no limit
+    timeout = (std::max)(timeout, std::chrono::milliseconds::zero());
+
     auto thread_id = util::get_current_thread_id();
     auto session_id = session_manager_.acquire_session(group_id_);
     verify_locked_session_id_if_present(thread_id, session_id, true);
@@ -1302,7 +1305,8 @@ session_semaphore::acquire_and(int32_t permits,
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
 
-    auto new_request = [=](int64_t session_id) {
+    auto new_request = [=](int64_t session_id,
+                           std::chrono::milliseconds time_left) {
         return client::protocol::codec::semaphore_acquire_encode(
           group_id_,
           object_name_,
@@ -1310,35 +1314,41 @@ session_semaphore::acquire_and(int32_t permits,
           thread_id,
           invocation_uid,
           permits,
-          timeout.count());
+          time_left.count());
     };
     auto finish = [=](bool acquired, int64_t session_id) {
         if (!acquired) {
-            session_manager_.release_session(group_id_, session_id);
+            session_manager_.release_session(group_id_, session_id, permits);
         }
         return to_result(acquired);
     };
 
     auto start = std::chrono::steady_clock::now();
     auto session_id = session_manager_.acquire_session(group_id_, permits);
-    auto request = new_request(session_id);
+    auto request = new_request(session_id, timeout);
     return invoke_and_handle<T>(
       [=](client::protocol::ClientMessage& response) {
           return finish(response.get_first_fixed_sized_field<bool>(),
                         session_id);
       },
       [=](const boost::exception_ptr& exception) {
+          using namespace std::chrono;
           auto expired = session_id;
-          auto started = start;
+          auto time_left = timeout;
           auto last = exception;
           for (;;) {
-              if (!can_acquire_again(
-                    last, expired, permits, timeout, started)) {
+              if (!was_session_closed(last, expired, permits, timeout)) {
                   return to_result(false);
               }
-              started = std::chrono::steady_clock::now();
+              if (timeout >= milliseconds::zero()) {
+                  time_left = timeout - duration_cast<milliseconds>(
+                                          steady_clock::now() - start);
+                  if (time_left <= milliseconds::zero()) {
+                      return to_result(false);
+                  }
+              }
               expired = session_manager_.acquire_session(group_id_, permits);
-              auto repeated = new_request(expired);
+              auto repeated = new_request(expired, time_left);
               auto future = invoke_and_get_future<bool>(repeated);
               future.wait();
               if (!future.has_exception()) {
@@ -1351,24 +1361,19 @@ session_semaphore::acquire_and(int32_t permits,
 }
 
 bool
-session_semaphore::can_acquire_again(
-  const boost::exception_ptr& exception,
-  int64_t session_id,
-  int32_t permits,
-  std::chrono::milliseconds timeout,
-  std::chrono::steady_clock::time_point start)
+session_semaphore::was_session_closed(const boost::exception_ptr& exception,
+                                      int64_t session_id,
+                                      int32_t permits,
+                                      std::chrono::milliseconds timeout)
 {
-    auto use_timeout = timeout >= std::chrono::milliseconds::zero();
     try {
         boost::rethrow_exception(exception);
     } catch (client::exception::session_expired&) {
         session_manager_.invalidate_session(group_id_, session_id);
-        return !use_timeout ||
-               timeout - (std::chrono::steady_clock::now() - start) >
-                 std::chrono::milliseconds::zero();
+        return true;
     } catch (client::exception::wait_key_cancelled&) {
         session_manager_.release_session(group_id_, session_id, permits);
-        if (!use_timeout) {
+        if (timeout < std::chrono::milliseconds::zero()) {
             BOOST_THROW_EXCEPTION(client::exception::illegal_state(
               "session_semaphore::try_acquire_for_millis",
               (boost::format("Semaphore[%1%] not acquired because the acquire "
@@ -1442,8 +1447,12 @@ session_semaphore::drain_permits()
           group_id_, object_name_, session_id, thread_id, invocation_uid);
     };
     auto finish = [=](int32_t count, int64_t session_id) {
-        session_manager_.release_session(
-          group_id_, session_id, DRAIN_SESSION_ACQ_COUNT - count);
+        // a semaphore can have a negative number of permits, the session holds
+        // none of them then
+        session_manager_.release_session(group_id_,
+                                         session_id,
+                                         DRAIN_SESSION_ACQ_COUNT -
+                                           (std::max)(count, 0));
         return count;
     };
 
@@ -1481,8 +1490,7 @@ session_semaphore::drain_permits()
 boost::future<void>
 session_semaphore::do_change_permits(int32_t delta)
 {
-    auto session_id =
-      session_manager_.acquire_session(group_id_, DRAIN_SESSION_ACQ_COUNT);
+    auto session_id = session_manager_.acquire_session(group_id_);
     auto thread_id = get_thread_id();
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();

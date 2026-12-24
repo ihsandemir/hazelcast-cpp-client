@@ -1333,13 +1333,14 @@ private:
 
     /**
      * Handles the failure of a request to acquire permits.
-     * @return whether the request is to be repeated with a new session
+     * @param timeout negative to wait without a limit
+     * @return whether the session was closed: then the request can be repeated
+     * with a new one
      */
-    bool can_acquire_again(const boost::exception_ptr& exception,
-                           int64_t session_id,
-                           int32_t permits,
-                           std::chrono::milliseconds timeout,
-                           std::chrono::steady_clock::time_point start);
+    bool was_session_closed(const boost::exception_ptr& exception,
+                            int64_t session_id,
+                            int32_t permits,
+                            std::chrono::milliseconds timeout);
 };
 
 /**

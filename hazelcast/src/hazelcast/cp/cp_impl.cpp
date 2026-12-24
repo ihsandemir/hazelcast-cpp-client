@@ -169,10 +169,14 @@ proxy_session_manager::heartbeat(const raft_group_id& group_id,
 
 void
 proxy_session_manager::invalidate_session(const raft_group_id& group_id,
-                                          int64_t /* session_id */)
+                                          int64_t session_id)
 {
     boost::unique_lock<boost::shared_mutex> write_lock(lock_);
-    sessions_.erase(group_id);
+    auto session = sessions_.find(group_id);
+    // Another call may have replaced the closed session already
+    if (session != sessions_.end() && session->second.id == session_id) {
+        sessions_.erase(session);
+    }
 }
 
 void
