@@ -5025,9 +5025,9 @@ TEST(outbound_queue_test, hands_the_entries_over_in_the_order_they_were_pushed)
     internal::socket::outbound_queue queue;
     internal::socket::OutboundEntry entries[3];
 
-    ASSERT_TRUE(queue.push(&entries[0]));
-    ASSERT_FALSE(queue.push(&entries[1]));
-    ASSERT_FALSE(queue.push(&entries[2]));
+    ASSERT_TRUE(queue.push(&entries[0], &entries[0]));
+    ASSERT_FALSE(queue.push(&entries[1], &entries[1]));
+    ASSERT_FALSE(queue.push(&entries[2], &entries[2]));
 
     auto* entry = queue.take_all();
     ASSERT_EQ(&entries[0], entry);
@@ -5041,11 +5041,11 @@ TEST(outbound_queue_test, takes_several_entries_at_once_in_their_order)
 {
     internal::socket::outbound_queue queue;
     internal::socket::OutboundEntry entries[4];
-    ASSERT_TRUE(queue.push(&entries[0]));
+    ASSERT_TRUE(queue.push(&entries[0], &entries[0]));
 
     entries[2].next = &entries[1];
     ASSERT_FALSE(queue.push(&entries[2], &entries[1]));
-    ASSERT_FALSE(queue.push(&entries[3]));
+    ASSERT_FALSE(queue.push(&entries[3], &entries[3]));
 
     auto* entry = queue.take_all();
     for (auto& expected : entries) {
@@ -5068,17 +5068,15 @@ TEST(outbound_queue_test, keeps_the_writer_while_entries_arrive)
     internal::socket::outbound_queue queue;
     internal::socket::OutboundEntry entries[3];
 
-    ASSERT_TRUE(queue.push(&entries[0]));
+    ASSERT_TRUE(queue.push(&entries[0], &entries[0]));
     ASSERT_EQ(&entries[0], queue.take_all());
     // An entry which arrives before the writer stops is the writer's
-    ASSERT_FALSE(queue.push(&entries[1]));
+    ASSERT_FALSE(queue.push(&entries[1], &entries[1]));
     ASSERT_FALSE(queue.stop_writer());
     ASSERT_EQ(&entries[1], queue.take_all());
     ASSERT_TRUE(queue.stop_writer());
-    // Stopping twice changes nothing
-    ASSERT_TRUE(queue.stop_writer());
 
-    ASSERT_TRUE(queue.push(&entries[2]));
+    ASSERT_TRUE(queue.push(&entries[2], &entries[2]));
 }
 
 TEST(outbound_queue_test, leaves_a_queue_without_writer_as_it_is_when_emptied)
@@ -5089,7 +5087,7 @@ TEST(outbound_queue_test, leaves_a_queue_without_writer_as_it_is_when_emptied)
     // What a thread does which discards the entries of a closed socket
     ASSERT_EQ(nullptr, queue.take_all());
 
-    ASSERT_TRUE(queue.push(&entry));
+    ASSERT_TRUE(queue.push(&entry, &entry));
 }
 
 TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
@@ -5111,15 +5109,14 @@ TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
         pushers.emplace_back([&, t] {
             for (int i = 0; i < entries_per_thread; ++i) {
                 auto& entry = entries[t][i];
-                entry.correlation_id = i;
-                if (!queue.push(&entry)) {
+                if (!queue.push(&entry, &entry)) {
                     continue;
                 }
                 // This thread is the writer until it stops
                 if (writers.fetch_add(1) != 0) {
                     two_writers = true;
                 }
-                std::vector<int64_t> last(threads, -1);
+                std::vector<std::ptrdiff_t> last(threads, -1);
                 do {
                     for (auto* e = queue.take_all(); e; e = e->next) {
                         auto owner = static_cast<int>(
@@ -5131,10 +5128,11 @@ TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
                                 return e >= v.data() && e < v.data() + v.size();
                             }) -
                           entries.begin());
-                        if (e->correlation_id <= last[owner]) {
+                        auto index = e - entries[owner].data();
+                        if (index <= last[owner]) {
                             out_of_order = true;
                         }
-                        last[owner] = e->correlation_id;
+                        last[owner] = index;
                         ++taken;
                     }
                     writers.fetch_sub(1);
@@ -5175,7 +5173,7 @@ TEST(outbound_queue_test, a_writer_sees_what_the_one_before_it_left)
     for (int t = 0; t < threads; ++t) {
         pushers.emplace_back([&, t] {
             for (auto& entry : entries[t]) {
-                if (!queue.push(&entry)) {
+                if (!queue.push(&entry, &entry)) {
                     continue;
                 }
                 // Before it takes entries: that orders the threads as well

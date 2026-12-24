@@ -5096,7 +5096,7 @@ TEST(concurrency_detection_test, is_not_detected_before_any_detection)
 TEST(concurrency_detection_test, is_detected_within_the_window)
 {
     hazelcast::util::concurrency_detection detection(std::chrono::seconds(60));
-    detection.on_detected();
+    detection.on_detected(hazelcast::util::concurrency_detection::now());
     ASSERT_TRUE(detection.is_detected());
 }
 
