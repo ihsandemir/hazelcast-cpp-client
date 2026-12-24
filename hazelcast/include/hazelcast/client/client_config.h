@@ -346,14 +346,26 @@ public:
     /**
      * Sets Client side Executor pool size.
      *
-     * The threads of this pool run the continuations which are attached to the
-     * future of a call with boost::launch::sync, if the result is not there
-     * yet. A thread which calls get() of the boost::future of the continuation
-     * usually runs it itself, so data of the thread and locks it holds are
-     * those of the caller. An interruption of that boost::thread can end the
-     * continuation, and the shutdown of the client does not wait for it. With
-     * wait(), wait_for(), a boost::shared_future, unwrap() or a chain of
-     * continuations the pool can run it as well: do not rely on the thread.
+     * The threads of this pool run the continuations which you attach with
+     * then() to the futures of the client, without a launch policy or with
+     * boost::launch::sync, and other work of the client. Without this setting,
+     * or with 0 or less, the pool has two threads for each processor.
+     *
+     * A continuation that blocks occupies one of the threads. If as many
+     * continuations as the pool has threads wait for something that needs
+     * another one of them, such as what another continuation does, or the
+     * creation of a data structure, none of them ever ends. Give such a
+     * continuation a thread of its own with boost::launch::async, or make the
+     * pool larger. One that waits for hazelcast_client::shutdown() never ends,
+     * whatever the size. The reference manual lists what needs a thread.
+     *
+     * A thread that calls get() of the boost::future which then() returned,
+     * before the result of the call is there, usually runs the continuation
+     * itself. The continuation then sees the thread_local data and the locks of
+     * that thread, an interruption of that boost::thread can end it, and the
+     * shutdown of the client does not wait for it. With wait(), wait_for(), a
+     * boost::shared_future or unwrap() the pool can run it as well: do not rely
+     * on the thread.
      *
      * \param executorPoolSize pool size
      * \return configured client_config for chaining

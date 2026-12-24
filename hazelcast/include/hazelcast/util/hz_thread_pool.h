@@ -54,6 +54,10 @@ public:
      */
     void submit_frequent(boost::executors::work&& closure);
 
+    /// As submit_frequent, but does nothing if the pool is closed
+    /// @return false if it is closed
+    bool try_submit_frequent(boost::executors::work& closure);
+
     /** Runs the closure after the delay, or like submit() on a closed pool. */
     void submit_after(const std::chrono::milliseconds& delay,
                       boost::executors::work&& closure);

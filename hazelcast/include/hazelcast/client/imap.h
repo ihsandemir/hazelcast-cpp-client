@@ -686,7 +686,7 @@ public:
       const std::unordered_set<K>& keys)
     {
         if (keys.empty()) {
-            return boost::make_ready_future(std::unordered_map<K, V>());
+            return ready_future(std::unordered_map<K, V>());
         }
 
         const bool has_near_cache = is_near_cached();
@@ -708,8 +708,9 @@ public:
                         continue;
                     }
                 } catch (...) {
-                    return boost::make_exceptional_future<
-                      std::unordered_map<K, V>>(boost::current_exception());
+                    return spi::impl::exceptional_future<
+                      std::unordered_map<K, V>>(boost::current_exception(),
+                                                user_executor());
                 }
             }
             auto key_data = to_data<K>(key);
@@ -718,7 +719,7 @@ public:
             partition_to_key_data[partitionId].push_back(std::move(key_data));
         }
         if (partition_to_key_data.empty()) {
-            return spi::impl::ready_future(std::move(near_cached));
+            return ready_future(std::move(near_cached));
         }
 
         auto collector = boost::make_shared<spi::impl::response_collector>(
@@ -1062,7 +1063,7 @@ public:
                     const EntryProcessor& entry_processor)
     {
         if (keys.empty()) {
-            return boost::make_ready_future(
+            return ready_future(
               std::unordered_map<K, boost::optional<ResultType>>());
         }
         std::vector<serialization::pimpl::data> keys_data;
@@ -1146,7 +1147,7 @@ public:
         }
 
         if (entryMap.empty()) {
-            return boost::make_ready_future();
+            return ready_void_future();
         }
 
         auto collector =

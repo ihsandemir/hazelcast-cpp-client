@@ -36,6 +36,7 @@
 #include "hazelcast/client/protocol/ClientMessage.h"
 
 #include "hazelcast/client/serialization/pimpl/compact/default_schema_service.h"
+#include "hazelcast/client/spi/impl/invocation_result.h"
 
 namespace hazelcast {
 class logger;
@@ -62,7 +63,6 @@ namespace impl {
 class ClientClusterServiceImpl;
 class ClientInvocationServiceImpl;
 class ClientExecutionServiceImpl;
-class invocation_result;
 
 namespace sequence {
 class CallIdSequence;
@@ -77,9 +77,12 @@ class CallIdSequence;
  */
 class HAZELCAST_API ClientInvocation
   : public std::enable_shared_from_this<ClientInvocation>
+  , public result_owner
 {
 public:
-    virtual ~ClientInvocation();
+    ~ClientInvocation() override;
+
+    util::hz_thread_pool& user_executor() const override;
 
     static std::shared_ptr<ClientInvocation> create(
       spi::ClientContext& client_context,

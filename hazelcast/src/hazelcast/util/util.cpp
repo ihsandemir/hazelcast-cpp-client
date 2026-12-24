@@ -1605,16 +1605,22 @@ hz_thread_pool::submit(boost::executors::work&& closure)
 void
 hz_thread_pool::submit_frequent(boost::executors::work&& closure)
 {
-    {
-        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
-        if (!closed_) {
-            std::unique_lock<std::mutex> lock(frequent_mutex_);
-            frequent_.push_back(std::move(closure));
-            wake_one_if_needed(lock);
-            return;
-        }
+    if (!try_submit_frequent(closure)) {
+        closure();
     }
-    closure();
+}
+
+bool
+hz_thread_pool::try_submit_frequent(boost::executors::work& closure)
+{
+    std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+    if (closed_) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(frequent_mutex_);
+    frequent_.push_back(std::move(closure));
+    wake_one_if_needed(lock);
+    return true;
 }
 
 void

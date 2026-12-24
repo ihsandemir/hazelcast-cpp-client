@@ -1197,7 +1197,7 @@ TEST_F(ClientMapNearCacheTest, testReadsInFlightKeepTheMap)
       });
 }
 
-TEST_F(ClientMapNearCacheTest, testEvictAllRunsThenOnTheUserExecutor)
+TEST_F(ClientMapNearCacheTest, testThenRunsOnTheUserExecutorForEveryFuture)
 {
     auto near_cache = new_no_invalidation_near_cache_config();
     near_cache.set_name(get_test_name());
@@ -1205,19 +1205,76 @@ TEST_F(ClientMapNearCacheTest, testEvictAllRunsThenOnTheUserExecutor)
     config.add_near_cache_config(near_cache);
     config.set_executor_pool_size(1);
     auto client = new_client(std::move(config)).get();
-    auto thread_of_then = [&](const std::string& map_name) {
-        return client.get_map(map_name)
-          .get()
-          ->evict_all()
-          .then([](boost::future<protocol::ClientMessage> f) {
-              f.get();
-              return std::this_thread::get_id();
-          })
-          .get();
+    spi::ClientContext context(client);
+    boost::promise<std::thread::id> id;
+    context.get_client_execution_service().get_user_executor().submit(
+      [&id]() { id.set_value(std::this_thread::get_id()); });
+    auto user_thread = id.get_future().get();
+    // With the result there, so that no thread that waits runs it
+    auto check = [user_thread](const std::string& what, auto future) {
+        future.wait();
+        auto ran_on =
+          future
+            .then([](decltype(future)) { return std::this_thread::get_id(); })
+            .get();
+        EXPECT_EQ(user_thread, ran_on) << what;
     };
 
-    auto without_near_cache = thread_of_then("no-near-cache");
-    ASSERT_EQ(without_near_cache, thread_of_then(get_test_name()));
+    check("get_map", client.get_map("plain"));
+    check("get_map again", client.get_map("plain"));
+    check("get_map with a near cache", client.get_map(get_test_name()));
+    for (auto& name : { std::string("plain"), get_test_name() }) {
+        auto map = client.get_map(name).get();
+        check(name + " put", map->put(1, 1));
+        check(name + " get", map->get<int, int>(1));
+        check(name + " get again", map->get<int, int>(1));
+        check(name + " contains_key", map->contains_key(1));
+        check(name + " contains_key again", map->contains_key(1));
+        check(name + " set", map->set(1, 2));
+        check(name + " put_all", map->put_all<int, int>({ { 1, 1 } }));
+        check(name + " put_all of nothing", map->put_all<int, int>({}));
+        check(name + " get_all", map->get_all<int, int>({ 1, 2 }));
+        check(name + " get_all again", map->get_all<int, int>({ 1 }));
+        check(name + " get_all of nothing", map->get_all<int, int>({}));
+        check(name + " remove", map->remove<int, int>(1));
+        check(name + " evict_all", map->evict_all());
+        check(name + " flush", map->flush());
+        check(name + " clear", map->clear());
+        auto registration =
+          map->add_entry_listener(entry_listener(), false).share();
+        check(name + " add_entry_listener", registration);
+        check(name + " remove_entry_listener",
+              map->remove_entry_listener(registration.get()));
+    }
+    auto check_items = [&](const std::string& what, auto collection) {
+        auto added =
+          collection->add_item_listener(item_listener(), true).share();
+        check(what + " add_item_listener", added);
+        check(what + " remove_item_listener",
+              collection->remove_item_listener(added.get()));
+    };
+    check_items("queue", client.get_queue("queue").get());
+    check_items("list", client.get_list("list").get());
+    check_items("set", client.get_set("set").get());
+    auto check_entries = [&](const std::string& what, auto map) {
+        auto added = map->add_entry_listener(entry_listener(), true).share();
+        check(what + " add_entry_listener", added);
+        check(what + " remove_entry_listener",
+              map->remove_entry_listener(added.get()));
+    };
+    check_entries("multi_map", client.get_multi_map("multi_map").get());
+    check_entries("replicated_map",
+                  client.get_replicated_map("replicated_map").get());
+    auto topic = client.get_topic("topic").get();
+    auto subscribed = topic->add_message_listener(topic::listener()).share();
+    check("topic add_message_listener", subscribed);
+    check("topic remove_message_listener",
+          topic->remove_message_listener(subscribed.get()));
+    auto ids = client.get_flake_id_generator("ids").get();
+    check("new_id that fetches", ids->new_id());
+    check("new_id", ids->new_id());
+    check("pn_counter reset", client.get_pn_counter("counter").get()->reset());
+    check("destroy", client.get_map("plain").get()->destroy());
     client.shutdown().get();
 }
 

@@ -573,7 +573,7 @@ PNCounterImpl::reset()
 {
     observed_clock_ =
       std::shared_ptr<impl::vector_clock>(new impl::vector_clock());
-    return boost::make_ready_future();
+    return ready_void_future();
 }
 
 boost::shared_ptr<member>
@@ -1078,12 +1078,12 @@ auto_batcher::block::usable() const
 
 auto_batcher::auto_batcher(int32_t batch_size,
                            std::chrono::milliseconds validity,
-                           util::hz_thread_pool& executor,
+                           std::shared_ptr<util::hz_thread_pool> executor,
                            id_batch_supplier supplier,
                            owner_getter get_owner)
   : batch_size_(batch_size)
   , validity_(validity)
-  , executor_(executor)
+  , executor_(std::move(executor))
   , supplier_(std::move(supplier))
   , get_owner_(std::move(get_owner))
   , block_(nullptr)
@@ -1104,11 +1104,13 @@ auto_batcher::new_id()
     if (b) {
         int64_t v = b->next();
         if (v != INT64_MIN) {
-            return spi::impl::ready_future(v);
+            return spi::impl::ready_future_of_thread(
+              v, executor_, executor_.get());
         }
     }
 
-    auto waiting = boost::make_shared<spi::impl::direct_state<int64_t>>();
+    auto waiting =
+      boost::make_shared<spi::impl::direct_state<int64_t>>(executor_);
     auto future = spi::impl::future_of(waiting);
     {
         std::lock_guard<std::mutex> g(mutex_);
@@ -1118,7 +1120,8 @@ auto_batcher::new_id()
         if (b2 && b2 != b) {
             int64_t v = b2->next();
             if (v != INT64_MIN) {
-                return spi::impl::ready_future(v);
+                return spi::impl::ready_future_of_thread(
+                  v, executor_, executor_.get());
             }
         }
         waiters_.push_back(std::move(waiting));
@@ -1190,7 +1193,7 @@ auto_batcher::batch_arrived(id_batch batch)
     }
     if (fetch_again) {
         // On this thread if the executor is closed; the fetch then fails
-        executor_.submit([this]() { fetch(); });
+        executor_->submit([this]() { fetch(); });
     }
 }
 
@@ -1218,7 +1221,7 @@ void
 auto_batcher::complete(F set)
 {
     if (!set(false)) {
-        executor_.submit([set]() { set(true); });
+        executor_->submit([set]() { set(true); });
     }
 }
 
@@ -1240,7 +1243,7 @@ flake_id_generator_impl::flake_id_generator_impl(
       context->get_client_config()
         .find_flake_id_generator_config(object_name)
         ->get_prefetch_validity_duration(),
-      execution_service_->get_user_executor(),
+      execution_service_->share_user_executor(),
       [this](int32_t size,
              impl::auto_batcher::batch_handler on_batch,
              impl::auto_batcher::exception_handler on_exception) {
@@ -1475,6 +1478,8 @@ SerializingProxy::SerializingProxy(spi::ClientContext& context,
   , object_name_(object_name)
   , client_context_(context)
   , invocation_anchors_(context.get_invocation_anchors())
+  , user_executor_(
+      context.get_client_execution_service().share_user_executor().get())
 {
 }
 

@@ -43,6 +43,7 @@
             * [6.1.2.3. Constraining The Used Cipher List](#6123-constraining-the-used-cipher-list)
    * [7. Using the Hazelcast C++ Client](#7-using-the-hazelcast-c-client)
       * [7.1. C++ Client API Overview](#71-c-client-api-overview)
+        * [7.1.1. Continuations](#711-continuations)
       * [7.2. C++ Client Operation Modes](#72-c-client-operation-modes)
          * [7.2.1. Smart Client](#721-smart-client)
          * [7.2.2. Unisocket Client](#722-unisocket-client)
@@ -1066,15 +1067,51 @@ client.shutdown().get();
 
 If you do not call the shutdown method, the client is shut down when the last copy of the `hazelcast_client` object is destroyed. The destructor blocks until the shutdown is complete. If the last copy is destroyed on a thread of the client itself, such as in a listener or in a continuation of a call, the destructor returns at once and the client is shut down on another thread. Your application cannot wait for that. If it is about to exit, call `client.shutdown().get()` on one of its own threads instead, while it still has a copy.
 
-You can attach a continuation to the future of a call with `then()`. With `boost::launch::sync`, it runs as follows:
+### 7.1.1. Continuations
 
-- On the thread that calls `then()`, if the result is already there.
-- Usually on the thread that calls `get()` of the `boost::future` which `then()` returned, if it does so before the result is there. The continuation then sees the `thread_local` data and the locks of this thread, an interruption of this `boost::thread` can end it, and the shutdown of the client does not wait for it.
-- Otherwise on a thread of the user executor. This is so if nobody waits, with `wait()`, `wait_for()` and a `boost::shared_future`, and for most continuations in a chain or behind `unwrap()`. `client_config::set_executor_pool_size()` sets the number of its threads. A continuation that blocks occupies one of them.
+You can attach a continuation to the future of a call with `then()`:
 
-Do not rely on one of the two threads: which one it is depends on the call and on the time.
+```c++
+map->get<std::string, std::string>("key").then([](boost::future<boost::optional<std::string>> f) {
+    std::cout << f.get().value_or("no value") << std::endl;
+});
+```
 
-With another launch policy or an executor of your own, that decides where the continuation runs.
+**Earlier versions gave each such continuation a thread of its own. If yours blocks, add `boost::launch::async`, as shown below.**
+
+Without a launch policy, the continuation runs
+
+- usually on the thread that calls `get()` of the `boost::future` which `then()` returned, if it does so before the result of the call is there. The continuation then sees the `thread_local` data and the locks of this thread, an interruption of this `boost::thread` can end it, and the shutdown of the client does not wait for it.
+- otherwise on a thread of the user executor of the client. This is so if nobody waits, with `wait()`, `wait_for()` and a `boost::shared_future`, for most continuations behind `unwrap()`, and if the result is already there when you call `then()`.
+- on a new thread, if the client is already shut down when you call `then()`.
+
+Do not rely on one of the first two: which one it is depends on the call and on the time.
+
+With `boost::launch::sync`, the thread that calls `then()` runs the continuation if the result is already there, also after the shutdown of the client. If it is not there, the rules above hold.
+
+The above is about the futures that the client returns. The future that `then()` returns is one of Boost: a second continuation, attached to it without a launch policy, gets a new thread. The futures of `new_client()` and `hazelcast_client::shutdown()` give each continuation without a launch policy a new thread, too.
+
+#### Continuations that block
+
+The user executor has two threads for each processor, or as many as you set with `client_config::set_executor_pool_size()`. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
+
+A continuation can call the client and wait for the result with `get()`. That needs no other thread. The following does, so do not wait for it in a continuation without a thread of its own:
+
+- something that another continuation does, such as a latch that it counts down.
+- the creation of a data structure: the first call of `get_map()`, `get_queue()` and the like for its name. Get your data structures before.
+- `wait()` or `wait_for()` instead of `get()`.
+- a future that you made of one that `then()` returned: with a second `then()`, with `unwrap()` or with `share()`. The `get()` of what the first `then()` returned is fine.
+- `shutdown().get()`: it waits for all continuations, and so for this one, whatever the number of threads.
+
+A continuation that waits for one of these, or that takes long, should have a thread of its own:
+
+```c++
+map->get<std::string, std::string>("key").then(boost::launch::async, [](boost::future<boost::optional<std::string>> f) {
+    // May block. Each such continuation starts a thread.
+});
+```
+
+You can also give an executor of your own to `then()`.
 
 ## 7.2. C++ Client Operation Modes
 

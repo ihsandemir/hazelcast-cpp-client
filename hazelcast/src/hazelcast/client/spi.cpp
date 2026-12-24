@@ -181,6 +181,14 @@ ProxyManager::release_proxies()
     }
 }
 
+std::shared_ptr<util::hz_thread_pool>
+ProxyManager::user_executor() const
+{
+    // Counted on the anchor of this thread, @see SerializingProxy
+    auto& pool = client_.get_client_execution_service().share_user_executor();
+    return { client_.get_invocation_anchors()->of_this_thread(), pool.get() };
+}
+
 boost::future<void>
 ProxyManager::initialize(const std::shared_ptr<ClientProxy>& client_proxy)
 {
@@ -255,7 +263,7 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
         }
         throw;
     }
-    return boost::make_ready_future();
+    return impl::ready_void_future(user_executor());
 }
 
 ClientContext::ClientContext(const client::hazelcast_client& hazelcast_client)
@@ -1979,6 +1987,13 @@ ClientExecutionServiceImpl::ClientExecutionServiceImpl(
     (void)name;
 }
 
+ClientExecutionServiceImpl::~ClientExecutionServiceImpl()
+{
+    // A future may keep it longer than this. Without its threads: one of them
+    // could drop the last reference then, and would have to join itself.
+    shutdown_thread_pool(user_executor_.get());
+}
+
 void
 ClientExecutionServiceImpl::start()
 {
@@ -2051,6 +2066,83 @@ ClientExecutionServiceImpl::shutdown_thread_pool(
         return;
     }
     pool->close();
+}
+
+namespace {
+/// The innermost scope of this thread
+thread_local const default_executor::launch_scope* current_launch_scope =
+  nullptr;
+/// Set when the default_executor is asked whether it is closed
+thread_local bool default_executor_was_asked = false;
+} // namespace
+
+default_executor::launch_scope::launch_scope(
+  bool here,
+  util::hz_thread_pool* pool,
+  void (*prepare)(boost::detail::shared_state_base*),
+  boost::detail::shared_state_base* state)
+  : here_(here)
+  , pool_(pool)
+  , prepare_(prepare)
+  , state_(state)
+  , outer_(current_launch_scope)
+{
+    current_launch_scope = this;
+}
+
+default_executor::launch_scope::~launch_scope()
+{
+    current_launch_scope = outer_;
+}
+
+const boost::shared_ptr<boost::executors::executor>&
+default_executor::instance()
+{
+    // Never freed: a future may be used after the static objects are gone
+    static const auto* const pointer =
+      new boost::shared_ptr<boost::executors::executor>(
+        boost::shared_ptr<void>(), new default_executor());
+    return *pointer;
+}
+
+bool
+default_executor::is_behind(boost::executors::executor& of_continuation)
+{
+    default_executor_was_asked = false;
+    of_continuation.closed();
+    return default_executor_was_asked;
+}
+
+bool
+default_executor::closed()
+{
+    default_executor_was_asked = true;
+    return false;
+}
+
+void
+default_executor::submit(work&& closure)
+{
+    auto* scope = current_launch_scope;
+    if (scope && scope->here_) {
+        // What the continuation launches is not in the scope
+        launch_scope none(false, nullptr);
+        closure();
+        return;
+    }
+    if (scope && scope->prepare_) {
+        auto prepare = scope->prepare_;
+        auto* state = scope->state_;
+        auto run = std::move(closure);
+        closure = work([prepare, state, run]() mutable {
+            prepare(state);
+            run();
+        });
+    }
+    if (scope && scope->pool_ && scope->pool_->try_submit_frequent(closure)) {
+        return;
+    }
+    boost::thread(std::move(closure)).detach();
 }
 
 #ifdef __linux__
@@ -2185,6 +2277,12 @@ ClientInvocation::~ClientInvocation()
             result->abandon();
         }
     }
+}
+
+util::hz_thread_pool&
+ClientInvocation::user_executor() const
+{
+    return anchor_->execution_service->get_user_executor();
 }
 
 boost::future<protocol::ClientMessage>
@@ -3675,7 +3773,9 @@ listener_service_impl::register_listener(
     auto task = boost::packaged_task<boost::uuids::uuid()>([=]() {
         return register_listener_internal(listener_message_codec, handler);
     });
-    auto f = task.get_future();
+    auto f = on_user_executor(
+      task.get_future(),
+      client_context_.get_client_execution_service().share_user_executor());
     registration_executor_->submit(std::move(task));
     return f;
 }
@@ -3688,7 +3788,9 @@ listener_service_impl::deregister_listener(boost::uuids::uuid registration_id)
 
     boost::packaged_task<bool()> task(
       [=]() { return deregister_listener_internal(registration_id); });
-    auto f = task.get_future();
+    auto f = on_user_executor(
+      task.get_future(),
+      client_context_.get_client_execution_service().share_user_executor());
     registration_executor_->submit(std::move(task));
     return f;
 }
@@ -4027,7 +4129,7 @@ public:
     {
     }
 
-    void set_owner(std::shared_ptr<void>) override {}
+    void set_owner(std::shared_ptr<result_owner>) override {}
 
     bool is_needed_without_future() const override { return true; }
 

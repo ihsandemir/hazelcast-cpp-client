@@ -962,6 +962,8 @@ sql_result::sql_result(
   std::shared_ptr<sql_page> first_page,
   int32_t cursor_buffer_size)
   : client_guard_(client_context->get_lifetime_guard())
+  , user_executor_(
+      client_context->get_client_execution_service().share_user_executor())
   , client_context_(client_context)
   , service_(service)
   , serialization_service_(&client_context->get_serialization_service())
@@ -1139,7 +1141,7 @@ boost::future<void>
 sql_result::close()
 {
     if (closed_) {
-        return boost::make_ready_future();
+        return spi::impl::ready_void_future(user_executor_);
     }
 
     auto release_resources = [this]() {
@@ -1158,7 +1160,7 @@ sql_result::close()
         // The member closed the cursor when it sent the last page, or when the
         // client disconnected
         release_resources();
-        return boost::make_ready_future();
+        return spi::impl::ready_void_future(user_executor_);
     }
 
     try {
@@ -1174,7 +1176,7 @@ sql_result::close()
     }
 
     // This should not be reached.
-    return boost::make_ready_future();
+    return spi::impl::ready_void_future(user_executor_);
 }
 
 boost::future<std::shared_ptr<sql_page>>
@@ -1186,15 +1188,17 @@ sql_result::fetch_page(const page_iterator& iterator)
 
     if (client_guard_->is_closed()) {
         iterator.state_->in_progress = false;
-        return boost::make_exceptional_future<std::shared_ptr<sql_page>>(
-          hazelcast_sql_exception(
-            "sql_result::fetch_page",
-            connection_manager_->get_client_uuid(),
-            static_cast<int32_t>(impl::sql_error_code::GENERIC),
-            std::string("The client is destroyed"),
-            boost::none,
-            std::make_exception_ptr(exception::hazelcast_client_not_active(
-              "sql_result::fetch_page", "The client is destroyed"))));
+        return spi::impl::on_user_executor(
+          boost::make_exceptional_future<std::shared_ptr<sql_page>>(
+            hazelcast_sql_exception(
+              "sql_result::fetch_page",
+              connection_manager_->get_client_uuid(),
+              static_cast<int32_t>(impl::sql_error_code::GENERIC),
+              std::string("The client is destroyed"),
+              boost::none,
+              std::make_exception_ptr(exception::hazelcast_client_not_active(
+                "sql_result::fetch_page", "The client is destroyed")))),
+          user_executor_);
     }
 
     return service_->fetch_page(query_id_,
@@ -1273,7 +1277,8 @@ boost::future<std::shared_ptr<sql_page>>
 sql_result::page_iterator::next()
 {
     if (auto page = take_first_page()) {
-        return spi::impl::ready_future(std::move(page));
+        return spi::impl::ready_future(std::move(page),
+                                       result_->user_executor_);
     }
 
     if (state_->in_progress) {

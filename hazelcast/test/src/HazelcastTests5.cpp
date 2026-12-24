@@ -5922,9 +5922,17 @@ TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
     ASSERT_EQ(0, store_->size());
 }
 
+/// For a client that is not known
+template<typename T>
+static boost::future<T>
+ready_future_of_thread(T value)
+{
+    return spi::impl::ready_future_of_thread(
+      std::move(value), std::shared_ptr<util::hz_thread_pool>(), nullptr);
+}
+
 TEST(ready_future_test, of_a_thread_do_not_share_their_values)
 {
-    using spi::impl::ready_future_of_thread;
     auto first = ready_future_of_thread(std::string("first"));
     auto second = ready_future_of_thread(std::string("second"));
     ASSERT_TRUE(first.is_ready());
@@ -5946,7 +5954,7 @@ TEST(ready_future_test, of_a_thread_do_not_share_their_values)
 TEST(ready_future_test, of_a_thread_takes_a_continuation_each_time)
 {
     for (int i = 0; i < 3; ++i) {
-        auto next = spi::impl::ready_future_of_thread(i).then(
+        auto next = ready_future_of_thread(i).then(
           boost::launch::sync,
           [](boost::future<int> f) { return f.get() + 1; });
         ASSERT_EQ(i + 1, next.get());
@@ -5956,7 +5964,7 @@ TEST(ready_future_test, of_a_thread_takes_a_continuation_each_time)
 TEST(ready_future_test, of_a_thread_is_read_by_another_thread)
 {
     for (int i = 0; i < 100; ++i) {
-        auto future = spi::impl::ready_future_of_thread(std::to_string(i));
+        auto future = ready_future_of_thread(std::to_string(i));
         std::string value;
         std::thread([&value](boost::future<std::string> f) { value = f.get(); },
                     std::move(future))
@@ -6468,9 +6476,14 @@ protected:
 
     std::shared_ptr<util::lifetime_guard> guard_ =
       std::make_shared<util::lifetime_guard>();
-    std::shared_ptr<protocol::ClientMessage> response_ =
-      std::make_shared<protocol::ClientMessage>(
-        protocol::codec::client_ping_encode());
+    /// For a result beside others: its thread may still read the message
+    static std::shared_ptr<protocol::ClientMessage> new_response()
+    {
+        return std::make_shared<protocol::ClientMessage>(
+          protocol::codec::client_ping_encode());
+    }
+
+    std::shared_ptr<protocol::ClientMessage> response_ = new_response();
 };
 
 TEST_F(decoded_invocation_result_test,
@@ -6989,7 +7002,7 @@ TEST_F(continuation_reader_test, then_decodes_only_for_what_it_runs_itself)
               return 7;
           },
           guard_);
-        EXPECT_TRUE(result->set_value(response_, false));
+        EXPECT_TRUE(result->set_value(new_response(), false));
         return spi::impl::future_of(result);
     };
     auto me = std::this_thread::get_id();
@@ -7213,6 +7226,435 @@ TEST_F(continuation_reader_test,
 
     responder.join();
     ASSERT_EQ(0, wrong);
+}
+
+/// Takes the place of an invocation
+class owner_with_pool : public spi::impl::result_owner
+{
+public:
+    explicit owner_with_pool(std::size_t threads)
+      : pool_(std::make_shared<util::hz_thread_pool>(threads))
+    {
+    }
+
+    ~owner_with_pool() override { pool_->close(); }
+
+    util::hz_thread_pool& user_executor() const override { return *pool_; }
+
+    const std::shared_ptr<util::hz_thread_pool>& pool() const { return pool_; }
+
+private:
+    std::shared_ptr<util::hz_thread_pool> pool_;
+};
+
+/**
+ * Continuations without a launch policy, with a user executor of one thread.
+ */
+class default_policy_test : public decoded_invocation_result_test
+{
+protected:
+    default_policy_test()
+      : owner_(std::make_shared<owner_with_pool>(1))
+    {
+        auto id = std::make_shared<boost::promise<std::thread::id>>();
+        auto future = id->get_future();
+        pool().submit([id]() { id->set_value(std::this_thread::get_id()); });
+        pool_thread_ = future.get();
+    }
+
+    ~default_policy_test() override
+    {
+        // As the client does before it drops the pool
+        if (owner_) {
+            pool().close();
+        }
+    }
+
+    boost::shared_ptr<spi::impl::decoded_invocation_result<int, decoder_t>>
+    make_owned_result()
+    {
+        auto result =
+          make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+        result->set_owner(owner_);
+        return result;
+    }
+
+    /// The future of a result whose response is there
+    boost::future<int> make_ready()
+    {
+        auto result = make_owned_result();
+        EXPECT_TRUE(result->set_value(new_response(), false));
+        return spi::impl::future_of(result);
+    }
+
+    util::hz_thread_pool& pool() { return owner_->user_executor(); }
+
+    static std::thread::id this_thread() { return std::this_thread::get_id(); }
+
+    std::shared_ptr<owner_with_pool> owner_;
+    std::thread::id pool_thread_;
+};
+
+TEST_F(default_policy_test, a_continuation_that_nobody_waits_for_uses_the_pool)
+{
+    auto result = make_owned_result();
+    std::atomic<int> calls{ 0 };
+    auto future = spi::impl::future_of(result).then([&](boost::future<int> f) {
+        ++calls;
+        f.get();
+        return this_thread();
+    });
+
+    ASSERT_FALSE(result->set_value(new_response(), false));
+    pool().submit([result]() { result->set_value(new_response(), true); });
+    future.wait();
+
+    ASSERT_EQ(pool_thread_, future.get());
+    ASSERT_EQ(1, calls);
+}
+
+TEST_F(default_policy_test, the_thread_that_reads_the_continuation_runs_it)
+{
+    auto result = make_owned_result();
+    std::atomic<int> calls{ 0 };
+    auto future = spi::impl::future_of(result).then([&](boost::future<int> f) {
+        ++calls;
+        f.get();
+        return this_thread();
+    });
+    std::thread responder([&] {
+        // Accepted as soon as the reader waits
+        while (!result->set_value(new_response(), false)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    auto ran_on = future.get();
+
+    responder.join();
+    ASSERT_EQ(this_thread(), ran_on);
+    ASSERT_EQ(1, calls);
+}
+
+TEST_F(default_policy_test, then_does_not_run_it_if_the_result_is_there)
+{
+    std::atomic<int> calls{ 0 };
+    auto future = make_ready().then([&](boost::future<int> f) {
+        ++calls;
+        f.get();
+        return this_thread();
+    });
+
+    ASSERT_EQ(pool_thread_, future.get());
+    ASSERT_EQ(1, calls);
+}
+
+TEST_F(default_policy_test, the_pool_decodes_the_result_that_is_there)
+{
+    // then() does not wait for a decoder which waits for another request
+    std::thread::id decoded_on;
+    auto result = make_result(
+      [&](protocol::ClientMessage&) -> int {
+          decoded_on = this_thread();
+          throw std::runtime_error("bad response");
+      },
+      guard_);
+    result->set_owner(owner_);
+    ASSERT_TRUE(result->set_value(new_response(), false));
+
+    auto future = spi::impl::future_of(result).then(
+      [](boost::future<int> f) { return f.has_exception(); });
+
+    ASSERT_TRUE(future.get());
+    ASSERT_EQ(pool_thread_, decoded_on);
+}
+
+TEST_F(default_policy_test, then_can_come_while_the_outcome_arrives)
+{
+    // The invocation becomes the owner right before it delivers, if the result
+    // is needed without the future. ThreadSanitizer reports it if then() looks
+    // at the owner before the outcome is there.
+    constexpr int ROUNDS = 20000;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    std::atomic<int> calls{ 0 };
+    int rounds = 0;
+    for (; rounds < ROUNDS && std::chrono::steady_clock::now() < deadline;
+         ++rounds) {
+        auto result =
+          make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+        auto future = spi::impl::future_of(result);
+        pool().submit([this, result]() {
+            result->set_owner(owner_);
+            if (!result->set_value(new_response(), false)) {
+                result->set_value(new_response(), true);
+            }
+        });
+        for (std::atomic<int> pause{ rounds % 500 }; pause > 0; --pause) {
+        }
+
+        ASSERT_EQ(7,
+                  future
+                    .then([&calls](boost::future<int> f) {
+                        ++calls;
+                        return f.get();
+                    })
+                    .get());
+    }
+    ASSERT_EQ(rounds, calls);
+}
+
+TEST_F(default_policy_test, launch_async_needs_no_thread_of_the_pool)
+{
+    // The only thread of the pool blocks in a continuation
+    boost::latch go(1);
+    auto blocked = make_ready().then([&go](boost::future<int>) { go.wait(); });
+
+    auto run = [](boost::future<int> f) {
+        f.get();
+        return this_thread();
+    };
+    auto after =
+      make_ready().then(boost::launch::async, [run](boost::future<int> f) {
+          return run(std::move(f));
+      });
+    auto result = make_owned_result();
+    auto before = spi::impl::future_of(result).then(
+      boost::launch::async,
+      [run](boost::future<int> f) { return run(std::move(f)); });
+    result->set_value(new_response(), true);
+    auto timeout = boost::chrono::seconds(120);
+    bool ended = after.wait_for(timeout) == boost::future_status::ready &&
+                 before.wait_for(timeout) == boost::future_status::ready;
+    go.count_down();
+    // It may still use the latch
+    blocked.wait();
+
+    ASSERT_TRUE(ended);
+    auto thread_after = after.get();
+    auto thread_before = before.get();
+    for (auto& id : { thread_after, thread_before }) {
+        ASSERT_NE(pool_thread_, id);
+        ASSERT_NE(this_thread(), id);
+    }
+}
+
+TEST_F(default_policy_test, a_new_thread_runs_it_after_the_client_is_gone)
+{
+    auto of_a_call = make_ready();
+    auto of_a_hit = spi::impl::ready_future(7, owner_->pool());
+    pool().close();
+    owner_.reset();
+
+    auto run = [](boost::future<int> f) {
+        f.get();
+        return this_thread();
+    };
+    auto first =
+      of_a_call.then([run](boost::future<int> f) { return run(std::move(f)); })
+        .get();
+    auto second =
+      of_a_hit.then([run](boost::future<int> f) { return run(std::move(f)); })
+        .get();
+    ASSERT_NE(this_thread(), first);
+    ASSERT_NE(this_thread(), second);
+}
+
+TEST_F(default_policy_test, a_chain_can_be_extended_when_it_is_done)
+{
+    // Each one refers to the executor of the one before in Boost.
+    // AddressSanitizer reports a use after free if ours gets into that.
+    auto next = [](boost::future<int> f) { return f.get() + 1; };
+    auto future = make_ready();
+    for (int i = 0; i < 10; ++i) {
+        future = future.then(
+          [next](boost::future<int> f) { return next(std::move(f)); });
+        future.wait();
+        // Lets the state before this one go
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    ASSERT_EQ(17, future.get());
+}
+
+TEST_F(default_policy_test, the_executor_of_the_user_stays_in_a_chain)
+{
+    auto own = std::make_shared<util::hz_thread_pool>(1);
+    std::thread::id first;
+    auto second = make_ready()
+                    .then(*own,
+                          [&](boost::future<int> f) {
+                              first = this_thread();
+                              return f.get();
+                          })
+                    .then([](boost::future<int> f) {
+                        f.get();
+                        return this_thread();
+                    })
+                    .get();
+
+    ASSERT_NE(pool_thread_, first);
+    ASSERT_EQ(first, second);
+    own->close();
+}
+
+TEST_F(default_policy_test, a_continuation_can_make_the_next_call)
+{
+    for (int i = 0; i < 1000; ++i) {
+        auto first = make_owned_result();
+        auto second = make_owned_result();
+        auto future = spi::impl::future_of(first)
+                        .then([second](boost::future<int> f) {
+                            f.get();
+                            return spi::impl::future_of(second);
+                        })
+                        .unwrap();
+        pool().submit([first]() { first->set_value(new_response(), true); });
+        pool().submit([second]() {
+            if (!second->set_value(new_response(), false)) {
+                second->set_value(new_response(), true);
+            }
+        });
+
+        ASSERT_EQ(7, future.get());
+    }
+}
+
+TEST_F(default_policy_test, the_shutdown_runs_the_queued_ones)
+{
+    constexpr int COUNT = 1000;
+    boost::latch go(1);
+    std::atomic<int> calls{ 0 };
+    pool().submit([&go]() { go.wait(); });
+    std::vector<boost::future<int>> futures;
+    for (int i = 0; i < COUNT; ++i) {
+        futures.push_back(make_ready().then([&calls](boost::future<int> f) {
+            ++calls;
+            return f.get();
+        }));
+    }
+    std::thread closer([this]() { pool().close(); });
+    go.count_down();
+    closer.join();
+
+    ASSERT_EQ(COUNT, calls);
+    for (auto& future : futures) {
+        ASSERT_EQ(7, future.get());
+    }
+}
+
+TEST_F(default_policy_test, one_that_blocks_holds_up_no_other_of_the_same_call)
+{
+    owner_ = std::make_shared<owner_with_pool>(2);
+    auto result = make_owned_result();
+    auto shared = spi::impl::future_of(result).share();
+    boost::latch go(1);
+    auto first = shared.then([&go](boost::shared_future<int>) { go.wait(); });
+    auto second =
+      shared.then([](boost::shared_future<int> f) { return f.get(); });
+
+    pool().submit([result]() { result->set_value(new_response(), true); });
+    bool ended = second.wait_for(boost::chrono::seconds(120)) ==
+                 boost::future_status::ready;
+    go.count_down();
+    first.wait();
+
+    ASSERT_TRUE(ended);
+    ASSERT_EQ(7, second.get());
+}
+
+TEST_F(default_policy_test, a_thread_can_use_two_clients_in_turn)
+{
+    // It keeps the state of its last ready future for the next one
+    owner_with_pool other(1);
+    auto pool_of = [](owner_with_pool& owner) {
+        return spi::impl::ready_future_of_thread(
+                 7, owner.pool(), &owner.user_executor())
+          .then([](boost::future<int> f) {
+              f.get();
+              return this_thread();
+          })
+          .get();
+    };
+    auto other_thread = pool_of(other);
+
+    ASSERT_NE(pool_thread_, other_thread);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(pool_thread_, pool_of(*owner_));
+        ASSERT_EQ(other_thread, pool_of(other));
+    }
+}
+
+TEST_F(default_policy_test, the_pool_is_told_that_no_outcome_comes)
+{
+    auto result = make_owned_result();
+    std::thread::id ran_on;
+    auto broken =
+      spi::impl::future_of(result).then([&ran_on](boost::future<int> f) {
+          ran_on = this_thread();
+          try {
+              f.get();
+          } catch (boost::broken_promise&) {
+              return true;
+          }
+          return false;
+      });
+
+    result->abandon();
+    broken.wait();
+
+    ASSERT_TRUE(broken.get());
+    ASSERT_EQ(pool_thread_, ran_on);
+}
+
+TEST_F(default_policy_test, a_future_of_boost_uses_the_pool_too)
+{
+    using spi::impl::on_user_executor;
+    auto run = [](boost::future<int> f) {
+        f.get();
+        return this_thread();
+    };
+    boost::promise<int> promise;
+    auto pending =
+      on_user_executor(promise.get_future(), owner_->pool())
+        .then([run](boost::future<int> f) { return run(std::move(f)); });
+    promise.set_value(1);
+    pending.wait();
+    ASSERT_EQ(pool_thread_, pending.get());
+
+    auto ready =
+      on_user_executor(boost::make_ready_future(1), owner_->pool())
+        .then([run](boost::future<int> f) { return run(std::move(f)); });
+    ASSERT_EQ(pool_thread_, ready.get());
+
+    ASSERT_THROW(on_user_executor(boost::make_exceptional_future<int>(
+                                    std::runtime_error("failed")),
+                                  owner_->pool())
+                   .get(),
+                 std::runtime_error);
+    ASSERT_NO_THROW(
+      on_user_executor(boost::make_ready_future(), owner_->pool()).get());
+}
+
+TEST_F(default_policy_test, a_ready_future_of_the_client_uses_the_pool)
+{
+    auto run = [](boost::future<int> f) {
+        f.get();
+        return this_thread();
+    };
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(
+          pool_thread_,
+          spi::impl::ready_future_of_thread(
+            i, owner_->pool(), &owner_->user_executor())
+            .then([run](boost::future<int> f) { return run(std::move(f)); })
+            .get());
+    }
+    ASSERT_THROW(
+      spi::impl::exceptional_future<int>(
+        boost::copy_exception(std::runtime_error("failed")), owner_->pool())
+        .get(),
+      std::runtime_error);
+    spi::impl::ready_void_future(owner_->pool()).get();
 }
 
 /**
@@ -7504,7 +7946,7 @@ protected:
         {
         }
 
-        void set_owner(std::shared_ptr<void>) override {}
+        void set_owner(std::shared_ptr<spi::impl::result_owner>) override {}
 
         bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
                        bool may_block) override
@@ -7713,7 +8155,7 @@ protected:
     class no_result : public spi::impl::invocation_result
     {
     public:
-        void set_owner(std::shared_ptr<void>) override {}
+        void set_owner(std::shared_ptr<spi::impl::result_owner>) override {}
         bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
                        bool) override
         {
@@ -8433,8 +8875,8 @@ TEST_F(handled_invocation_result_test, handles_the_response_without_a_future)
 
 TEST_F(handled_invocation_result_test, keeps_its_owner_as_long_as_the_future)
 {
-    auto invocation = std::make_shared<int>(0);
-    std::weak_ptr<int> owner = invocation;
+    auto invocation = std::make_shared<owner_with_pool>(1);
+    std::weak_ptr<owner_with_pool> owner = invocation;
     auto result = make_result();
 
     // What the invocation does with the outcome
@@ -8835,7 +9277,7 @@ protected:
           : is_costly_(is_costly)
         {
         }
-        void set_owner(std::shared_ptr<void>) override {}
+        void set_owner(std::shared_ptr<spi::impl::result_owner>) override {}
         bool is_needed_without_future() const override { return true; }
         bool is_costly_to_set() const override { return is_costly_; }
         bool set_value(const std::shared_ptr<protocol::ClientMessage>&,

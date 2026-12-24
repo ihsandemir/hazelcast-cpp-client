@@ -54,10 +54,10 @@ class HAZELCAST_API SerializingProxy
 {
 public:
     template<typename T>
-    static boost::future<void> to_void_future(boost::future<T> message_future)
+    boost::future<void> to_void_future(boost::future<T> message_future)
     {
-        return message_future.then(boost::launch::sync,
-                                   [](boost::future<T> f) { f.get(); });
+        return give_out(message_future.then(
+          boost::launch::sync, [](boost::future<T> f) { f.get(); }));
     }
 
     static boost::future<void> to_void_future(boost::future<void> future)
@@ -68,6 +68,42 @@ public:
 protected:
     SerializingProxy(spi::ClientContext& context,
                      const std::string& object_name);
+
+    /// The pointer counts its reference on the anchor of this thread: all calls
+    /// of the client would share one count otherwise
+    std::shared_ptr<util::hz_thread_pool> user_executor() const
+    {
+        return { invocation_anchors_->of_this_thread(), user_executor_ };
+    }
+
+    /// For a future which Boost made. The others, and the ready ones below,
+    /// need nothing. @see spi::impl::on_user_executor
+    template<typename T>
+    boost::future<T> give_out(boost::future<T> future) const
+    {
+        return spi::impl::on_user_executor(std::move(future), user_executor());
+    }
+
+    template<typename T>
+    boost::future<T> ready_future(T value) const
+    {
+        return spi::impl::ready_future(std::move(value), user_executor());
+    }
+
+    /// For a small value, @see spi::impl::ready_future_of_thread
+    template<typename T>
+    boost::future<T> ready_future_of_thread(T value) const
+    {
+        return spi::impl::ready_future_of_thread(
+          std::move(value),
+          invocation_anchors_->of_this_thread(),
+          user_executor_);
+    }
+
+    boost::future<void> ready_void_future() const
+    {
+        return spi::impl::ready_void_future(user_executor());
+    }
 
     boost::future<protocol::ClientMessage> invoke(
       protocol::ClientMessage& request);
@@ -198,12 +234,12 @@ protected:
             if (std::is_base_of<serialization::builtin_serializer,
                                 serialization::hz_serializer<T>>::value &&
                 data && data->total_size() <= largest_kept) {
-                return spi::impl::ready_future_of_thread(to_object<T>(data));
+                return ready_future_of_thread(to_object<T>(data));
             }
-            return spi::impl::ready_future(to_object<T>(data));
+            return ready_future(to_object<T>(data));
         } catch (...) {
-            return boost::make_exceptional_future<boost::optional<T>>(
-              boost::current_exception());
+            return spi::impl::exceptional_future<boost::optional<T>>(
+              boost::current_exception(), user_executor());
         }
     }
 
@@ -737,6 +773,8 @@ protected:
     spi::ClientContext& client_context_;
     // The proxy may be used after the client is destroyed
     std::shared_ptr<spi::impl::invocation_anchors> invocation_anchors_;
+    /// Every anchor keeps it alive
+    util::hz_thread_pool* user_executor_;
 
 private:
     /// For a key which is a number: a hit makes no data of it
