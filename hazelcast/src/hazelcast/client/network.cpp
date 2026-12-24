@@ -1494,7 +1494,8 @@ write_group::~write_group()
     try {
         write();
     } catch (...) {
-        // Only after another exception, or without memory: the calls time out
+        // Without memory only: the requests that are not written stay under way
+        // until their connections close or the client shuts down
     }
 }
 

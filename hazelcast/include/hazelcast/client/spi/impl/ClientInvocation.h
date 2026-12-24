@@ -248,8 +248,8 @@ private:
      * The request, if it was given as a shared pointer; embedded_message_ is
      * the request otherwise. A retry sends a copy of the request, because the
      * connection may still be writing it, and the copy goes to
-     * replaced_message_. So the first message never changes and is read
-     * without a lock until a retry has happened.
+     * replaced_message_. So the first message does not change once it was
+     * sent, and it is read without a lock until a retry has happened.
      */
     std::shared_ptr<protocol::ClientMessage> first_message_;
     protocol::ClientMessage embedded_message_;

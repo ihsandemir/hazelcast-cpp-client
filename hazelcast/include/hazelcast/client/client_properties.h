@@ -292,6 +292,11 @@ public:
      * invocations has been exceeded and a new invocation comes in, then
      * hazelcast will throw hazelcast_overload_exception <p/> By default it is
      * configured as INT32_MAX.
+     * <p/>
+     * A get_all or put_all of a map is one invocation for each partition that
+     * has some of the keys. If these are more than the maximum, the call always
+     * fails, unless BACKPRESSURE_BACKOFF_TIMEOUT_MILLIS lets it wait. A put_all
+     * that fails may have written some of its entries.
      */
     static const std::string MAX_CONCURRENT_INVOCATIONS;
     static const std::string MAX_CONCURRENT_INVOCATIONS_DEFAULT;
