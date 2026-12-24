@@ -1847,6 +1847,31 @@ TEST_F(ClientSerializationTest, testNullData)
     ASSERT_FALSE(ptr.has_value());
 }
 
+TEST_F(ClientSerializationTest, testPortableClassRegisteredByManyThreads)
+{
+    serialization_config serializationConfig;
+    for (int round = 0; round < 50; ++round) {
+        // Knows no class yet
+        serialization::pimpl::SerializationService service(
+          serializationConfig, get_schema_service());
+        boost::latch start(1);
+        std::vector<std::future<bool>> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.push_back(std::async(std::launch::async, [&, i]() {
+                start.wait();
+                TestNamedPortable written{ "portable", i };
+                auto read = service.to_object<TestNamedPortable>(
+                  service.to_data<TestNamedPortable>(written));
+                return read && read->name == "portable" && read->k == i;
+            }));
+        }
+        start.count_down();
+        for (auto& thread : threads) {
+            ASSERT_TRUE(thread.get());
+        }
+    }
+}
+
 TEST_F(ClientSerializationTest, testMorphingPortableV1ToV2Conversion)
 {
     serialization_config serializationConfig;

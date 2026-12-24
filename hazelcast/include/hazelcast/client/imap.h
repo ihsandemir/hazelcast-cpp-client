@@ -192,7 +192,7 @@ public:
     template<typename P>
     boost::future<void> remove_all(const P& predicate)
     {
-        return to_void_future(remove_all_internal(to_data<P>(predicate)));
+        return remove_all_internal(to_data<P>(predicate));
     }
 
     /**
@@ -688,66 +688,80 @@ public:
             return boost::make_ready_future(std::unordered_map<K, V>());
         }
 
+        const bool has_near_cache = is_near_cached();
+        std::unordered_map<K, V> near_cached;
         std::unordered_map<int, std::vector<serialization::pimpl::data>>
           partition_to_key_data;
         // group the request per server
         for (auto& key : keys) {
+            if (has_near_cache) {
+                try {
+                    auto value = find_in_near_cache<V>(
+                      key, [this](const serialization::pimpl::lookup_key& k) {
+                          return find_near_cached(k);
+                      });
+                    if (value) {
+                        near_cached.emplace(
+                          copy_of_key(key, std::is_copy_constructible<K>()),
+                          std::move(*value));
+                        continue;
+                    }
+                } catch (...) {
+                    return boost::make_exceptional_future<
+                      std::unordered_map<K, V>>(boost::current_exception());
+                }
+            }
             auto key_data = to_data<K>(key);
 
             auto partitionId = get_partition_id(key_data);
             partition_to_key_data[partitionId].push_back(std::move(key_data));
         }
+        if (partition_to_key_data.empty()) {
+            return spi::impl::ready_future(std::move(near_cached));
+        }
 
-        if (!is_near_cached()) {
-            auto collector = boost::make_shared<spi::impl::response_collector>(
-              partition_to_key_data.size());
-            // The merger may run after the proxy is destroyed
-            auto& serialization_service = serialization_service_;
-            auto number_of_keys = keys.size();
-            auto merger = [&serialization_service, number_of_keys](
-                            spi::impl::response_collector& responses) {
-                std::unordered_map<K, V> result;
-                result.reserve(number_of_keys);
-                responses.for_each_response(
-                  [&](protocol::ClientMessage& response) {
-                      response.for_each_entry(
-                        [&](boost::span<const byte> key,
-                            boost::span<const byte> value) {
-                            // it is guaranteed that all values are non-null
-                            result.emplace(
-                              std::move(
-                                serialization_service.template to_object<K>(key)
+        auto collector = boost::make_shared<spi::impl::response_collector>(
+          partition_to_key_data.size());
+        // The merger may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto number_of_keys = keys.size();
+        auto merger = [&serialization_service,
+                       number_of_keys,
+                       near_cached = std::move(near_cached)](
+                        spi::impl::response_collector& responses) mutable {
+            auto result = std::move(near_cached);
+            result.reserve(number_of_keys);
+            responses.for_each_response([&](protocol::ClientMessage& response) {
+                response.for_each_entry([&](boost::span<const byte> key,
+                                            boost::span<const byte> value) {
+                    // it is guaranteed that all values are non-null
+                    result.emplace(
+                      std::move(serialization_service.template to_object<K>(key)
                                   .value()),
-                              std::move(serialization_service
-                                          .template to_object<V>(value)
-                                          .value()));
-                        });
-                  });
-                return result;
-            };
-            auto future =
-              spi::impl::future_of_collected<std::unordered_map<K, V>>(
-                collector,
-                std::move(merger),
-                invocation_anchors_->guard_of_this_thread());
-            std::size_t index = 0;
-            for (auto& entry : partition_to_key_data) {
-                proxy::IMapImpl::get_all_data(
-                  entry.first,
-                  entry.second,
-                  spi::impl::response_collector::part_result(collector,
-                                                             index++));
-            }
-            return future;
-        }
-
-        std::vector<boost::future<EntryVector>> futures;
-        futures.reserve(partition_to_key_data.size());
+                      std::move(
+                        serialization_service.template to_object<V>(value)
+                          .value()));
+                });
+            });
+            return result;
+        };
+        auto future = spi::impl::future_of_collected<std::unordered_map<K, V>>(
+          collector,
+          std::move(merger),
+          invocation_anchors_->guard_of_this_thread());
+        std::size_t index = 0;
         for (auto& entry : partition_to_key_data) {
-            futures.push_back(get_all_internal(entry.first, entry.second));
+            auto result =
+              spi::impl::response_collector::part_result(collector, index++);
+            if (has_near_cache) {
+                result = boost::make_shared<
+                  map::impl::nearcache::near_cache_fill_result>(
+                  start_near_cache_fill(entry.second.front()),
+                  std::move(result));
+            }
+            proxy::IMapImpl::get_all_data(entry.first, entry.second, result);
         }
-
-        return to_object_map<K, V>(futures);
+        return future;
     }
 
     /**
@@ -962,7 +976,7 @@ public:
      */
     boost::future<void> add_index(const config::index_config& config)
     {
-        return to_void_future(proxy::IMapImpl::add_index_data(config));
+        return proxy::IMapImpl::add_index_data(config);
     }
 
     /**
@@ -982,7 +996,11 @@ public:
 
     boost::future<void> clear()
     {
-        return to_void_future(proxy::IMapImpl::clear_data());
+        if (get_near_cache()) {
+            return to_void_future(proxy::IMapImpl::clear_data());
+        }
+        auto request = protocol::codec::map_clear_encode(get_name());
+        return invoke_and_get_future<void>(request);
     }
 
     /**
@@ -1297,7 +1315,7 @@ protected:
         return proxy::IMapImpl::remove(key_data, value_data);
     }
 
-    virtual boost::future<protocol::ClientMessage> remove_all_internal(
+    virtual boost::future<void> remove_all_internal(
       const serialization::pimpl::data& predicate_data)
     {
         return proxy::IMapImpl::remove_all(predicate_data);
@@ -1352,13 +1370,6 @@ protected:
       const serialization::pimpl::data& key_data)
     {
         return proxy::IMapImpl::evict(key_data);
-    }
-
-    virtual boost::future<EntryVector> get_all_internal(
-      int partition_id,
-      const std::vector<serialization::pimpl::data>& partition_keys)
-    {
-        return proxy::IMapImpl::get_all_data(partition_id, partition_keys);
     }
 
 private:

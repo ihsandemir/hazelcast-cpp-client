@@ -1008,15 +1008,33 @@ ClientConnectionManagerImpl::trigger_cluster_reconnection()
     }
 }
 
+boost::optional<boost::uuids::uuid>
+ClientConnectionManagerImpl::next_member()
+{
+    if (!load_balancer_.round_robin_) {
+        auto member = load_balancer_.next_(client_.get_cluster());
+        return member ? boost::make_optional(member->get_uuid()) : boost::none;
+    }
+    using members = std::vector<const member*>;
+    return client_.get_client_cluster_service().visit_members(
+      [this](const members& all) -> boost::optional<boost::uuids::uuid> {
+          if (all.empty()) {
+              return boost::none;
+          }
+          auto turn = next_member_.fetch_add(1, std::memory_order_relaxed);
+          return all[turn % all.size()]->get_uuid();
+      });
+}
+
 std::shared_ptr<Connection>
 ClientConnectionManagerImpl::get_random_connection()
 {
     if (smart_routing_enabled_) {
-        auto member = load_balancer_.next_(client_.get_cluster());
+        auto member = next_member();
         if (!member) {
             return nullptr;
         }
-        auto connection = get_connection(member->get_uuid());
+        auto connection = get_connection(*member);
         if (connection) {
             return connection;
         }

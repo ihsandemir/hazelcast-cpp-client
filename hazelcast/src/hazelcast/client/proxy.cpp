@@ -1749,12 +1749,15 @@ IMapImpl::remove(const serialization::pimpl::data& key,
     return invoke_write_and_get_future<bool>(request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::remove_all(const serialization::pimpl::data& predicate_data)
 {
     auto request =
       protocol::codec::map_removeall_encode(get_name(), predicate_data);
-    return invoke_and_clear_near_cache(request);
+    if (get_near_cache()) {
+        return to_void_future(invoke_and_clear_near_cache(request));
+    }
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<void>
@@ -1982,14 +1985,6 @@ IMapImpl::evict_all()
     return invoke_and_clear_near_cache(request);
 }
 
-boost::future<EntryVector>
-IMapImpl::get_all_data(int partition_id,
-                       const std::vector<serialization::pimpl::data>& keys)
-{
-    auto request = protocol::codec::map_getall_encode(get_name(), keys);
-    return invoke_and_get_future<EntryVector>(request, partition_id);
-}
-
 void
 IMapImpl::get_all_data(
   int partition_id,
@@ -2069,11 +2064,11 @@ IMapImpl::values_request(
                                                                  predicate);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::add_index_data(const config::index_config& config)
 {
     auto request = protocol::codec::map_addindex_encode(get_name(), config);
-    return invoke(request);
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<int>

@@ -487,10 +487,6 @@ public:
 private:
     static constexpr const char* SERVICE_NAME = "hz:raft:countDownLatchService";
 
-    boost::future<int32_t> get_round();
-
-    void count_down(int round, boost::uuids::uuid invocation_uid);
-
     client::protocol::ClientMessage await_request(
       std::chrono::milliseconds timeout);
 };
@@ -1364,11 +1360,21 @@ public:
     {
         auto proxy_name = without_default_group_name(name);
         auto object_name = object_name_for_proxy(proxy_name);
-        return get_group_id(proxy_name, object_name)
-          .then([=](boost::future<raft_group_id> f) {
-              auto group_id = f.get();
-              return create<T>(std::move(group_id), proxy_name, object_name);
-          });
+        auto decoder = [=](client::protocol::ClientMessage& response) {
+            return create<T>(
+              std::move(*response.get_first_var_sized_field<raft_group_id>()),
+              proxy_name,
+              object_name);
+        };
+        // Runs in the get of the future, or on an executor thread before a
+        // continuation. For a semaphore it waits for another request. It does
+        // not run before the future gets ready: that would take an executor
+        // thread, and the caller may be the only one.
+        auto result =
+          client::spi::impl::make_decoded_result<std::shared_ptr<T>>(
+            std::move(decoder), client_guard());
+        request_group_id(proxy_name, object_name, result);
+        return client::spi::impl::future_of(std::move(result));
     }
 
 private:
@@ -1426,6 +1432,14 @@ private:
 
     boost::future<raft_group_id> get_group_id(const std::string& proxy_name,
                                               const std::string& object_name);
+
+    /// Closed before the client destroys what a decoder uses
+    std::shared_ptr<util::lifetime_guard> client_guard() const;
+
+    void request_group_id(
+      const std::string& proxy_name,
+      const std::string& object_name,
+      const boost::shared_ptr<client::spi::impl::invocation_result>& result);
 };
 
 /**

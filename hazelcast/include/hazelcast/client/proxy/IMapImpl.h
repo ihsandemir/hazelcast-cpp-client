@@ -149,7 +149,7 @@ protected:
     boost::future<bool> remove(const serialization::pimpl::data& key,
                                const serialization::pimpl::data& value);
 
-    boost::future<protocol::ClientMessage> remove_all(
+    boost::future<void> remove_all(
       const serialization::pimpl::data& predicate_data);
 
     boost::future<void> delete_entry(const serialization::pimpl::data& key);
@@ -216,10 +216,6 @@ protected:
 
     boost::future<bool> evict(const serialization::pimpl::data& key);
 
-    boost::future<EntryVector> get_all_data(
-      int partition_id,
-      const std::vector<serialization::pimpl::data>& keys);
-
     void get_all_data(
       int partition_id,
       const std::vector<serialization::pimpl::data>& keys,
@@ -249,8 +245,7 @@ protected:
     protocol::ClientMessage values_request(
       protocol::codec::holder::paging_predicate_holder const& predicate);
 
-    boost::future<protocol::ClientMessage> add_index_data(
-      const config::index_config& config);
+    boost::future<void> add_index_data(const config::index_config& config);
 
     void put_all_data(
       int partition_id,

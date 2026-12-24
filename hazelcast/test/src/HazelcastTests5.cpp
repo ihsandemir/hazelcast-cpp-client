@@ -4218,6 +4218,23 @@ TEST_P(ClientMapTest, testExtendedAsciiString)
     ASSERT_EQ(value, actualValue.value());
 }
 
+TEST_P(ClientMapTest, gets_the_same_proxy_until_it_is_destroyed)
+{
+    auto name = get_test_name() + "_proxy";
+    auto map = client_.get_map(name).get();
+    ASSERT_EQ(map, client_.get_map(name).get());
+    ASSERT_NE(map, client_.get_map(name + "2").get());
+    // A structure of another kind may have the same name
+    ASSERT_EQ(name, client_.get_queue(name).get()->get_name());
+    map->put(1, 1).get();
+
+    map->destroy().get();
+
+    auto created_again = client_.get_map(name).get();
+    ASSERT_NE(map, created_again);
+    ASSERT_EQ(0, created_again->size().get());
+}
+
 TEST_P(ClientMapTest, testWithGetDistrubtedObject)
 {
     auto tmp_imap = client_.get_distributed_object<imap>(get_test_name()).get();
@@ -6622,6 +6639,122 @@ TEST_F(near_cache_race_test, a_read_which_was_overtaken_leaves_the_others_alone)
     ASSERT_FALSE(read(2));
     ASSERT_TRUE(read(2));
     ASSERT_EQ(0, old_values_);
+}
+
+/**
+ * Fills the near cache with the entries of a response. The outcome goes to a
+ * collector.
+ */
+class near_cache_fill_result_test : public near_cache_fill_test
+{
+protected:
+    using entries_t = std::vector<std::pair<data, data>>;
+
+    /// @return the future of the number of entries in the response
+    boost::future<int> read()
+    {
+        auto collector = boost::make_shared<spi::impl::response_collector>(1);
+        auto future = spi::impl::future_of_collected<int>(
+          collector,
+          [](spi::impl::response_collector& responses) {
+              int count = 0;
+              responses.for_each_response(
+                [&](protocol::ClientMessage& response) {
+                    response.for_each_entry(
+                      [&](boost::span<const byte>, boost::span<const byte>) {
+                          ++count;
+                      });
+                });
+              return count;
+          },
+          nullptr);
+        result_ =
+          boost::make_shared<map::impl::nearcache::near_cache_fill_result>(
+            fill(near_cache_, key_, true),
+            spi::impl::response_collector::part_result(collector, 0));
+        return future;
+    }
+
+    static std::shared_ptr<protocol::ClientMessage> response(
+      const entries_t& entries)
+    {
+        // The constructor writes this header; its length does not matter here.
+        // A copy, since make_shared takes a reference, for which C++14 needs a
+        // definition of the constant.
+        size_t header = protocol::ClientMessage::REQUEST_HEADER_LEN;
+        auto message = std::make_shared<protocol::ClientMessage>(header);
+        message->set(entries, true);
+        return message;
+    }
+
+    entries_t two_entries_{ { make_data(1), make_data(11) },
+                            { make_data(2), make_data(12) } };
+    boost::shared_ptr<spi::impl::invocation_result> result_;
+};
+
+TEST_F(near_cache_fill_result_test, keeps_the_entries_and_passes_them_on)
+{
+    auto future = read();
+    ASSERT_TRUE(result_->is_needed_without_future());
+
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+
+    ASSERT_EQ(2U, plain_->entries_.size());
+    ASSERT_EQ(make_data(11), *cached());
+    ASSERT_EQ(2, future.get());
+
+    fill next(near_cache_, key_, true);
+    arrive(next, 3);
+    ASSERT_EQ(make_data(3), *cached());
+}
+
+TEST_F(near_cache_fill_result_test, drops_all_entries_after_an_invalidation)
+{
+    auto future = read();
+    // Of any key with the same mark
+    near_cache_->invalidate(std::make_shared<data>(make_data(9)));
+
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+
+    ASSERT_TRUE(plain_->entries_.empty());
+    ASSERT_EQ(2, future.get());
+}
+
+TEST_F(near_cache_fill_result_test, fills_once_when_the_call_is_repeated)
+{
+    auto next = read().then(boost::launch::sync,
+                            [](boost::future<int> f) { return f.get(); });
+
+    ASSERT_FALSE(result_->set_value(response(two_entries_), false));
+    ASSERT_EQ(2U, plain_->entries_.size());
+    // What happens until then must not be undone
+    plain_->clear();
+    ASSERT_TRUE(result_->set_value(response(two_entries_), true));
+
+    ASSERT_TRUE(plain_->entries_.empty());
+    ASSERT_EQ(2, next.get());
+}
+
+TEST_F(near_cache_fill_result_test, frees_the_mark_when_the_read_fails)
+{
+    auto failed = read();
+    ASSERT_TRUE(result_->set_exception(
+      boost::copy_exception(std::logic_error("failed")), false));
+    ASSERT_THROW(failed.get(), std::logic_error);
+
+    auto refused = read();
+    plain_->fail_ = true;
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+    plain_->fail_ = false;
+    ASSERT_THROW(refused.get(), std::logic_error);
+
+    auto abandoned = read();
+    result_->abandon();
+    ASSERT_THROW(abandoned.get(), boost::broken_promise);
+
+    auto next = read();
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+    ASSERT_EQ(make_data(11), *cached());
 }
 
 /**

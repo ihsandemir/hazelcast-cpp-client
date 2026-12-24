@@ -128,9 +128,13 @@ public:
      * Delivers the outcome to the given result instead of a future. Takes the
      * caller's pointer to the invocation, so that the call takes no further
      * one from the invocation itself.
+     *
+     * @param may_block false on a thread which receives responses: the
+     * invocation then does not wait if too many are in flight, as a retry
      */
     static void invoke(std::shared_ptr<ClientInvocation> invocation,
-                       const boost::shared_ptr<invocation_result>& result);
+                       const boost::shared_ptr<invocation_result>& result,
+                       bool may_block = true);
 
     boost::future<protocol::ClientMessage> invoke_urgent();
 
@@ -355,7 +359,8 @@ private:
     void start_invocation();
 
     /// @param self the pointer which the caller holds to this invocation
-    void start_invocation(const std::shared_ptr<ClientInvocation>& self);
+    void start_invocation(const std::shared_ptr<ClientInvocation>& self,
+                          bool may_block = true);
 
     /**
      * Deliver the outcome to invocation_promise_ or to result_.

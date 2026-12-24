@@ -838,6 +838,16 @@ PortableContext::lookup_class_definition(int factory_id,
 }
 
 std::shared_ptr<ClassDefinition>
+PortableContext::borrow_class_definition(int factory_id,
+                                         int class_id,
+                                         int version)
+{
+    return std::shared_ptr<ClassDefinition>(
+      std::shared_ptr<void>(),
+      get_class_definition_context(factory_id).find(class_id, version));
+}
+
+std::shared_ptr<ClassDefinition>
 PortableContext::read_class_definition(object_data_input& in,
                                        int factory_id,
                                        int class_id,
@@ -925,18 +935,19 @@ PortableContext::get_version()
 ClassDefinitionContext&
 PortableContext::get_class_definition_context(int factory_id)
 {
-    std::shared_ptr<ClassDefinitionContext> value =
-      class_def_context_map_.get(factory_id);
-    if (value == NULL) {
-        value = std::shared_ptr<ClassDefinitionContext>(
-          new ClassDefinitionContext(factory_id, this));
-        std::shared_ptr<ClassDefinitionContext> current =
-          class_def_context_map_.put_if_absent(factory_id, value);
-        if (current != NULL) {
-            value = current;
+    {
+        util::read_section section;
+        if (auto* existing = class_def_context_map_.find(factory_id)) {
+            return **existing;
         }
     }
-    return *value;
+    std::lock_guard<std::mutex> guard(creation_mutex_);
+    auto context = class_def_context_map_.get(factory_id);
+    if (!context) {
+        context = std::make_shared<ClassDefinitionContext>(factory_id, this);
+        class_def_context_map_.put(factory_id, context);
+    }
+    return *context;
 }
 
 const serialization_config&
@@ -964,17 +975,17 @@ DefaultPortableWriter::DefaultPortableWriter(
   , object_data_output_(output)
   , begin_(object_data_output_.position())
   , written_fields_(cd->get_field_count())
-  , cd_(cd)
+  , cd_(std::move(cd))
 {
     // room for final offset
     object_data_output_.write<int32_t>(0);
 
-    object_data_output_.write<int32_t>(cd->get_field_count());
+    object_data_output_.write<int32_t>(cd_->get_field_count());
 
     offset_ = object_data_output_.position();
     // one additional for raw data
     int fieldIndexesLength =
-      (cd->get_field_count() + 1) * util::Bits::INT_SIZE_IN_BYTES;
+      (cd_->get_field_count() + 1) * util::Bits::INT_SIZE_IN_BYTES;
     object_data_output_.write_zero_bytes(fieldIndexesLength);
 }
 
@@ -1308,16 +1319,19 @@ ClassDefinitionContext::ClassDefinitionContext(
 int
 ClassDefinitionContext::get_class_version(int class_id)
 {
-    std::shared_ptr<int> version = current_class_versions_.get(class_id);
-    return version != NULL ? *version : -1;
+    util::read_section section;
+    auto* version = current_class_versions_.find(class_id);
+    return version ? **version : -1;
 }
 
 void
 ClassDefinitionContext::set_class_version(int class_id, int version)
 {
-    std::shared_ptr<int> current = current_class_versions_.put_if_absent(
-      class_id, std::shared_ptr<int>(new int(version)));
-    if (current != NULL && *current != version) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto current = current_class_versions_.get(class_id);
+    if (!current) {
+        current_class_versions_.put(class_id, std::make_shared<int>(version));
+    } else if (*current != version) {
         std::stringstream error;
         error << "Class-id: " << class_id << " is already registered!";
         BOOST_THROW_EXCEPTION(exception::illegal_argument(
@@ -1330,6 +1344,15 @@ ClassDefinitionContext::lookup(int class_id, int version)
 {
     long long key = combine_to_long(class_id, version);
     return versioned_definitions_.get(key);
+}
+
+ClassDefinition*
+ClassDefinitionContext::find(int class_id, int version) const
+{
+    util::read_section section;
+    auto* found =
+      versioned_definitions_.find(combine_to_long(class_id, version));
+    return found ? found->get() : nullptr;
 }
 
 std::shared_ptr<ClassDefinition>
@@ -1350,10 +1373,14 @@ ClassDefinitionContext::register_class_definition(
 
     long long versionedClassId =
       combine_to_long(cd->get_class_id(), cd->get_version());
-    std::shared_ptr<ClassDefinition> currentCd =
-      versioned_definitions_.put_if_absent(versionedClassId, cd);
-    if (currentCd.get() == NULL) {
-        return cd;
+    std::shared_ptr<ClassDefinition> currentCd;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        currentCd = versioned_definitions_.get(versionedClassId);
+        if (!currentCd) {
+            versioned_definitions_.put(versionedClassId, cd);
+            return cd;
+        }
     }
 
     if (currentCd.get() != cd.get() && *currentCd != *cd) {
@@ -1377,14 +1404,14 @@ DefaultPortableReader::DefaultPortableReader(
   PortableSerializer& portable_ser,
   object_data_input& input,
   std::shared_ptr<ClassDefinition> cd)
-  : PortableReaderBase(portable_ser, input, cd)
+  : PortableReaderBase(portable_ser, input, std::move(cd))
 {
 }
 
 PortableReaderBase::PortableReaderBase(PortableSerializer& portable_ser,
                                        object_data_input& input,
                                        std::shared_ptr<ClassDefinition> cd)
-  : cd_(cd)
+  : cd_(std::move(cd))
   , data_input_(&input)
   , portable_serializer_(&portable_ser)
   , raw_(false)
@@ -1399,13 +1426,13 @@ PortableReaderBase::PortableReaderBase(PortableSerializer& portable_ser,
         BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
           "[PortableReaderBase::PortableReaderBase]", e.what()));
     }
-    if (fieldCount != cd->get_field_count()) {
+    if (fieldCount != cd_->get_field_count()) {
         char msg[50];
         util::hz_snprintf(msg,
                           50,
                           "Field count[%d] in stream does not match %d",
                           fieldCount,
-                          cd->get_field_count());
+                          cd_->get_field_count());
         BOOST_THROW_EXCEPTION(exception::illegal_state(
           "[PortableReaderBase::PortableReaderBase]", msg));
     }
@@ -1497,7 +1524,7 @@ MorphingPortableReader::MorphingPortableReader(
   PortableSerializer& portable_ser,
   object_data_input& input,
   std::shared_ptr<ClassDefinition> cd)
-  : PortableReaderBase(portable_ser, input, cd)
+  : PortableReaderBase(portable_ser, input, std::move(cd))
 {
 }
 
@@ -1520,7 +1547,7 @@ PortableSerializer::create_reader(object_data_input& input,
     }
 
     std::shared_ptr<ClassDefinition> cd =
-      context_.lookup_class_definition(factory_id, class_id, effectiveVersion);
+      context_.borrow_class_definition(factory_id, class_id, effectiveVersion);
     if (cd == nullptr) {
         int begin = input.position();
         cd = context_.read_class_definition(

@@ -55,7 +55,6 @@ public:
       : imap(instance_name, context)
       , cache_local_entries_(false)
       , invalidate_on_change_(false)
-      , key_state_marker_(NULL)
       , near_cache_config_(
           *context->get_client_config().get_near_cache_config(instance_name))
       , logger_(context->get_logger())
@@ -80,8 +79,6 @@ protected:
         near_cache_ = impl::nearcache::InvalidationAwareWrapper<
           serialization::pimpl::data,
           V>::as_invalidation_aware(near_cache_, partitionCount);
-
-        key_state_marker_ = get_key_state_marker();
 
         invalidate_on_change_ = near_cache_->is_invalidated_on_change();
         if (invalidate_on_change_) {
@@ -158,89 +155,7 @@ protected:
           near_cache_);
     }
 
-    boost::future<EntryVector> get_all_internal(
-      int partition_id,
-      const std::vector<serialization::pimpl::data>& partition_keys) override
-    {
-        EntryVector result;
-        std::vector<serialization::pimpl::data> remaining_keys;
-        for (auto& key : partition_keys) {
-            auto cached = near_cache_->get(
-              std::make_shared<serialization::pimpl::data>(key));
-            if (cached &&
-                internal::nearcache::NearCache<K, V>::NULL_OBJECT != cached) {
-                result.emplace_back(key, *cached);
-            } else {
-                remaining_keys.push_back(key);
-            }
-        }
-
-        if (remaining_keys.empty()) {
-            return boost::make_ready_future(result);
-        }
-
-        // The keys are of one partition and share its mark
-        auto key_of_mark = remaining_keys.front();
-        bool marked = key_state_marker_->try_mark(key_of_mark);
-        try {
-            auto future = imap::get_all_internal(partition_id, remaining_keys);
-            // As in get_internal
-            auto self = this->shared_from_this();
-            return future.then(
-              boost::launch::sync,
-              [self, result, marked, key_of_mark](
-                boost::future<EntryVector> f) {
-                  EntryVector all_entries;
-                  std::vector<std::shared_ptr<serialization::pimpl::data>> keys;
-                  try {
-                      all_entries = result;
-                      auto entries = f.get();
-                      // As in near_cache_fill: without the mark an
-                      // invalidation could go unnoticed
-                      bool is_filling =
-                        marked &&
-                        self->key_state_marker_->try_fill(key_of_mark);
-                      for (auto& entry : entries) {
-                          if (is_filling) {
-                              keys.push_back(
-                                std::make_shared<serialization::pimpl::data>(
-                                  entry.first));
-                              self->near_cache_->put(
-                                keys.back(),
-                                std::make_shared<serialization::pimpl::data>(
-                                  entry.second));
-                          }
-                          all_entries.push_back(std::move(entry));
-                      }
-                  } catch (...) {
-                      if (marked) {
-                          self->reset_to_unmarked_state(key_of_mark, keys);
-                      }
-                      throw;
-                  }
-                  if (marked) {
-                      self->reset_to_unmarked_state(key_of_mark, keys);
-                  }
-                  return all_entries;
-              });
-        } catch (exception::iexception&) {
-            if (marked) {
-                key_state_marker_->force_unmark(key_of_mark);
-            }
-            throw;
-        }
-    }
-
 private:
-    impl::nearcache::KeyStateMarker* get_key_state_marker()
-    {
-        return std::static_pointer_cast<
-                 impl::nearcache::
-                   InvalidationAwareWrapper<serialization::pimpl::data, V>>(
-                 near_cache_)
-          ->get_key_state_marker();
-    }
-
     void add_near_cache_invalidate_listener(
       std::shared_ptr<client::impl::BaseEventHandler>& handler)
     {
@@ -360,39 +275,8 @@ private:
                                                  listenerFlags));
     }
 
-    /// @param keys what was put into the near cache under the mark
-    void reset_to_unmarked_state(
-      const serialization::pimpl::data& key_of_mark,
-      const std::vector<std::shared_ptr<serialization::pimpl::data>>& keys)
-    {
-        if (key_state_marker_->try_unmark(key_of_mark)) {
-            return;
-        }
-        for (const auto& key : keys) {
-            invalidate_near_cache(key);
-        }
-        key_state_marker_->force_unmark(key_of_mark);
-    }
-
-    /**
-     * This method modifies the key data internal pointer although it is marked
-     * as const
-     * @param key The key for which to invalidate the near cache
-     */
-    void invalidate_near_cache(const serialization::pimpl::data& key)
-    {
-        near_cache_->invalidate(
-          std::make_shared<serialization::pimpl::data>(key));
-    }
-
-    void invalidate_near_cache(std::shared_ptr<serialization::pimpl::data> key)
-    {
-        near_cache_->invalidate(key);
-    }
-
     bool cache_local_entries_;
     bool invalidate_on_change_;
-    impl::nearcache::KeyStateMarker* key_state_marker_;
     const config::near_cache_config& near_cache_config_;
     std::shared_ptr<
       internal::nearcache::NearCache<serialization::pimpl::data, V>>

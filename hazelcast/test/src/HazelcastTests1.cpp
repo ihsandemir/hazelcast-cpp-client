@@ -3474,6 +3474,25 @@ TEST_F(ClientTxnTest, testTxnInitAndNextMethod)
     ASSERT_OPEN_EVENTUALLY(init_latch);
 }
 
+TEST_F(ClientTxnTest, a_function_replaces_the_default_load_balancer)
+{
+    client_config clientConfig = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    clientConfig.get_load_balancer().next([calls](cluster& c) {
+        ++*calls;
+        return boost::make_optional(c.get_members().at(0));
+    });
+    auto client = new_client(std::move(clientConfig)).get();
+    auto map = client.get_map(get_test_name()).get();
+
+    auto before = calls->load();
+    // A request which any member may answer
+    ASSERT_EQ(0, map->size().get());
+
+    ASSERT_LT(before, calls->load());
+    client.shutdown().get();
+}
+
 TEST_F(ClientTxnTest, testTxnInitAndNextMethodRValue)
 {
     client_config clientConfig = get_config();

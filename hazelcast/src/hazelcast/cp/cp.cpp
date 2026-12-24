@@ -18,6 +18,7 @@
 #include <boost/algorithm/string.hpp>
 
 #include "hazelcast/cp/cp.h"
+#include "hazelcast/cp/count_down_call.h"
 #include "hazelcast/client/spi/ClientContext.h"
 #include "hazelcast/util/Preconditions.h"
 #include "hazelcast/client/protocol/codec/codecs.h"
@@ -71,11 +72,18 @@ raft_proxy_factory::create_semaphore(raft_group_id&& group_id,
 {
     auto request =
       client::protocol::codec::semaphore_getsemaphoretype_encode(proxy_name);
-    auto is_sessionless = client::spi::impl::ClientInvocation::create(
-                            context_, request, object_name)
-                            ->invoke()
-                            .get()
-                            .get_first_fixed_sized_field<bool>();
+    // Completed where the response arrives: this may run on an executor thread,
+    // which must not wait for another one
+    auto result = client::spi::impl::make_decoded_result<bool>(
+      [](client::protocol::ClientMessage& response) {
+          return response.get_first_fixed_sized_field<bool>();
+      },
+      nullptr);
+    client::spi::impl::ClientInvocation::invoke(
+      client::spi::impl::ClientInvocation::create(
+        context_, request, object_name),
+      result);
+    auto is_sessionless = client::spi::impl::future_of(std::move(result)).get();
     if (is_sessionless) {
         return std::shared_ptr<counting_semaphore>(
           new sessionless_semaphore(proxy_name,
@@ -140,14 +148,33 @@ boost::future<raft_group_id>
 raft_proxy_factory::get_group_id(const std::string& proxy_name,
                                  const std::string& object_name)
 {
+    auto result = client::spi::impl::make_decoded_result<raft_group_id>(
+      [](client::protocol::ClientMessage& response) {
+          return std::move(
+            *response.get_first_var_sized_field<raft_group_id>());
+      },
+      nullptr);
+    request_group_id(proxy_name, object_name, result);
+    return client::spi::impl::future_of(std::move(result));
+}
+
+std::shared_ptr<util::lifetime_guard>
+raft_proxy_factory::client_guard() const
+{
+    return context_.get_invocation_anchors()->guard_of_this_thread();
+}
+
+void
+raft_proxy_factory::request_group_id(
+  const std::string& proxy_name,
+  const std::string& object_name,
+  const boost::shared_ptr<client::spi::impl::invocation_result>& result)
+{
     auto request = cpgroup_createcpgroup_encode(proxy_name);
-    return client::spi::impl::ClientInvocation::create(
-             context_, request, object_name)
-      ->invoke()
-      .then(boost::launch::sync,
-            [](boost::future<client::protocol::ClientMessage> f) {
-                return *f.get().get_first_var_sized_field<raft_group_id>();
-            });
+    client::spi::impl::ClientInvocation::invoke(
+      client::spi::impl::ClientInvocation::create(
+        context_, request, object_name),
+      result);
 }
 
 cp_subsystem::cp_subsystem(client::spi::ClientContext& context)
@@ -420,22 +447,131 @@ latch::get_count()
     return invoke_and_get_future<int32_t>(request);
 }
 
+namespace {
+/// The call whose request this thread sends at the moment
+thread_local const count_down_call* sending = nullptr;
+} // namespace
+
+count_down_call::count_down_call(
+  sender send,
+  raft_group_id group_id,
+  std::string object_name,
+  boost::uuids::uuid invocation_uid,
+  boost::shared_ptr<client::spi::impl::invocation_result> to)
+  : send_(std::move(send))
+  , group_id_(std::move(group_id))
+  , object_name_(std::move(object_name))
+  , invocation_uid_(invocation_uid)
+  , to_(std::move(to))
+{
+}
+
+boost::future<void>
+count_down_call::start(sender send,
+                       raft_group_id group_id,
+                       std::string object_name,
+                       boost::uuids::uuid invocation_uid)
+{
+    auto to = client::spi::impl::make_decoded_result<void>(
+      [](client::protocol::ClientMessage&) {}, nullptr);
+    auto request = countdownlatch_getround_encode(group_id, object_name);
+    auto call = boost::make_shared<count_down_call>(std::move(send),
+                                                    std::move(group_id),
+                                                    std::move(object_name),
+                                                    invocation_uid,
+                                                    to);
+    call->send_(request, call, true);
+    return client::spi::impl::future_of(std::move(to));
+}
+
+bool
+count_down_call::set_value(
+  const std::shared_ptr<client::protocol::ClientMessage>& response,
+  bool may_block)
+{
+    if (has_round_ && !failure_) {
+        return to_->set_value(response, may_block);
+    }
+    if (!failure_) {
+        try {
+            response->wrap_for_read();
+            round_ = response->get_first_fixed_sized_field<int32_t>();
+            has_round_ = true;
+            send_count_down();
+            return true;
+        } catch (...) {
+            failure_ = boost::current_exception();
+        }
+    }
+    return to_->set_exception(failure_, may_block);
+}
+
+bool
+count_down_call::set_exception(const boost::exception_ptr& exception,
+                               bool may_block)
+{
+    if (!failure_) {
+        try {
+            boost::rethrow_exception(exception);
+        } catch (client::exception::operation_timeout&) {
+            // A request that times out while it is sent, because the invocation
+            // timeout is 0, would do so for ever
+            if (has_round_ && sending != this) {
+                try {
+                    // I can retry safely because my retry would be
+                    // idempotent...
+                    send_count_down();
+                    return true;
+                } catch (...) {
+                    failure_ = boost::current_exception();
+                }
+            }
+        } catch (...) {
+            // Passed on as it is
+        }
+        if (!failure_) {
+            failure_ = exception;
+        }
+    }
+    return to_->set_exception(failure_, may_block);
+}
+
+void
+count_down_call::abandon()
+{
+    to_->abandon();
+}
+
+void
+count_down_call::send_count_down()
+{
+    auto request = countdownlatch_countdown_encode(
+      group_id_, object_name_, invocation_uid_, round_);
+    const std::unique_ptr<const count_down_call*,
+                          void (*)(const count_down_call**)>
+      reset(&sending, [](const count_down_call** p) { *p = nullptr; });
+    sending = this;
+    send_(request, shared_from_this(), false);
+}
+
 boost::future<void>
 latch::count_down()
 {
-    auto invocation_uid =
-      get_context().get_hazelcast_client_implementation()->random_uuid();
-    return get_round().then(boost::launch::sync, [=](boost::future<int32_t> f) {
-        auto round = f.get();
-        for (;;) {
-            try {
-                count_down(round, invocation_uid);
-                return;
-            } catch (client::exception::operation_timeout&) {
-                // I can retry safely because my retry would be idempotent...
-            }
-        }
-    });
+    auto& context = get_context();
+    auto& name = object_name_;
+    return count_down_call::start(
+      [&context, name](
+        client::protocol::ClientMessage& request,
+        const boost::shared_ptr<client::spi::impl::invocation_result>& result,
+        bool may_block) {
+          client::spi::impl::ClientInvocation::invoke(
+            client::spi::impl::ClientInvocation::create(context, request, name),
+            result,
+            may_block);
+      },
+      group_id_,
+      object_name_,
+      context.random_uuid());
 }
 
 boost::future<bool>
@@ -447,21 +583,6 @@ latch::try_wait()
           return response.get_first_fixed_sized_field<int32_t>() == 0;
       },
       request);
-}
-
-boost::future<int32_t>
-latch::get_round()
-{
-    auto request = countdownlatch_getround_encode(group_id_, object_name_);
-    return invoke_and_get_future<int32_t>(request);
-}
-
-void
-latch::count_down(int round, boost::uuids::uuid invocation_uid)
-{
-    auto request = countdownlatch_countdown_encode(
-      group_id_, object_name_, invocation_uid, round);
-    invoke(request).get();
 }
 
 client::protocol::ClientMessage

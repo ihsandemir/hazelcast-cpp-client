@@ -59,7 +59,7 @@ public:
     {
         try {
             auto request = protocol::codec::replicatedmap_clear_encode(name_);
-            auto result = to_void_future(invoke(request));
+            auto result = invoke_and_get_future<void>(request);
             if (near_cache_) {
                 near_cache_->clear();
             }
@@ -137,7 +137,7 @@ protected:
         try {
             auto request =
               protocol::codec::replicatedmap_putall_encode(name_, data_entries);
-            auto result = to_void_future(invoke(request));
+            auto result = invoke_and_get_future<void>(request);
 
             if (near_cache_) {
                 for (auto& entry : data_entries) {

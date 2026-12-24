@@ -128,6 +128,23 @@ ProxyManager::destroy()
         }
     }
     shut_down_proxies_.swap(proxies_);
+    ready_proxies_.clear();
+}
+
+size_t
+ProxyManager::proxy_key_hash::operator()(const proxy_key& key) const
+{
+    std::hash<std::string> hash;
+    auto seed = hash(key.service);
+    boost::hash_combine(seed, hash(key.name));
+    return seed;
+}
+
+size_t
+ProxyManager::proxy_key_hash::operator()(
+  const DefaultObjectNamespace& key) const
+{
+    return (*this)(proxy_key{ key.get_service_name(), key.get_object_name() });
 }
 
 void
@@ -166,6 +183,7 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
         registeredProxy = it == proxies_.end() ? nullptr : it->second.get();
         if (it != proxies_.end()) {
             proxies_.erase(it);
+            ready_proxies_.remove(objectNamespace);
         }
     }
 
@@ -2040,7 +2058,8 @@ ClientInvocation::invoke()
 
 void
 ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
-                         const boost::shared_ptr<invocation_result>& result)
+                         const boost::shared_ptr<invocation_result>& result,
+                         bool may_block)
 {
     self->result_ = result;
     self->has_result_ = true;
@@ -2052,7 +2071,7 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
 
     const auto& schemas = self->current_message().schemas_will_be_replicated();
     if (schemas.empty()) {
-        self->start_invocation(self);
+        self->start_invocation(self, may_block);
         return;
     }
 
@@ -2077,10 +2096,12 @@ ClientInvocation::start_invocation()
 
 void
 ClientInvocation::start_invocation(
-  const std::shared_ptr<ClientInvocation>& self)
+  const std::shared_ptr<ClientInvocation>& self,
+  bool may_block)
 {
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
-    auto correlation_id = anchor_->call_id_sequence->next();
+    auto& call_ids = *anchor_->call_id_sequence;
+    auto correlation_id = may_block ? call_ids.next() : call_ids.force_next();
     current_message().set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
     invoke_on_selection(self);

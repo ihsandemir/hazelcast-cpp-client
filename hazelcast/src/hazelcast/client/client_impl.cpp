@@ -875,38 +875,38 @@ iexecutor_service::select_members(const member_selector& member_selector)
     return selected;
 }
 
-std::pair<boost::future<protocol::ClientMessage>,
-          std::shared_ptr<spi::impl::ClientInvocation>>
-iexecutor_service::invoke_on_target(protocol::ClientMessage&& request,
-                                    boost::uuids::uuid target)
+std::shared_ptr<spi::impl::ClientInvocation>
+iexecutor_service::invoke_on(
+  int partition_id,
+  protocol::ClientMessage& request,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
-        std::shared_ptr<spi::impl::ClientInvocation> clientInvocation =
-          spi::impl::ClientInvocation::create(
-            get_context(), request, get_name(), target);
-        return std::make_pair(clientInvocation->invoke(), clientInvocation);
+        auto invocation = spi::impl::ClientInvocation::create(
+          get_context(), request, get_name(), partition_id);
+        spi::impl::ClientInvocation::invoke(invocation, result);
+        return invocation;
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }
-    return std::pair<boost::future<protocol::ClientMessage>,
-                     std::shared_ptr<spi::impl::ClientInvocation>>();
+    return nullptr;
 }
 
-std::pair<boost::future<protocol::ClientMessage>,
-          std::shared_ptr<spi::impl::ClientInvocation>>
-iexecutor_service::invoke_on_partition_owner(protocol::ClientMessage&& request,
-                                             int partition_id)
+std::shared_ptr<spi::impl::ClientInvocation>
+iexecutor_service::invoke_on(
+  boost::uuids::uuid member,
+  protocol::ClientMessage& request,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
-        std::shared_ptr<spi::impl::ClientInvocation> clientInvocation =
-          spi::impl::ClientInvocation::create(
-            get_context(), request, get_name(), partition_id);
-        return std::make_pair(clientInvocation->invoke(), clientInvocation);
+        auto invocation = spi::impl::ClientInvocation::create(
+          get_context(), request, get_name(), member);
+        spi::impl::ClientInvocation::invoke(invocation, result);
+        return invocation;
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }
-    return std::pair<boost::future<protocol::ClientMessage>,
-                     std::shared_ptr<spi::impl::ClientInvocation>>();
+    return nullptr;
 }
 
 bool

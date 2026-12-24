@@ -18,6 +18,7 @@
 #include <memory>
 
 #include <hazelcast/client/hazelcast_client.h>
+#include <hazelcast/cp/count_down_call.h>
 
 #include "ClientTest.h"
 #include "HazelcastServer.h"
@@ -454,6 +455,234 @@ TEST_F(basic_latch_test, test_count_down)
 
     cp_structure_->count_down().get();
     ASSERT_EQ(0, cp_structure_->get_count().get());
+}
+
+TEST_F(basic_latch_test, calls_do_not_wait_for_an_executor_thread)
+{
+    auto config = get_client_config();
+    config.set_executor_pool_size(1);
+    auto client = new_client(std::move(config)).get();
+    auto& cp = client.get_cp_subsystem();
+    auto name = get_test_name() + "@cp_test_group";
+
+    // On the only thread of the executor
+    auto created = cp.get_latch(name).then(
+      boost::launch::sync,
+      [&](boost::future<std::shared_ptr<hazelcast::cp::latch>> f) {
+          f.get();
+          return cp.get_semaphore(name).get();
+      });
+    ASSERT_EQ(boost::future_status::ready,
+              created.wait_for(boost::chrono::seconds(60)));
+    created.get();
+
+    auto latch = cp.get_latch(name).get();
+    ASSERT_TRUE(latch->try_set_count(50).get());
+    std::vector<boost::future<void>> calls;
+    for (int i = 0; i < 50; ++i) {
+        calls.push_back(latch->count_down());
+    }
+    for (auto& call : calls) {
+        ASSERT_EQ(boost::future_status::ready,
+                  call.wait_for(boost::chrono::seconds(60)));
+        call.get();
+    }
+    ASSERT_EQ(0, latch->get_count().get());
+    client.shutdown().get();
+}
+
+TEST_F(basic_latch_test, a_count_down_that_fails_needs_no_executor_thread)
+{
+    auto config = get_client_config();
+    config.set_executor_pool_size(1);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(get_test_name()).get();
+    cp_structure_->destroy().get();
+    auto latch = client.get_cp_subsystem()
+                   .get_latch(get_test_name() + "@cp_test_group")
+                   .get();
+
+    // On the only thread of the executor
+    auto failed =
+      map->size().then(boost::launch::sync, [&](boost::future<int> f) {
+          f.get();
+          try {
+              latch->count_down().get();
+          } catch (exception::distributed_object_destroyed&) {
+              return true;
+          }
+          return false;
+      });
+
+    ASSERT_EQ(boost::future_status::ready,
+              failed.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(failed.get());
+    client.shutdown().get();
+}
+
+/// The requests of a count_down, answered by the test. Nothing of it blocks.
+class count_down_call_test : public ::testing::Test
+{
+protected:
+    using result_ptr = boost::shared_ptr<spi::impl::invocation_result>;
+
+    struct sent_request
+    {
+        std::vector<byte> bytes;
+        result_ptr result;
+        bool may_block;
+    };
+
+    boost::future<void> start()
+    {
+        return hazelcast::cp::count_down_call::start(
+          [this](protocol::ClientMessage& request,
+                 const result_ptr& result,
+                 bool may_block) {
+              if (refuse_) {
+                  BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
+                    "count_down_call_test", "refused"));
+              }
+              std::vector<byte> bytes;
+              for (const auto& piece : request.get_buffer()) {
+                  bytes.insert(bytes.end(), piece.begin(), piece.end());
+              }
+              sent_.push_back({ bytes, result, may_block });
+              if (time_out_ && sent_.size() > 1) {
+                  result->set_exception(failure<exception::operation_timeout>(),
+                                        false);
+              }
+          },
+          hazelcast::cp::raft_group_id{ "group", 1, 2 },
+          "latch",
+          boost::uuids::random_generator()());
+    }
+
+    static std::shared_ptr<protocol::ClientMessage> response(int32_t round)
+    {
+        size_t length = protocol::ClientMessage::RESPONSE_HEADER_LEN;
+        auto message = std::make_shared<protocol::ClientMessage>();
+        auto* header = message->wr_ptr(length + sizeof(round));
+        std::memset(header, 0, length + sizeof(round));
+        header[0] = static_cast<unsigned char>(length + sizeof(round));
+        header[length] = static_cast<unsigned char>(round);
+        return message;
+    }
+
+    template<typename E>
+    static boost::exception_ptr failure()
+    {
+        return boost::copy_exception(E("count_down_call_test", "failed"));
+    }
+
+    std::vector<sent_request> sent_;
+    bool refuse_{ false };
+    /// Every request but the first one times out while it is sent
+    bool time_out_{ false };
+};
+
+TEST_F(count_down_call_test, sends_the_round_that_it_got)
+{
+    auto future = start();
+    ASSERT_EQ(1U, sent_.size());
+    ASSERT_TRUE(sent_[0].may_block);
+
+    ASSERT_TRUE(sent_[0].result->set_value(response(7), false));
+    ASSERT_EQ(2U, sent_.size());
+    ASSERT_FALSE(sent_[1].may_block);
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(sent_[1].result->set_value(response(0), false));
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_NO_THROW(future.get());
+
+    auto other = start();
+    sent_[2].result->set_value(response(8), false);
+    ASSERT_NE(sent_[1].bytes, sent_[3].bytes);
+}
+
+TEST_F(count_down_call_test, repeats_the_same_request_after_a_timeout)
+{
+    auto future = start();
+    sent_[0].result->set_value(response(7), false);
+
+    for (size_t i = 1; i < 4; ++i) {
+        ASSERT_TRUE(sent_[i].result->set_exception(
+          failure<exception::operation_timeout>(), false));
+        ASSERT_EQ(i + 2, sent_.size());
+        ASSERT_FALSE(sent_[i + 1].may_block);
+        // The same id: the member counts it once
+        ASSERT_EQ(sent_[1].bytes, sent_[i + 1].bytes);
+        ASSERT_FALSE(future.is_ready());
+    }
+
+    ASSERT_TRUE(sent_[4].result->set_value(response(0), false));
+    ASSERT_NO_THROW(future.get());
+}
+
+TEST_F(count_down_call_test, passes_other_failures_on_where_they_arrive)
+{
+    auto no_round = start();
+    ASSERT_TRUE(sent_[0].result->set_exception(
+      failure<exception::operation_timeout>(), false));
+    ASSERT_THROW(no_round.get(), exception::operation_timeout);
+    ASSERT_EQ(1U, sent_.size());
+
+    auto failed = start();
+    sent_[1].result->set_value(response(7), false);
+    ASSERT_TRUE(sent_[2].result->set_exception(
+      failure<exception::distributed_object_destroyed>(), false));
+    ASSERT_THROW(failed.get(), exception::distributed_object_destroyed);
+    ASSERT_EQ(3U, sent_.size());
+
+    auto refused = start();
+    refuse_ = true;
+    ASSERT_TRUE(sent_[3].result->set_value(response(7), false));
+    ASSERT_THROW(refused.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(count_down_call_test, does_not_repeat_what_times_out_while_it_is_sent)
+{
+    auto future = start();
+    time_out_ = true;
+    sent_[0].result->set_value(response(7), false);
+
+    ASSERT_THROW(future.get(), exception::operation_timeout);
+    ASSERT_EQ(2U, sent_.size());
+
+    // Another call of the thread is repeated as before
+    time_out_ = false;
+    auto next = start();
+    sent_[2].result->set_value(response(7), false);
+    sent_[3].result->set_exception(failure<exception::operation_timeout>(),
+                                   false);
+    ASSERT_EQ(5U, sent_.size());
+    sent_[4].result->set_value(response(0), false);
+    ASSERT_NO_THROW(next.get());
+}
+
+TEST_F(count_down_call_test, delivers_a_failure_again_for_a_continuation)
+{
+    auto next = start().then(boost::launch::sync, [](boost::future<void> f) {
+        return f.has_exception();
+    });
+    sent_[0].result->set_value(response(7), false);
+
+    // Not on the thread which receives the responses
+    ASSERT_FALSE(sent_[1].result->set_exception(
+      failure<exception::distributed_object_destroyed>(), false));
+    ASSERT_FALSE(next.is_ready());
+    ASSERT_TRUE(sent_[1].result->set_exception(
+      failure<exception::distributed_object_destroyed>(), true));
+    ASSERT_TRUE(next.get());
+    ASSERT_EQ(2U, sent_.size());
+}
+
+TEST_F(basic_latch_test, test_count_down_without_a_reader)
+{
+    cp_structure_->try_set_count(1).get();
+    cp_structure_->count_down();
+    ASSERT_TRUE_EVENTUALLY(cp_structure_->try_wait().get());
 }
 
 TEST_F(basic_latch_test, test_get_count)

@@ -61,11 +61,15 @@ private:
  *
  * @tparam StoredKey has the key, get(), and tells whether it equals() what a
  * lookup is for: another key, or whatever else the caller of find has
+ * @tparam SHARD_BITS the shards are 2 to the power of this, and each takes 120
+ * bytes also when it is empty. They spread the writers; 0 is enough for a map
+ * that hardly ever changes.
  */
 template<typename K,
          typename V,
          typename Hash = std::hash<K>,
-         typename StoredKey = plain_key<K>>
+         typename StoredKey = plain_key<K>,
+         std::size_t SHARD_BITS = 7>
 class sharded_map
 {
 public:
@@ -267,7 +271,6 @@ public:
     }
 
 private:
-    static constexpr std::size_t SHARD_BITS = 7;
     static constexpr std::size_t SHARDS = 1 << SHARD_BITS;
 
     /// An entry. All but next stays as it is.

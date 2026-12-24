@@ -171,46 +171,6 @@ protected:
         return to_data<T>(&object);
     }
 
-    template<typename K, typename V>
-    inline boost::future<std::unordered_map<K, V>> to_object_map(
-      std::vector<boost::future<EntryVector>>& futures)
-    {
-        auto merge = [this](std::vector<boost::future<EntryVector>>& parts) {
-            std::unordered_map<K, V> result;
-            for (auto& part : parts) {
-                for (auto& entry : part.get()) {
-                    auto val = to_object<V>(entry.second);
-                    // it is guaranteed that all values are non-null
-                    assert(val.has_value());
-                    result.emplace(to_object<K>(entry.first).value(),
-                                   std::move(val.value()));
-                }
-            }
-            return result;
-        };
-        // All of them came from the near cache. when_all would start a thread.
-        if (std::all_of(futures.begin(),
-                        futures.end(),
-                        [](const boost::future<EntryVector>& part) {
-                            return part.is_ready();
-                        })) {
-            try {
-                return boost::make_ready_future(merge(futures));
-            } catch (...) {
-                return boost::make_exceptional_future<std::unordered_map<K, V>>(
-                  boost::current_exception());
-            }
-        }
-        return boost::when_all(futures.begin(), futures.end())
-          .then(boost::launch::sync,
-                [merge](
-                  boost::future<boost::csbl::vector<boost::future<EntryVector>>>
-                    results_data) {
-                    auto parts = results_data.get();
-                    return merge(parts);
-                });
-    }
-
     /**
      * @param data null for no value
      * @return a future which has the object, or the exception of its
@@ -509,6 +469,13 @@ protected:
 
     using near_cache_fill = map::impl::nearcache::near_cache_fill;
 
+    template<typename K>
+    using is_number_key =
+      std::integral_constant<bool,
+                             std::is_same<K, int16_t>::value ||
+                               std::is_same<K, int32_t>::value ||
+                               std::is_same<K, int64_t>::value>;
+
     /**
      * Gets the value of a key of a structure with a near cache.
      *
@@ -522,13 +489,33 @@ protected:
                                                              Request request)
     {
         return get_through_near_cache<V>(
-          key,
-          find,
-          request,
-          std::integral_constant<bool,
-                                 std::is_same<K, int16_t>::value ||
-                                   std::is_same<K, int32_t>::value ||
-                                   std::is_same<K, int64_t>::value>());
+          key, find, request, is_number_key<K>());
+    }
+
+    /**
+     * Looks a key up in the near cache of a structure, without a future.
+     * @param find as for get_through_near_cache
+     * @return none if the near cache does not have the key, and also if it
+     * keeps that the key has no value: as in the Java client, a read of many
+     * keys then asks the member
+     */
+    template<typename V, typename K, typename Find>
+    boost::optional<V> find_in_near_cache(const K& key, Find find)
+    {
+        return find_in_near_cache<V>(key, find, is_number_key<K>());
+    }
+
+    template<typename K>
+    static const K& copy_of_key(const K& key, std::true_type)
+    {
+        return key;
+    }
+
+    /// For a key that can only be moved
+    template<typename K>
+    K copy_of_key(const K& key, std::false_type)
+    {
+        return std::move(to_object<K>(to_data(key)).value());
     }
 
     /// Like invoke_and_get_object; the value also goes into the near cache
@@ -756,6 +743,44 @@ private:
             return value;
         }
         return request(key_data);
+    }
+
+    template<typename V, typename K, typename Find>
+    boost::optional<V> find_in_near_cache(const K& key,
+                                          Find& find,
+                                          std::true_type)
+    {
+        return find_near_cached<V>(serialization_service_.to_lookup_key(key),
+                                   find);
+    }
+
+    template<typename V, typename K, typename Find>
+    boost::optional<V> find_in_near_cache(const K& key,
+                                          Find& find,
+                                          std::false_type)
+    {
+        auto key_data = to_data(key);
+        return find_near_cached<V>(serialization::pimpl::lookup_key(key_data),
+                                   find);
+    }
+
+    template<typename V, typename Find>
+    boost::optional<V> find_near_cached(
+      const serialization::pimpl::lookup_key& key,
+      Find& find)
+    {
+        std::shared_ptr<serialization::pimpl::data> data;
+        {
+            util::read_section section;
+            const std::shared_ptr<serialization::pimpl::data>* cached =
+              find(key);
+            if (!cached) {
+                return boost::none;
+            }
+            // Decoded outside the section, as in get_near_cached
+            data = *cached;
+        }
+        return to_object<V>(data.get());
     }
 
     /// @return whether the near cache has the key; then value is set

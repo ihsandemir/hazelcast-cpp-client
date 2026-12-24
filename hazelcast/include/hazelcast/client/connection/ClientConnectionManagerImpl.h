@@ -194,6 +194,9 @@ public:
                                                   client_state);
 
 private:
+    /// @return the member that the load balancer chooses, none without members
+    boost::optional<boost::uuids::uuid> next_member();
+
     /**
      * The connections by member. Every invocation reads it, so readers must
      * not share a lock: the map gives each thread its own.
@@ -438,6 +441,8 @@ private:
     boost::chrono::milliseconds authentication_timeout_;
     std::vector<std::string> labels_;
     load_balancer& load_balancer_;
+    /// The turn of the default load balancer
+    std::atomic<size_t> next_member_{ 0 };
     wait_strategy wait_strategy_;
 
     // following fields are updated inside synchronized(clientStateMutex)

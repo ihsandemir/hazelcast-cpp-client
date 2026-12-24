@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <type_traits>
 #include <algorithm>
+#include <mutex>
 
 #include <boost/any.hpp>
 #include <boost/container/small_vector.hpp>
@@ -35,6 +36,7 @@
 #include "hazelcast/client/serialization_config.h"
 #include "hazelcast/client/partition_aware.h"
 #include "hazelcast/util/SynchronizedMap.h"
+#include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/Disposable.h"
 #include "hazelcast/client/big_decimal.h"
 #include "hazelcast/client/local_time.h"
@@ -1132,6 +1134,10 @@ public:
     }
 };
 
+/// Read for each portable object, and changed only for a new class
+template<typename K, typename V>
+using lookup_map = util::sharded_map<K, V, std::hash<K>, util::plain_key<K>, 0>;
+
 class HAZELCAST_API PortableContext
 {
 public:
@@ -1142,6 +1148,15 @@ public:
     void set_class_version(int factory_id, int class_id, int version);
 
     std::shared_ptr<ClassDefinition> lookup_class_definition(int factory_id,
+                                                             int class_id,
+                                                             int version);
+
+    /**
+     * Like lookup_class_definition, for a user which does not outlive this
+     * context. The pointer counts no reference: the threads which read and
+     * write objects of a class would all wait for the one counter of it.
+     */
+    std::shared_ptr<ClassDefinition> borrow_class_definition(int factory_id,
                                                              int class_id,
                                                              int version);
 
@@ -1326,7 +1341,10 @@ private:
 
     void operator=(const PortableContext&) = delete;
 
-    util::SynchronizedMap<int, ClassDefinitionContext> class_def_context_map_;
+    /// Every portable object which is written or read looks its class up: the
+    /// maps take no lock for that. Nothing is removed from them.
+    lookup_map<int, ClassDefinitionContext> class_def_context_map_;
+    std::mutex creation_mutex_;
     const serialization_config& serialization_config_;
 };
 
@@ -1341,6 +1359,9 @@ public:
 
     std::shared_ptr<ClassDefinition> lookup(int, int);
 
+    /// @return null if there is none; valid as long as this context
+    ClassDefinition* find(int class_id, int version) const;
+
     std::shared_ptr<ClassDefinition> register_class_definition(
       std::shared_ptr<ClassDefinition>);
 
@@ -1348,8 +1369,10 @@ private:
     int64_t combine_to_long(int x, int y) const;
 
     const int factory_id_;
-    util::SynchronizedMap<long long, ClassDefinition> versioned_definitions_;
-    util::SynchronizedMap<int, int> current_class_versions_;
+    /// Held for a change of the maps below
+    std::mutex mutex_;
+    lookup_map<long long, ClassDefinition> versioned_definitions_;
+    lookup_map<int, int> current_class_versions_;
     PortableContext* portable_context_;
 };
 
@@ -2821,7 +2844,13 @@ template<typename T>
 void
 PortableSerializer::write_internal(const T& object, object_data_output& out)
 {
-    auto cd = context_.lookup_or_register_class_definition<T>(object);
+    auto cd = context_.borrow_class_definition(
+      hz_serializer<T>::get_factory_id(),
+      hz_serializer<T>::get_class_id(),
+      PortableVersionHelper::get_version<T>(context_.get_version()));
+    if (!cd) {
+        cd = context_.lookup_or_register_class_definition<T>(object);
+    }
     write_internal(object, cd, out);
 }
 

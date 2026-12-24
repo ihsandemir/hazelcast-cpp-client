@@ -776,6 +776,86 @@ INSTANTIATE_TEST_SUITE_P(ClientNearCacheTest,
 namespace hazelcast {
 namespace client {
 namespace test {
+/// A key which can only be moved
+struct move_only_key
+{
+    explicit move_only_key(int32_t number)
+      : number(number)
+    {
+    }
+
+    move_only_key(move_only_key&&) = default;
+    move_only_key& operator=(move_only_key&&) = default;
+
+    bool operator==(const move_only_key& rhs) const
+    {
+        return number == rhs.number;
+    }
+
+    int32_t number;
+};
+
+/// A value which cannot be assigned
+struct constant_value
+{
+    const int32_t number;
+};
+} // namespace test
+
+namespace serialization {
+template<>
+struct hz_serializer<test::move_only_key> : identified_data_serializer
+{
+    static int32_t get_factory_id() { return 666; }
+    static int32_t get_class_id() { return 101; }
+
+    static void write_data(const test::move_only_key& key,
+                           object_data_output& out)
+    {
+        out.write<int32_t>(key.number);
+    }
+
+    static test::move_only_key read_data(object_data_input& in)
+    {
+        return test::move_only_key(in.read<int32_t>());
+    }
+};
+
+template<>
+struct hz_serializer<test::constant_value> : identified_data_serializer
+{
+    static int32_t get_factory_id() { return 666; }
+    static int32_t get_class_id() { return 102; }
+
+    static void write_data(const test::constant_value& value,
+                           object_data_output& out)
+    {
+        out.write<int32_t>(value.number);
+    }
+
+    static test::constant_value read_data(object_data_input& in)
+    {
+        return test::constant_value{ in.read<int32_t>() };
+    }
+};
+} // namespace serialization
+} // namespace client
+} // namespace hazelcast
+
+namespace std {
+template<>
+struct hash<hazelcast::client::test::move_only_key>
+{
+    size_t operator()(const hazelcast::client::test::move_only_key& key) const
+    {
+        return std::hash<int32_t>()(key.number);
+    }
+};
+} // namespace std
+
+namespace hazelcast {
+namespace client {
+namespace test {
 class ClientMapNearCacheTest : public ClientTest
 {
 protected:
@@ -1130,16 +1210,26 @@ TEST_F(ClientMapNearCacheTest, testEvictAllRunsThenOnTheUserExecutor)
     client.shutdown().get();
 }
 
-TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteGetsTheNewValue)
+TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteIsNoHit)
 {
     auto map =
       get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    auto stats = get_near_cache_stats(*map);
+    map->put(1, 0).get();
 
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 1; i <= 100; ++i) {
+        map->get<int, int>(1).get();
+        auto hits = stats->get_hits();
+        map->get<int, int>(1).get();
+        ASSERT_EQ(hits + 1, stats->get_hits());
+
+        // The near cache has the old value until the write is sent
         auto written = map->set(1, i);
-        ASSERT_EQ(boost::make_optional(i), (map->get<int, int>(1).get()));
+        auto read = map->get<int, int>(1);
+        ASSERT_EQ(hits + 1, stats->get_hits());
+
         written.get();
-        // The next round finds the value in the near cache
+        read.get();
         ASSERT_EQ(boost::make_optional(i), (map->get<int, int>(1).get()));
     }
 }
@@ -1276,6 +1366,98 @@ TEST_F(ClientMapNearCacheTest, testGetAllPopulatesNearCacheWithInvalidation)
     ASSERT_TRUE_EVENTUALLY(all_are_hits());
 }
 
+TEST_F(ClientMapNearCacheTest, testGetAllWithoutAReaderPopulatesNearCache)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    std::unordered_set<int> keys;
+    for (int i = 0; i < 100; ++i) {
+        map->put(i, i).get();
+        keys.insert(i);
+    }
+
+    map->get_all<int, int>(keys);
+
+    ASSERT_EQ_EVENTUALLY(100,
+                         get_near_cache_stats(*map)->get_owned_entry_count());
+}
+
+TEST_F(ClientMapNearCacheTest, testGetAllOfCachedAbsentAndNewKeys)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    for (int i = 0; i < 20; ++i) {
+        map->put(i, 2 * i).get();
+    }
+    for (int i = 0; i < 10; ++i) {
+        map->get<int, int>(i).get();
+    }
+    // The near cache keeps that there is no value
+    ASSERT_FALSE((map->get<int, int>(100).get()));
+
+    // 10 cached entries, 10 that are not, and two keys without one
+    std::unordered_set<int> keys{ 100, 101 };
+    for (int i = 0; i < 20; ++i) {
+        keys.insert(i);
+    }
+    auto entries = map->get_all<int, int>(keys).get();
+
+    ASSERT_EQ(20U, entries.size());
+    for (const auto& entry : entries) {
+        ASSERT_EQ(2 * entry.first, entry.second);
+    }
+    // Every entry came back once, and is cached now
+    auto hits = get_near_cache_stats(*map)->get_hits();
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_EQ(2 * i, (map->get<int, int>(i).get().value()));
+    }
+    ASSERT_EQ(hits + 20, get_near_cache_stats(*map)->get_hits());
+}
+
+// That it compiles is a part of the test
+TEST_F(ClientMapNearCacheTest, testGetAllOfTypesThatCannotBeCopiedOrAssigned)
+{
+    auto cached =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    auto plain = client_->get_map(get_test_name()).get();
+    for (auto& map : { cached, plain }) {
+        std::unordered_set<move_only_key> keys;
+        for (int32_t i = 0; i < 10; ++i) {
+            map->set(move_only_key(i), constant_value{ 2 * i }).get();
+            keys.insert(move_only_key(i));
+        }
+        // From the members, and from the near cache where there is one
+        for (int round = 0; round < 2; ++round) {
+            auto entries =
+              map->get_all<move_only_key, constant_value>(keys).get();
+            ASSERT_EQ(10U, entries.size());
+            for (const auto& entry : entries) {
+                ASSERT_EQ(2 * entry.first.number, entry.second.number);
+            }
+        }
+    }
+    ASSERT_EQ(10, get_near_cache_stats(*cached)->get_hits());
+    plain->destroy().get();
+}
+
+TEST_F(ClientMapNearCacheTest,
+       testGetAllFindsAValueAddedAfterItsAbsenceWasCached)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    ASSERT_FALSE((map->get<int, int>(1).get()));
+
+    auto other = new_client(get_config()).get();
+    other.get_map(DEFAULT_NEAR_CACHE_NAME).get()->put(1, 10).get();
+
+    auto entries = map->get_all<int, int>({ 1 }).get();
+    ASSERT_EQ(1U, entries.size());
+    ASSERT_EQ(10, entries.at(1));
+    // The near cache has the value now
+    ASSERT_EQ(boost::make_optional(10), (map->get<int, int>(1).get()));
+    other.shutdown().get();
+}
+
 TEST_F(ClientMapNearCacheTest, testGetAllBesideOwnPutKeepsNoOldValue)
 {
     for (bool invalidate_on_change : { true, false }) {
@@ -1340,6 +1522,69 @@ TEST_F(ClientMapNearCacheTest, testRecordsExpireAgainAndAgain)
         ASSERT_EQ_EVENTUALLY_WITH_TIMEOUT(round, stats->get_expirations(), 30);
         ASSERT_EQ(0, stats->get_owned_entry_count());
     }
+}
+
+TEST_F(ClientMapNearCacheTest, testExpirationThatStartsAfterDestroy)
+{
+    auto near_cache = new_near_cache_config();
+    near_cache.set_name(get_test_name());
+    near_cache.set_time_to_live_seconds(1);
+    auto config = get_config();
+    config.add_near_cache_config(near_cache);
+    // One thread, so that the test decides when the expiration starts
+    config.set_property(client_properties::INTERNAL_EXECUTOR_POOL_SIZE, "1");
+    auto client = new_client(std::move(config)).get();
+    auto& service = spi::ClientContext(client).get_client_execution_service();
+    auto map = client.get_map(get_test_name()).get();
+
+    // Keeps the thread until the timer below and the one of the near cache (5
+    // seconds) are due. Both waits then end at once, the earlier timer first.
+    service.execute(
+      []() { std::this_thread::sleep_for(std::chrono::seconds(6)); });
+    auto started = std::make_shared<boost::latch>(1);
+    auto destroyed = std::make_shared<boost::latch>(1);
+    service.schedule(
+      [started, destroyed]() {
+          started->count_down();
+          destroyed->wait_for(boost::chrono::seconds(30));
+      },
+      std::chrono::milliseconds(1));
+    ASSERT_OPEN_EVENTUALLY(*started);
+
+    // Too late for the cancel. Needs AddressSanitizer to fail.
+    map->destroy().get();
+    map.reset();
+    destroyed->count_down();
+    client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testCancelledTimerIsNotArmedAgainByItsTask)
+{
+    auto client = new_client().get();
+    auto& service = spi::ClientContext(client).get_client_execution_service();
+
+    struct task_state
+    {
+        std::atomic<int> runs{ 0 };
+        boost::latch started{ 1 };
+        boost::latch cancelled{ 1 };
+    };
+    auto state = std::make_shared<task_state>();
+    auto timer = service.schedule_with_repetition(
+      [state]() {
+          if (++state->runs == 1) {
+              state->started.count_down();
+              state->cancelled.wait_for(boost::chrono::seconds(30));
+          }
+      },
+      std::chrono::milliseconds(1),
+      std::chrono::milliseconds(1));
+
+    ASSERT_OPEN_EVENTUALLY(state->started);
+    service.cancel(timer);
+    state->cancelled.count_down();
+
+    ASSERT_EQ_ALL_THE_TIME(1, state->runs, 1);
 }
 } // namespace test
 } // namespace client
