@@ -8916,7 +8916,7 @@ TEST_F(ClientTest, a_negative_response_thread_spin_is_rejected)
 {
     HazelcastServer member{ default_server_factory() };
     auto config = get_config();
-    config.set_property(client_properties::RESPONSE_THREAD_SPIN_MICROS, "-1");
+    config.set_property(client_properties::RESPONSE_THREAD_SPIN_MICROS, "-2");
     ASSERT_THROW(new_client(std::move(config)).get(),
                  exception::illegal_argument);
 }

@@ -37,6 +37,7 @@
 #include <hazelcast/client/lifecycle_event.h>
 #include <hazelcast/client/client_config.h>
 #include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
+#include <hazelcast/client/spi/impl/ClientResponseHandler.h>
 #include <hazelcast/client/exception/protocol_exceptions.h>
 #include <hazelcast/client/hazelcast_client.h>
 #include <hazelcast/client/hazelcast_json_value.h>
@@ -385,6 +386,19 @@ TEST(IoThreadCountTest, is_chosen_unless_it_is_configured)
         // The number of cores is not known
         ASSERT_EQ(3, count(configured, true, 0));
     }
+}
+
+TEST(ResponseThreadSpinTest, is_chosen_unless_it_is_configured)
+{
+    using us = std::chrono::microseconds;
+    auto spin = &spi::impl::ClientResponseHandler::find_spin;
+    ASSERT_EQ(us(100), spin(100, 4));
+    ASSERT_EQ(us(0), spin(0, 40));
+    ASSERT_EQ(us(0), spin(-1, 1));
+    ASSERT_EQ(us(0), spin(-1, 4));
+    ASSERT_EQ(us(100), spin(-1, 5));
+    // The number of cores is not known
+    ASSERT_EQ(us(100), spin(-1, 0));
 }
 
 TEST(ClientUtilTest, testStringUtilTimeToString)

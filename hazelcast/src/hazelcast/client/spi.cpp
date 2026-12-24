@@ -889,9 +889,11 @@ ClientInvocationServiceImpl::start_response_handler()
     bool dynamic = props.get_boolean(
       client_property(client_properties::RESPONSE_THREAD_DYNAMIC,
                       client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT));
-    std::chrono::microseconds spin(props.get_integer(
-      client_property(client_properties::RESPONSE_THREAD_SPIN_MICROS,
-                      client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT)));
+    auto spin = ClientResponseHandler::find_spin(
+      props.get_integer(client_property(
+        client_properties::RESPONSE_THREAD_SPIN_MICROS,
+        client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT)),
+      util::get_available_core_count());
     response_handler_ =
       std::make_unique<ClientResponseHandler>(*this,
                                               logger_,
@@ -1185,7 +1187,20 @@ ClientResponseHandler::ClientResponseHandler(
       client_properties::RESPONSE_THREAD_COUNT + " must not be negative");
     util::Preconditions::check_not_negative(
       static_cast<int>(spin_.count()),
-      client_properties::RESPONSE_THREAD_SPIN_MICROS + " must not be negative");
+      client_properties::RESPONSE_THREAD_SPIN_MICROS +
+        " must not be negative, except for -1");
+}
+
+std::chrono::microseconds
+ClientResponseHandler::find_spin(int configured_micros, int core_count)
+{
+    if (configured_micros != -1) {
+        return std::chrono::microseconds(configured_micros);
+    }
+    // With 8 cores the wait still pays for itself with 32 calling threads
+    constexpr int cores_without_wait = 4;
+    return std::chrono::microseconds(
+      core_count > 0 && core_count <= cores_without_wait ? 0 : 100);
 }
 
 void
