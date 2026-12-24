@@ -145,45 +145,20 @@ protected:
                  : value;
     }
 
-    /// Called for a key that is not in the near cache
-    boost::future<boost::optional<serialization::pimpl::data>> get_internal(
+    near_cache_fill start_near_cache_fill(
       const serialization::pimpl::data& key_data) override
     {
-        auto key = std::make_shared<serialization::pimpl::data>(key_data);
-        bool marked = key_state_marker_->try_mark(*key);
+        return near_cache_fill(
+          std::static_pointer_cast<near_cache_fill::near_cache_type>(
+            near_cache_),
+          key_data,
+          true);
+    }
 
-        try {
-            auto future = imap::get_internal(*key);
-            if (marked) {
-                // The client may drop its proxies before the call completes
-                auto self = this->shared_from_this();
-                return then_optional(
-                  std::move(future),
-                  [self, key](
-                    boost::future<boost::optional<serialization::pimpl::data>>
-                      f) {
-                      boost::optional<serialization::pimpl::data> data;
-                      try {
-                          data = f.get();
-                      } catch (...) {
-                          self->reset_to_unmarked_state(key);
-                          throw;
-                      }
-                      auto cachedValue =
-                        data
-                          ? std::make_shared<serialization::pimpl::data>(*data)
-                          : internal::nearcache::NearCache<K, V>::NULL_OBJECT;
-                      self->try_to_put_near_cache(key, cachedValue);
-                      return data;
-                  });
-            }
-            return future;
-        } catch (exception::iexception&) {
-            if (marked) {
-                reset_to_unmarked_state(key);
-            }
-            throw;
-        }
+    void invalidate_near_cached(
+      const serialization::pimpl::data& key_data) override
+    {
+        invalidate_near_cache(key_data);
     }
 
     boost::future<bool> remove_internal(
@@ -196,19 +171,6 @@ protected:
             return response;
         } catch (exception::iexception&) {
             invalidate_near_cache(key);
-            throw;
-        }
-    }
-
-    boost::future<boost::optional<serialization::pimpl::data>> remove_internal(
-      const serialization::pimpl::data& key_data) override
-    {
-        try {
-            invalidate_near_cache(key_data);
-            auto response = imap::remove_internal(key_data);
-            return response;
-        } catch (exception::iexception&) {
-            invalidate_near_cache(key_data);
             throw;
         }
     }
@@ -269,21 +231,6 @@ protected:
         }
     }
 
-    boost::future<boost::optional<serialization::pimpl::data>> put_internal(
-      const serialization::pimpl::data& key_data,
-      const serialization::pimpl::data& value_data,
-      std::chrono::milliseconds ttl) override
-    {
-        try {
-            auto previousValue = imap::put_internal(key_data, value_data, ttl);
-            invalidate_near_cache(key_data);
-            return previousValue;
-        } catch (exception::iexception&) {
-            invalidate_near_cache(key_data);
-            throw;
-        }
-    }
-
     boost::future<void> try_put_transient_internal(
       const serialization::pimpl::data& key_data,
       const serialization::pimpl::data& value_data,
@@ -300,22 +247,6 @@ protected:
         }
     }
 
-    boost::future<boost::optional<serialization::pimpl::data>>
-    put_if_absent_internal(const serialization::pimpl::data& key_data,
-                           const serialization::pimpl::data& value_data,
-                           std::chrono::milliseconds ttl) override
-    {
-        try {
-            auto previousValue =
-              imap::put_if_absent_data(key_data, value_data, ttl);
-            invalidate_near_cache(key_data);
-            return previousValue;
-        } catch (exception::iexception&) {
-            invalidate_near_cache(key_data);
-            throw;
-        }
-    }
-
     boost::future<bool> replace_if_same_internal(
       const serialization::pimpl::data& key_data,
       const serialization::pimpl::data& value_data,
@@ -326,20 +257,6 @@ protected:
               proxy::IMapImpl::replace(key_data, value_data, new_value_data);
             invalidate_near_cache(key_data);
             return result;
-        } catch (exception::iexception&) {
-            invalidate_near_cache(key_data);
-            throw;
-        }
-    }
-
-    boost::future<boost::optional<serialization::pimpl::data>> replace_internal(
-      const serialization::pimpl::data& key_data,
-      const serialization::pimpl::data& value_data) override
-    {
-        try {
-            auto value = proxy::IMapImpl::replace_data(key_data, value_data);
-            invalidate_near_cache(key_data);
-            return value;
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -443,43 +360,6 @@ protected:
         }
     }
 
-    boost::future<boost::optional<serialization::pimpl::data>>
-    execute_on_key_internal(
-      const serialization::pimpl::data& key_data,
-      const serialization::pimpl::data& processor) override
-    {
-        try {
-            auto response = imap::execute_on_key_data(key_data, processor);
-            invalidate_near_cache(key_data);
-            return response;
-        } catch (exception::iexception&) {
-            invalidate_near_cache(key_data);
-            throw;
-        }
-    }
-
-    boost::future<protocol::ClientMessage> put_all_internal(
-      int partition_id,
-      const EntryVector& entries) override
-    {
-        try {
-            auto result = imap::put_all_internal(partition_id, entries);
-            invalidate_entries(entries);
-            return result;
-        } catch (exception::iexception&) {
-            invalidate_entries(entries);
-            throw;
-        }
-    }
-
-    void invalidate_entries(const EntryVector& entries)
-    {
-        for (auto& entry : entries) {
-            invalidate_near_cache(
-              std::make_shared<serialization::pimpl::data>(entry.first));
-        }
-    }
-
 private:
     impl::nearcache::KeyStateMarker* get_key_state_marker()
     {
@@ -548,7 +428,7 @@ private:
                 near_cache_->clear();
             } else {
                 near_cache_->invalidate(
-                  std::make_shared<serialization::pimpl::data>(*key));
+                  std::make_shared<serialization::pimpl::data>(take(*key)));
             }
         }
 
@@ -560,7 +440,7 @@ private:
         {
             for (auto& k : keys) {
                 near_cache_->invalidate(
-                  std::make_shared<serialization::pimpl::data>(k));
+                  std::make_shared<serialization::pimpl::data>(take(k)));
             }
         }
 

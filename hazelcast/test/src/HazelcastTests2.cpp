@@ -2908,6 +2908,19 @@ TEST_P(NearCacheRecordStoreTest, canCreateWithEntryCountMaxSizePolicy)
       GetParam(), config::eviction_config::ENTRY_COUNT, 1000);
 }
 
+// Another thread may empty the store between the check of the size and the
+// eviction
+TEST_P(NearCacheRecordStoreTest, evicts_nothing_from_an_empty_store)
+{
+    auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
+    auto store = create_near_cache_record_store(config, GetParam());
+
+    store->do_eviction();
+
+    ASSERT_EQ(0, store->size());
+    ASSERT_EQ(0, store->get_near_cache_stats()->get_evictions());
+}
+
 TEST_P(
   NearCacheRecordStoreTest,
   evictionTriggeredAndHandledSuccessfullyWithEntryCountMaxSizePolicyAndLRUEvictionPolicy)

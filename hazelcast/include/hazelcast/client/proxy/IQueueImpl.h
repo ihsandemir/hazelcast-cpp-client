@@ -89,10 +89,9 @@ protected:
 
     boost::future<bool> contains(const serialization::pimpl::data& element);
 
-    boost::future<std::vector<serialization::pimpl::data>> drain_to_data(
-      size_t max_elements);
+    protocol::ClientMessage drain_to_request(size_t max_elements);
 
-    boost::future<std::vector<serialization::pimpl::data>> drain_to_data();
+    protocol::ClientMessage drain_to_request();
 
     protocol::ClientMessage take_request();
 

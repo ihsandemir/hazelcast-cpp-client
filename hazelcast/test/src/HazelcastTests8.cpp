@@ -2897,6 +2897,42 @@ TEST(ClientMessageTest, the_buffers_of_a_response_with_many_frames_double)
     }
 }
 
+TEST(ClientMessageTest, a_request_with_many_values_has_few_buffers)
+{
+    const size_t count = 100;
+    std::vector<serialization::pimpl::data> values;
+    for (size_t i = 0; i < count; ++i) {
+        std::vector<hazelcast::byte> bytes(600);
+        bytes[8] = static_cast<hazelcast::byte>(i);
+        values.emplace_back(std::move(bytes));
+    }
+
+    auto msg = protocol::codec::queue_addall_encode("queue", values);
+    // 60 KB in buffers of 16 KB, and the one with the header
+    ASSERT_LE(msg.get_buffer().size(), 5U);
+
+    msg.wrap_for_read();
+    msg.skip_frame();
+    ASSERT_EQ("queue", msg.get<std::string>());
+    ASSERT_EQ(values, msg.get<std::vector<serialization::pimpl::data>>());
+
+    // A request with one long value has no more than the value needs
+    auto one = protocol::codec::queue_addall_encode(
+      "queue",
+      { serialization::pimpl::data(std::vector<hazelcast::byte>(5000)) });
+    ASSERT_EQ(2U, one.get_buffer().size());
+    ASSERT_LT(one.get_buffer()[1].capacity(), 5100U);
+
+    // One buffer takes a few short values, among them one without bytes
+    std::vector<serialization::pimpl::data> few{
+        serialization::pimpl::data(std::vector<hazelcast::byte>(12)),
+        serialization::pimpl::data(),
+        serialization::pimpl::data(std::vector<hazelcast::byte>(12))
+    };
+    auto fewer = protocol::codec::queue_addall_encode("queue", few);
+    ASSERT_EQ(1U, fewer.get_buffer().size());
+}
+
 TEST(ClientMessageTest, test_decode_sql_error)
 {
     const unsigned char bytes[] = {

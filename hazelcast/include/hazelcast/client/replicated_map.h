@@ -66,12 +66,8 @@ public:
     {
         auto key_data = to_data(key);
         auto value_data = to_data(value);
-        if (is_near_cached()) {
-            return to_object<R>(
-              put_data(std::move(key_data), std::move(value_data), ttl));
-        }
-        return invoke_and_get_object<R>(put_request(key_data, value_data, ttl),
-                                        key_data);
+        return invoke_change<R>(put_request(key_data, value_data, ttl),
+                                std::move(key_data));
     }
 
     /**
@@ -282,14 +278,20 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> get(const K& key)
     {
-        auto key_data = to_data(key);
         if (is_near_cached()) {
-            auto cached = get_cached_data(key_data);
-            if (cached) {
-                return to_ready_future<V>(cached.get());
-            }
-            return to_object<V>(get_data(std::move(key_data)));
+            return get_through_near_cache<K, V>(
+              key,
+              [this](const serialization::pimpl::lookup_key& k) {
+                  return find_near_cached(k);
+              },
+              [this](const serialization::pimpl::data& key_data) {
+                  return invoke_and_fill_near_cache<V>(
+                    start_near_cache_fill(key_data),
+                    get_request(key_data),
+                    key_data);
+              });
         }
+        auto key_data = to_data(key);
         return invoke_and_get_object<V>(get_request(key_data), key_data);
     }
 
@@ -315,10 +317,7 @@ public:
     boost::future<boost::optional<V>> remove(const K& key)
     {
         auto key_data = to_data(key);
-        if (is_near_cached()) {
-            return to_object<V>(remove_data(std::move(key_data)));
-        }
-        return invoke_and_get_object<V>(remove_request(key_data), key_data);
+        return invoke_change<V>(remove_request(key_data), std::move(key_data));
     }
 
 private:
@@ -407,18 +406,18 @@ private:
         {
             typed_data eventKey, val, oldVal, mergingVal;
             if (value) {
-                val = typed_data(std::move(*value), serialization_service_);
+                val = typed_data(this->take(*value), serialization_service_);
             }
             if (old_value) {
                 oldVal =
-                  typed_data(std::move(*old_value), serialization_service_);
+                  typed_data(this->take(*old_value), serialization_service_);
             }
             if (merging_value) {
-                mergingVal =
-                  typed_data(std::move(*merging_value), serialization_service_);
+                mergingVal = typed_data(this->take(*merging_value),
+                                        serialization_service_);
             }
             if (key) {
-                eventKey = typed_data(std::move(*key), serialization_service_);
+                eventKey = typed_data(this->take(*key), serialization_service_);
             }
             auto m = cluster_service_.get_member(uuid);
             if (!m.has_value()) {

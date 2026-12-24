@@ -116,17 +116,19 @@ private:
         typed_data eventKey, val, oldVal, mergingVal;
         if (include_value_) {
             if (value) {
-                val = typed_data(*value, serialization_service_);
+                val = typed_data(this->take(*value), serialization_service_);
             }
             if (old_value) {
-                oldVal = typed_data(*old_value, serialization_service_);
+                oldVal =
+                  typed_data(this->take(*old_value), serialization_service_);
             }
             if (merging_value) {
-                mergingVal = typed_data(*merging_value, serialization_service_);
+                mergingVal = typed_data(this->take(*merging_value),
+                                        serialization_service_);
             }
         }
         if (key) {
-            eventKey = typed_data(*key, serialization_service_);
+            eventKey = typed_data(this->take(*key), serialization_service_);
         }
         auto m = cluster_service_.get_member(uuid);
         if (!m.has_value()) {

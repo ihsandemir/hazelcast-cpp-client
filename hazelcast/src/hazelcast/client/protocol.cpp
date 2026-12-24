@@ -245,6 +245,34 @@ ClientMessage::set(const query::anchor_data_list& list, bool is_final)
 }
 
 void
+ClientMessage::set(const std::vector<serialization::pimpl::data>& values,
+                   bool is_final)
+{
+    // An empty value is a frame without bytes
+    auto frame_length = [](const serialization::pimpl::data& value) {
+        return SIZE_OF_FRAME_LENGTH_AND_FLAGS + value.to_byte_array().size();
+    };
+    // With the frame at the end
+    size_t remaining = SIZE_OF_FRAME_LENGTH_AND_FLAGS;
+    for (const auto& value : values) {
+        remaining += frame_length(value);
+    }
+
+    add_begin_frame();
+    for (const auto& value : values) {
+        auto length = frame_length(value);
+        auto& last = data_buffer_.back();
+        if (last.capacity() - last.size() < length) {
+            add_buffer(
+              (std::max)(length, (std::min)(remaining, LARGEST_SPARE_BUFFER)));
+        }
+        set(value);
+        remaining -= length;
+    }
+    add_end_frame(is_final);
+}
+
+void
 ClientMessage::set(const codec::holder::paging_predicate_holder& p,
                    bool is_final)
 {

@@ -3563,33 +3563,48 @@ listener_service_impl::remove_event_handler(
 }
 
 void
-listener_service_impl::handle_client_message(
-  std::shared_ptr<EventHandler<protocol::ClientMessage>> handler,
-  const std::shared_ptr<protocol::ClientMessage>& event_message)
+listener_service_impl::handle_events(std::vector<arrived_event>& events)
+{
+    std::vector<std::vector<arrived_event>> of_strands(event_strands_.size());
+    for (auto& event : events) {
+        auto partition_id = event.message->get_partition_id();
+        std::vector<arrived_event> alone;
+        auto& together = partition_id == -1
+                           ? alone
+                           : of_strands[partition_id % event_strands_.size()];
+        together.push_back(std::move(event));
+        if (partition_id == -1) {
+            // On any thread of the pool
+            post_events(event_executor_->get_executor(), std::move(alone));
+        }
+    }
+    events.clear();
+    for (std::size_t i = 0; i < of_strands.size(); ++i) {
+        if (!of_strands[i].empty()) {
+            // The strand is the same for all events of a partition
+            post_events(event_strands_[i], std::move(of_strands[i]));
+        }
+    }
+}
+
+template<typename Executor>
+void
+listener_service_impl::post_events(const Executor& executor,
+                                   std::vector<arrived_event>&& events)
 {
     try {
-        auto partitionId = event_message->get_partition_id();
-        if (partitionId == -1) {
-            // execute on random thread on the thread pool
-            boost::asio::post(event_executor_->get_executor(), [=]() {
-                process_event_message(handler, event_message);
-            });
-            return;
-        }
-
-        // process on certain thread which is same for the partition id
-        boost::asio::post(
-          event_strands_[partitionId % event_strands_.size()],
-          [=]() { process_event_message(handler, event_message); });
-
+        boost::asio::post(executor, [this, events = std::move(events)]() {
+            for (const auto& event : events) {
+                process_event(event);
+            }
+        });
     } catch (const std::exception& e) {
         if (client_context_.get_lifecycle_service().is_running()) {
-            HZ_LOG(
-              logger_,
-              warning,
-              boost::str(boost::format("Delivery of event message to event "
-                                       "handler failed. %1%, %2%") %
-                         e.what() % *event_message));
+            HZ_LOG(logger_,
+                   warning,
+                   boost::str(boost::format("Delivery of event messages to the "
+                                            "event handlers failed. %1%") %
+                              e.what()));
         }
     }
 }
@@ -3770,24 +3785,22 @@ listener_service_impl::invoke(
 }
 
 void
-listener_service_impl::process_event_message(
-  std::shared_ptr<EventHandler<protocol::ClientMessage>> handler,
-  const std::shared_ptr<protocol::ClientMessage> response)
+listener_service_impl::process_event(const arrived_event& event)
 {
-    if (!handler) {
+    if (!event.handler) {
         if (client_context_.get_lifecycle_service().is_running()) {
             HZ_LOG(logger_,
                    warning,
                    boost::str(
                      boost::format("No event handler for correlation id %1%. "
                                    "Ignoring event message.") %
-                     response->get_correlation_id()));
+                     event.message->get_correlation_id()));
         }
         return;
     }
 
     try {
-        handler->handle(*response);
+        event.handler->handle(*event.message);
     } catch (std::exception& e) {
         if (client_context_.get_lifecycle_service().is_running()) {
             HZ_LOG(
@@ -3795,7 +3808,7 @@ listener_service_impl::process_event_message(
               warning,
               boost::str(boost::format("Delivery of event message to event "
                                        "handler failed. %1%, %2%") %
-                         e.what() % *response));
+                         e.what() % *event.message));
         }
     }
 }

@@ -49,7 +49,7 @@ public:
     {
         typed_data val;
         if (include_value_) {
-            val = typed_data(std::move(*item), serialization_service_);
+            val = typed_data(this->take(*item), serialization_service_);
         }
         auto member = cluster_service_.get_member(uuid);
         item_event_type type(static_cast<item_event_type>(event_type));

@@ -30,6 +30,7 @@
 #include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/client/spi/impl/ClientInvocation.h"
 #include "hazelcast/client/spi/impl/ClientResponseHandler.h"
+#include "hazelcast/client/spi/impl/listener/arrived_event.h"
 #include "hazelcast/logger.h"
 
 #if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
@@ -177,10 +178,12 @@ private:
     std::atomic_bool alive_;
     std::atomic<std::chrono::steady_clock::duration> last_write_time_;
     spi::impl::ClientResponseHandler& response_handler_;
-    // Only the IO thread of the connection uses these two: the responses of
-    // one read go to the response threads together.
+    // Only the IO thread of the connection uses these three: the responses of
+    // one read go to the response threads together, and the events to the event
+    // threads.
     bool offload_responses_ = false;
     std::vector<std::shared_ptr<protocol::ClientMessage>> offloaded_responses_;
+    std::vector<spi::impl::listener::arrived_event> events_;
     boost::concurrent_flat_map<
       int64_t,
       std::shared_ptr<spi::EventHandler<protocol::ClientMessage>>>

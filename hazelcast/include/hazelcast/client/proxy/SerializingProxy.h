@@ -24,8 +24,11 @@
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/client/entry_view.h"
+#include "hazelcast/client/map/impl/nearcache/near_cache_fill.h"
 #include "hazelcast/client/spi/impl/invocation_anchor.h"
 #include "hazelcast/client/spi/impl/invocation_result.h"
+#include "hazelcast/client/serialization/pimpl/lookup_key.h"
+#include "hazelcast/util/read_section.h"
 
 namespace hazelcast {
 namespace client {
@@ -200,94 +203,6 @@ protected:
             return boost::make_exceptional_future<boost::optional<T>>(
               boost::current_exception());
         }
-    }
-
-    template<typename T>
-    inline boost::future<size_t> to_object_drain(
-      boost::future<std::vector<serialization::pimpl::data>> f,
-      std::vector<T>& elements)
-    {
-        return f.then(
-          boost::launch::sync,
-          [&elements,
-           this](boost::future<std::vector<serialization::pimpl::data>> f) {
-              auto datas = f.get();
-              auto size = datas.size();
-              elements.reserve(elements.size() + size);
-              for (auto& data : datas) {
-                  elements.push_back(to_object<T>(data).value());
-              }
-              return size;
-          });
-    }
-
-    template<typename K, typename V>
-    inline boost::future<std::vector<K>> keys_to_object_vector_with_predicate(
-      boost::future<std::pair<std::vector<serialization::pimpl::data>,
-                              query::anchor_data_list>> future,
-      query::paging_predicate<K, V>& predicate)
-    {
-        return future.then(
-          boost::launch::sync,
-          [this, &predicate](
-            boost::future<std::pair<std::vector<serialization::pimpl::data>,
-                                    query::anchor_data_list>> f) {
-              auto result = f.get();
-              predicate.set_anchor_data_list(std::move(result.second));
-              const auto& entries = result.first;
-              std::vector<K> keys;
-              keys.reserve(entries.size());
-              for (const auto& e : entries) {
-                  keys.emplace_back(*to_object<K>(e));
-              }
-              return keys;
-          });
-    }
-
-    template<typename K, typename V>
-    inline boost::future<std::vector<V>> values_to_object_vector_with_predicate(
-      boost::future<std::pair<std::vector<serialization::pimpl::data>,
-                              query::anchor_data_list>> future,
-      query::paging_predicate<K, V>& predicate)
-    {
-        return future.then(
-          boost::launch::sync,
-          [this, &predicate](
-            boost::future<std::pair<std::vector<serialization::pimpl::data>,
-                                    query::anchor_data_list>> f) {
-              auto result = f.get();
-              predicate.set_anchor_data_list(std::move(result.second));
-              const auto& entries = result.first;
-              std::vector<V> values;
-              values.reserve(entries.size());
-              for (const auto& e : entries) {
-                  values.emplace_back(*to_object<V>(e));
-              }
-              return values;
-          });
-    }
-
-    template<typename K, typename V>
-    inline boost::future<std::vector<std::pair<K, V>>>
-    entry_set_to_object_vector_with_predicate(
-      boost::future<std::pair<EntryVector, query::anchor_data_list>> future,
-      query::paging_predicate<K, V>& predicate)
-    {
-        return future.then(
-          boost::launch::sync,
-          [this, &predicate](
-            boost::future<std::pair<EntryVector, query::anchor_data_list>> f) {
-              auto result = f.get();
-              predicate.set_anchor_data_list(std::move(result.second));
-              const auto& entries_data = result.first;
-              std::vector<std::pair<K, V>> entries;
-              entries.reserve(entries_data.size());
-              for (const auto& e : entries_data) {
-                  entries.emplace_back(*to_object<K>(e.first),
-                                       *to_object<V>(e.second));
-              }
-              return entries;
-          });
     }
 
     template<typename T>
@@ -484,6 +399,122 @@ protected:
           std::move(decoder), request, target...);
     }
 
+    /// Appends the objects of the response to elements
+    template<typename T, typename... Target>
+    boost::future<size_t> invoke_and_drain(std::vector<T>& elements,
+                                           protocol::ClientMessage request,
+                                           const Target&... target)
+    {
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto decoder = [&serialization_service,
+                        &elements](protocol::ClientMessage& response) {
+            size_t count = 0;
+            response.for_each_item([&](boost::span<const byte> item) {
+                elements.push_back(std::move(
+                  serialization_service.template to_object<T>(item).value()));
+                ++count;
+            });
+            return count;
+        };
+        return invoke_and_decode<size_t>(
+          spi::impl::caller_changer<decltype(decoder)>{ std::move(decoder) },
+          request,
+          target...);
+    }
+
+    /**
+     * For a request of one page of a paging predicate. The response has the
+     * keys or the values of the page, and the anchors, which the predicate
+     * needs for the next request.
+     */
+    template<typename T, typename K, typename V>
+    boost::future<std::vector<T>> invoke_and_get_page(
+      protocol::ClientMessage request,
+      query::paging_predicate<K, V>& predicate)
+    {
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto decoder = [&serialization_service,
+                        &predicate](protocol::ClientMessage& response) {
+            std::vector<T> result;
+            response.for_each_item([&](boost::span<const byte> item) {
+                result.push_back(std::move(
+                  serialization_service.template to_object<T>(item).value()));
+            });
+            predicate.set_anchor_data_list(
+              response.get<query::anchor_data_list>());
+            return result;
+        };
+        return invoke_and_decode<std::vector<T>>(
+          spi::impl::caller_changer<decltype(decoder)>{ std::move(decoder) },
+          request);
+    }
+
+    /// Like invoke_and_get_page, for the entries of the page
+    template<typename K, typename V>
+    boost::future<std::vector<std::pair<K, V>>> invoke_and_get_entry_page(
+      protocol::ClientMessage request,
+      query::paging_predicate<K, V>& predicate)
+    {
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto decoder = [&serialization_service,
+                        &predicate](protocol::ClientMessage& response) {
+            std::vector<std::pair<K, V>> result;
+            response.for_each_entry([&](boost::span<const byte> key,
+                                        boost::span<const byte> value) {
+                auto k = serialization_service.template to_object<K>(key);
+                auto v = serialization_service.template to_object<V>(value);
+                result.emplace_back(std::move(k.value()), std::move(v.value()));
+            });
+            predicate.set_anchor_data_list(
+              response.get<query::anchor_data_list>());
+            return result;
+        };
+        return invoke_and_decode<std::vector<std::pair<K, V>>>(
+          spi::impl::caller_changer<decltype(decoder)>{ std::move(decoder) },
+          request);
+    }
+
+    using near_cache_fill = map::impl::nearcache::near_cache_fill;
+
+    /**
+     * Gets the value of a key of a structure with a near cache.
+     *
+     * @param find finds a lookup_key in the near cache, see NearCache::find
+     * @param request called with the data of a key which the near cache does
+     * not have; returns the future of its value
+     */
+    template<typename K, typename V, typename Find, typename Request>
+    boost::future<boost::optional<V>> get_through_near_cache(const K& key,
+                                                             Find find,
+                                                             Request request)
+    {
+        return get_through_near_cache<V>(
+          key,
+          find,
+          request,
+          std::integral_constant<bool,
+                                 std::is_same<K, int16_t>::value ||
+                                   std::is_same<K, int32_t>::value ||
+                                   std::is_same<K, int64_t>::value>());
+    }
+
+    /// Like invoke_and_get_object; the value also goes into the near cache
+    template<typename T>
+    boost::future<boost::optional<T>> invoke_and_fill_near_cache(
+      near_cache_fill fill,
+      protocol::ClientMessage request,
+      const serialization::pimpl::data& key)
+    {
+        return invoke_and_decode<boost::optional<T>>(
+          map::impl::nearcache::near_cache_fill_decoder<T>(
+            std::move(fill), serialization_service_),
+          request,
+          key);
+    }
+
     /**
      * For an operation that has something to do when its outcome arrives, even
      * if the caller does not read the future.
@@ -666,6 +697,62 @@ protected:
     std::shared_ptr<spi::impl::invocation_anchors> invocation_anchors_;
 
 private:
+    /// For a key which is a number: a hit makes no data of it
+    template<typename V, typename K, typename Find, typename Request>
+    boost::future<boost::optional<V>> get_through_near_cache(const K& key,
+                                                             Find& find,
+                                                             Request& request,
+                                                             std::true_type)
+    {
+        boost::future<boost::optional<V>> value;
+        if (get_near_cached(
+              serialization_service_.to_lookup_key(key), find, value)) {
+            return value;
+        }
+        return request(to_data(key));
+    }
+
+    template<typename V, typename K, typename Find, typename Request>
+    boost::future<boost::optional<V>> get_through_near_cache(const K& key,
+                                                             Find& find,
+                                                             Request& request,
+                                                             std::false_type)
+    {
+        auto key_data = to_data(key);
+        boost::future<boost::optional<V>> value;
+        if (get_near_cached(
+              serialization::pimpl::lookup_key(key_data), find, value)) {
+            return value;
+        }
+        return request(key_data);
+    }
+
+    /// @return whether the near cache has the key; then value is set
+    template<typename V, typename Find>
+    bool get_near_cached(const serialization::pimpl::lookup_key& key,
+                         Find& find,
+                         boost::future<boost::optional<V>>& value)
+    {
+        std::shared_ptr<serialization::pimpl::data> data;
+        {
+            util::read_section section;
+            const std::shared_ptr<serialization::pimpl::data>* cached =
+              find(key);
+            if (!cached) {
+                return false;
+            }
+            if (std::is_base_of<serialization::builtin_serializer,
+                                serialization::hz_serializer<V>>::value) {
+                value = to_ready_future<V>(cached->get());
+                return true;
+            }
+            // A serializer of the user may take long: runs outside the section
+            data = *cached;
+        }
+        value = to_ready_future<V>(data.get());
+        return true;
+    }
+
     template<typename T>
     typename std::enable_if<
       std::is_same<char*, typename std::remove_cv<T>::type>::value,

@@ -1172,7 +1172,7 @@ public:
     /**
      * For a message whose first var-sized field is a list: calls f with the
      * bytes of each item where they are in the message. They are valid as long
-     * as the message.
+     * as the message. What follows the list can be read after that.
      */
     template<typename F>
     void for_each_item(F f)
@@ -1184,12 +1184,15 @@ public:
         while (!next_frame_is_data_structure_end_frame()) {
             f(get_frame_bytes());
         }
+        // skip end frame
+        rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
     }
 
     /**
      * For a message whose first var-sized field is a list of entries: calls f
      * with the bytes of each key and value where they are in the message. They
-     * are valid as long as the message.
+     * are valid as long as the message. What follows the list can be read after
+     * that.
      */
     template<typename F>
     void for_each_entry(F f)
@@ -1203,6 +1206,8 @@ public:
             auto value = get_frame_bytes();
             f(key, value);
         }
+        // skip end frame
+        rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
     }
     //----- Getter methods end --------------------------
 
@@ -1406,6 +1411,13 @@ public:
 
         contains_serialized_data_in_request_ = true;
     }
+
+    /**
+     * The room for the values is reserved together, in as few buffers as it
+     * takes: otherwise each value or two would take a buffer of their own.
+     */
+    void set(const std::vector<serialization::pimpl::data>& values,
+             bool is_final = false);
 
     inline void set(const serialization::pimpl::data* value,
                     bool is_final = false)

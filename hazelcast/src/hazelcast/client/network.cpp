@@ -1385,10 +1385,8 @@ Connection::handle_client_message(
     if (message->is_flag_set(flags, protocol::ClientMessage::IS_EVENT_FLAG) &&
         !message->is_flag_set(flags,
                               protocol::ClientMessage::BACKUP_EVENT_FLAG)) {
-        auto correlation_id = message->get_correlation_id();
-        auto handler = get_event_handler(correlation_id);
-        auto& listener_service = client_context_.get_client_listener_service();
-        listener_service.handle_client_message(std::move(handler), message);
+        events_.push_back(
+          { get_event_handler(message->get_correlation_id()), message });
     } else if (offload_responses_) {
         offloaded_responses_.push_back(message);
     } else {
@@ -1407,6 +1405,9 @@ Connection::end_read()
 {
     if (!offloaded_responses_.empty()) {
         response_handler_.enqueue(offloaded_responses_);
+    }
+    if (!events_.empty()) {
+        client_context_.get_client_listener_service().handle_events(events_);
     }
 }
 

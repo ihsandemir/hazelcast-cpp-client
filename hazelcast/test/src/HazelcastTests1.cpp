@@ -658,6 +658,9 @@ HazelcastServer* RingbufferTest::instance = nullptr;
 hazelcast_client* RingbufferTest::client = nullptr;
 hazelcast_client* RingbufferTest::client2 = nullptr;
 
+static_assert(std::is_copy_constructible<ringbuffer>::value,
+              "a program may copy a ringbuffer");
+
 TEST_F(RingbufferTest, testAPI)
 {
     std::shared_ptr<ringbuffer> rb =

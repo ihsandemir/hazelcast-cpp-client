@@ -86,10 +86,6 @@ public:
     }
 
 protected:
-    /**
-     * @return true if get_data, put_data and remove_data do more than an
-     * invocation
-     */
     bool is_near_cached() const { return near_cache_ != nullptr; }
 
     protocol::ClientMessage put_request(
@@ -116,40 +112,22 @@ protected:
         return protocol::codec::replicatedmap_get_encode(get_name(), key_data);
     }
 
-    boost::future<boost::optional<serialization::pimpl::data>> put_data(
-      serialization::pimpl::data&& key_data,
-      serialization::pimpl::data&& value_data,
-      std::chrono::milliseconds ttl)
-    {
-        try {
-            auto request = put_request(key_data, value_data, ttl);
-            auto result = invoke_and_get_future<
-              boost::optional<serialization::pimpl::data>>(request, key_data);
-
-            invalidate(std::move(key_data));
-
-            return result;
-        } catch (...) {
-            invalidate(std::move(key_data));
-            throw;
-        }
-    }
-
-    boost::future<boost::optional<serialization::pimpl::data>> remove_data(
+    /**
+     * For a request that changes the entry of the key and returns a value. The
+     * near cache drops the key once the request is sent.
+     */
+    template<typename R>
+    boost::future<boost::optional<R>> invoke_change(
+      protocol::ClientMessage request,
       serialization::pimpl::data&& key_data)
     {
-        std::shared_ptr<serialization::pimpl::data> sharedKey(
-          new serialization::pimpl::data(std::move(key_data)));
         try {
-            auto request = remove_request(*sharedKey);
-            auto result = invoke_and_get_future<
-              boost::optional<serialization::pimpl::data>>(request, *sharedKey);
-
-            invalidate(sharedKey);
-
+            auto result =
+              invoke_and_get_object<R>(std::move(request), key_data);
+            invalidate(std::move(key_data));
             return result;
         } catch (...) {
-            invalidate(sharedKey);
+            invalidate(std::move(key_data));
             throw;
         }
     }
@@ -248,47 +226,18 @@ protected:
         return request;
     }
 
-    /// Called for a key that is not in the near cache
-    boost::future<boost::optional<serialization::pimpl::data>> get_data(
-      serialization::pimpl::data&& key)
+    /// Called for a key that is not in the near cache, before it is requested
+    near_cache_fill start_near_cache_fill(
+      const serialization::pimpl::data& key_data)
     {
-        auto sharedKey = std::make_shared<serialization::pimpl::data>(key);
-        auto request = get_request(*sharedKey);
-        return then_optional(
-          invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-            request, key),
-          [=](boost::future<boost::optional<serialization::pimpl::data>> f) {
-              try {
-                  auto response = f.get();
-                  if (!response) {
-                      return boost::optional<serialization::pimpl::data>();
-                  }
-
-                  auto sharedValue =
-                    std::make_shared<serialization::pimpl::data>(
-                      std::move(*response));
-                  if (near_cache_) {
-                      near_cache_->put(sharedKey, sharedValue);
-                  }
-                  return boost::make_optional(*sharedValue);
-              } catch (...) {
-                  invalidate(sharedKey);
-                  throw;
-              }
-          });
+        return near_cache_fill(near_cache_, key_data, false);
     }
 
-    std::shared_ptr<serialization::pimpl::data> get_cached_data(
-      const serialization::pimpl::data& key)
+    /// @see internal::nearcache::NearCache::find
+    const std::shared_ptr<serialization::pimpl::data>* find_near_cached(
+      const serialization::pimpl::lookup_key& key)
     {
-        if (!near_cache_) {
-            return nullptr;
-        }
-        // The near cache does not keep the key of a lookup, so it gets a
-        // pointer which owns nothing
-        return near_cache_->get(std::shared_ptr<serialization::pimpl::data>(
-          std::shared_ptr<void>(),
-          const_cast<serialization::pimpl::data*>(&key)));
+        return near_cache_->find(key);
     }
 
     void on_initialize() override
@@ -325,9 +274,7 @@ protected:
     int target_partition_id_;
 
 private:
-    std::shared_ptr<internal::nearcache::NearCache<serialization::pimpl::data,
-                                                   serialization::pimpl::data>>
-      near_cache_;
+    std::shared_ptr<near_cache_fill::near_cache_type> near_cache_;
     boost::uuids::uuid invalidation_listener_id_;
 
     class NearCacheInvalidationListenerMessageCodec
@@ -518,8 +465,7 @@ private:
                 case static_cast<int32_t>(entry_event::type::UPDATED):
                 case static_cast<int32_t>(entry_event::type::EVICTED): {
                     near_cache_->invalidate(
-                      std::make_shared<serialization::pimpl::data>(
-                        std::move(*key)));
+                      std::make_shared<serialization::pimpl::data>(take(*key)));
                     break;
                 }
                 case static_cast<int32_t>(entry_event::type::CLEAR_ALL):
@@ -608,13 +554,15 @@ private:
         auto nearCacheConfig =
           get_context().get_client_config().get_near_cache_config(name_);
         if (nearCacheConfig) {
-            near_cache_ =
+            // Notices an invalidation between a request and its response
+            near_cache_ = std::make_shared<near_cache_fill::near_cache_type>(
               get_context()
                 .get_near_cache_manager()
                 .template get_or_create_near_cache<serialization::pimpl::data,
                                                    serialization::pimpl::data,
                                                    serialization::pimpl::data>(
-                  name_, *nearCacheConfig);
+                  name_, *nearCacheConfig),
+              get_context().get_partition_service().get_partition_count());
             if (nearCacheConfig->is_invalidate_on_change()) {
                 register_invalidation_listener();
             }
@@ -637,14 +585,6 @@ private:
         }
         near_cache_->invalidate(
           std::make_shared<serialization::pimpl::data>(key));
-    }
-
-    void invalidate(const std::shared_ptr<serialization::pimpl::data>& key)
-    {
-        if (!near_cache_) {
-            return;
-        }
-        near_cache_->invalidate(key);
     }
 };
 } // namespace proxy

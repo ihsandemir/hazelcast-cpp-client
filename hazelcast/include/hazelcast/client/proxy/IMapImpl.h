@@ -123,12 +123,6 @@ protected:
       const serialization::pimpl::data& key,
       const serialization::pimpl::data& value);
 
-    boost::future<boost::optional<serialization::pimpl::data>> get_data(
-      const serialization::pimpl::data& key);
-
-    boost::future<boost::optional<serialization::pimpl::data>> remove_data(
-      const serialization::pimpl::data& key);
-
     boost::future<bool> remove(const serialization::pimpl::data& key,
                                const serialization::pimpl::data& value);
 
@@ -144,27 +138,13 @@ protected:
                                 const serialization::pimpl::data& value,
                                 std::chrono::milliseconds timeout);
 
-    boost::future<boost::optional<serialization::pimpl::data>> put_data(
-      const serialization::pimpl::data& key,
-      const serialization::pimpl::data& value,
-      std::chrono::milliseconds ttl);
-
     boost::future<void> put_transient(const serialization::pimpl::data& key,
                                       const serialization::pimpl::data& value,
                                       std::chrono::milliseconds ttl);
 
-    boost::future<boost::optional<serialization::pimpl::data>>
-    put_if_absent_data(const serialization::pimpl::data& key,
-                       const serialization::pimpl::data& value,
-                       std::chrono::milliseconds ttl);
-
     boost::future<bool> replace(const serialization::pimpl::data& key,
                                 const serialization::pimpl::data& old_value,
                                 const serialization::pimpl::data& new_value);
-
-    boost::future<boost::optional<serialization::pimpl::data>> replace_data(
-      const serialization::pimpl::data& key,
-      const serialization::pimpl::data& value);
 
     boost::future<void> set(const serialization::pimpl::data& key,
                             const serialization::pimpl::data& value,
@@ -227,9 +207,7 @@ protected:
     protocol::ClientMessage key_set_request(
       const serialization::pimpl::data& predicate);
 
-    boost::future<std::pair<std::vector<serialization::pimpl::data>,
-                            query::anchor_data_list>>
-    key_set_for_paging_predicate_data(
+    protocol::ClientMessage key_set_request(
       protocol::codec::holder::paging_predicate_holder const& predicate);
 
     protocol::ClientMessage entry_set_request();
@@ -237,8 +215,7 @@ protected:
     protocol::ClientMessage entry_set_request(
       const serialization::pimpl::data& predicate);
 
-    boost::future<std::pair<EntryVector, query::anchor_data_list>>
-    entry_set_for_paging_predicate_data(
+    protocol::ClientMessage entry_set_request(
       protocol::codec::holder::paging_predicate_holder const& predicate);
 
     protocol::ClientMessage values_request();
@@ -246,17 +223,11 @@ protected:
     protocol::ClientMessage values_request(
       const serialization::pimpl::data& predicate);
 
-    boost::future<std::pair<std::vector<serialization::pimpl::data>,
-                            query::anchor_data_list>>
-    values_for_paging_predicate_data(
+    protocol::ClientMessage values_request(
       protocol::codec::holder::paging_predicate_holder const& predicate);
 
     boost::future<protocol::ClientMessage> add_index_data(
       const config::index_config& config);
-
-    boost::future<protocol::ClientMessage> put_all_data(
-      int partition_id,
-      const EntryVector& entries);
 
     void put_all_data(
       int partition_id,
@@ -266,10 +237,6 @@ protected:
     protocol::ClientMessage execute_on_key_request(
       const serialization::pimpl::data& key,
       const serialization::pimpl::data& processor);
-
-    boost::future<boost::optional<serialization::pimpl::data>>
-    execute_on_key_data(const serialization::pimpl::data& key,
-                        const serialization::pimpl::data& processor);
 
     protocol::ClientMessage submit_to_key_request(
       const serialization::pimpl::data& key,
@@ -422,19 +389,6 @@ private:
     create_map_entry_listener_codec(bool include_value,
                                     int32_t listener_flags,
                                     serialization::pimpl::data&& key);
-
-    template<typename ResultVector>
-    std::pair<ResultVector, query::anchor_data_list>
-    get_paging_predicate_response(
-      boost::future<protocol::ClientMessage> f) const
-    {
-        auto msg = f.get();
-
-        auto entries_data = msg.get_first_var_sized_field<ResultVector>();
-        auto anchor_list = msg.get<query::anchor_data_list>();
-        return std::make_pair(std::move(entries_data.value()),
-                              std::move(anchor_list));
-    }
 };
 } // namespace proxy
 } // namespace client

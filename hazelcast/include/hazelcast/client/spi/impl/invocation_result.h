@@ -154,6 +154,12 @@ protected:
         return wait_word_.exchange(2, std::memory_order_release) == 1;
     }
 
+    /// Whether a thread sleeps in the get. Called with the mutex held.
+    bool reader_sleeps() const
+    {
+        return wait_word_.load(std::memory_order_relaxed) == 1;
+    }
+
     void wake_sleeping_readers()
     {
 #ifdef __linux__
@@ -251,6 +257,40 @@ struct is_arrival_observer<Decoder, typename Decoder::observes_arrival>
 {};
 
 /**
+ * Whether a decoder changes something of the caller besides the value it makes,
+ * such as a container which the call fills. The change is there as soon as the
+ * future is ready, also for a caller which only waits for the future: unless a
+ * thread sleeps in the get of a boost::future, and so decodes right away, a
+ * user executor thread decodes the response before the future gets ready. A
+ * sleeper in the get of a boost::shared_future does not count: another thread
+ * may wait for the same future without reading it. The change is made even if
+ * nobody keeps the future. Such a decoder defines: using changes_caller = void;
+ */
+template<typename Decoder, typename = void>
+struct is_caller_changer : std::false_type
+{};
+
+template<typename Decoder>
+struct is_caller_changer<Decoder, typename Decoder::changes_caller>
+  : std::true_type
+{};
+
+/// Makes a decoder of a function which changes something of the caller
+template<typename F>
+struct caller_changer
+{
+    using changes_caller = void;
+
+    auto operator()(protocol::ClientMessage& response)
+      -> decltype(std::declval<F&>()(response))
+    {
+        return f(response);
+    }
+
+    F f;
+};
+
+/**
  * Completes the future that the user holds with the response, and decodes the
  * value on the thread which reads it, like the Java client: the thread which
  * received the response neither decodes nor allocates the value. No
@@ -287,7 +327,8 @@ public:
         }
     }
 
-    /// Not called for an arrival observer, since the invocation owns the result
+    /// Not called if the invocation owns the result, see
+    /// is_needed_without_future
     void set_owner(std::shared_ptr<void> owner) override
     {
         owner_ = std::move(owner);
@@ -295,7 +336,8 @@ public:
 
     bool is_needed_without_future() const override
     {
-        return is_observer::value;
+        // The caller may look at what the decoder changes, and not at the value
+        return is_observer::value || is_caller_changer<Decoder>::value;
     }
 
     bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
@@ -312,14 +354,17 @@ public:
             this->is_constructed = true;
             return this->finish(lock, may_block);
         }
-        if (this->continuations.empty()) {
+        if (this->continuations.empty() &&
+            (!is_caller_changer<Decoder>::value ||
+             (has_only_reader_ && this->reader_sleeps()))) {
             // Without a continuation the value is decoded when it is read
             response_ = response;
             this->is_constructed = true;
             return this->finish(lock, may_block);
         }
-        // A continuation was attached, possibly after the first call: the
-        // value is decoded here, which only a call that may block does.
+        // A continuation was attached, possibly after the first call, or the
+        // decoder has to run first: the value is decoded here, which only a
+        // call that may block does.
         response_ = nullptr;
         this->is_constructed = false;
         lock.unlock();
@@ -359,6 +404,7 @@ public:
 
     T get(boost::unique_lock<boost::mutex>& lock) override
     {
+        has_only_reader_ = true;
         decode(lock);
         return boost::detail::shared_state<T>::get(lock);
     }
@@ -495,6 +541,9 @@ private:
     std::shared_ptr<protocol::ClientMessage> response_;
     /// Whether an arrival observer was told about the outcome
     bool notified_{ false };
+    /// Whether the thread which reads the value has the only future of it.
+    /// Guarded by the mutex of the state.
+    bool has_only_reader_{ false };
 };
 
 template<typename T, typename Decoder>

@@ -15,8 +15,12 @@
  */
 #pragma once
 
+#include <memory>
+#include <mutex>
+
 #include "hazelcast/client/protocol/codec/codecs.h"
 #include "hazelcast/client/proxy/PartitionSpecificClientProxy.h"
+#include "hazelcast/client/ringbuffer/read_result_set.h"
 #include "hazelcast/util/Preconditions.h"
 
 #if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
@@ -90,6 +94,8 @@ public:
      */
     boost::shared_future<int64_t> capacity()
     {
+        // Two threads may make the first call at the same time
+        std::lock_guard<std::mutex> guard(*buffer_capacity_mutex_);
         if (!buffer_capacity_.valid()) {
             auto request =
               protocol::codec::ringbuffer_capacity_encode(get_name());
@@ -177,6 +183,16 @@ protected:
         return invoke_and_get_future<int64_t>(request, partition_id_);
     }
 
+    /// Like add_data, for a caller which does not need the sequence
+    boost::future<void> publish_data(serialization::pimpl::data&& item_data)
+    {
+        auto request = protocol::codec::ringbuffer_add_encode(
+          get_name(),
+          static_cast<int32_t>(rb::overflow_policy::OVERWRITE),
+          item_data);
+        return invoke_and_get_future<void>(request, partition_id_);
+    }
+
     boost::future<int64_t> add_data(serialization::pimpl::data&& item_data,
                                     rb::overflow_policy policy)
     {
@@ -205,7 +221,7 @@ protected:
     }
 
 protected:
-    boost::future<protocol::ClientMessage> read_many_data(
+    boost::future<rb::read_result_set> read_many_data(
       int64_t start_sequence,
       int32_t min_count,
       int32_t max_count,
@@ -222,8 +238,9 @@ protected:
              "max_count (%1%) should be equal or larger than min_count(%2%)") %
            max_count % min_count)
             .str());
+        int64_t capacity = 0;
         try {
-            capacity().get();
+            capacity = this->capacity().get();
         } catch (exception::iexception&) {
             // in case of exception return the exception via future to behave
             // consistently to member
@@ -232,12 +249,11 @@ protected:
                   exception::execution("ClientRingbufferProxy::readManyData",
                                        "capacity() method failed")));
             } catch (...) {
-                return boost::make_exceptional_future<protocol::ClientMessage>(
+                return boost::make_exceptional_future<rb::read_result_set>(
                   std::current_exception());
             }
         }
 
-        auto capacity = buffer_capacity_.get();
         util::Preconditions::check_true(
           max_count <= capacity,
           (boost::format("the max_count(%1%) should be smaller than or equal "
@@ -250,10 +266,45 @@ protected:
         auto request = protocol::codec::ringbuffer_readmany_encode(
           name_, start_sequence, min_count, max_count, filter_data);
 
-        return invoke_on_partition(request, partition_id_);
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        return invoke_and_decode<rb::read_result_set>(
+          [&serialization_service](protocol::ClientMessage& response) {
+              return to_result_set(response, serialization_service);
+          },
+          request,
+          partition_id_);
+    }
+
+    static rb::read_result_set to_result_set(
+      protocol::ClientMessage& msg,
+      serialization::pimpl::SerializationService& serialization_service)
+    {
+        auto* initial_frame =
+          reinterpret_cast<protocol::ClientMessage::frame_header_type*>(
+            msg.rd_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN));
+        auto read_count = msg.get<int32_t>();
+        auto next_seq = msg.get<int64_t>();
+        msg.rd_ptr(static_cast<int32_t>(initial_frame->frame_len) -
+                   protocol::ClientMessage::RESPONSE_HEADER_LEN -
+                   protocol::ClientMessage::INT32_SIZE -
+                   protocol::ClientMessage::INT64_SIZE);
+
+        auto datas = msg.get<std::vector<serialization::pimpl::data>>();
+        auto item_seqs = msg.get_nullable<std::vector<int64_t>>();
+        return rb::read_result_set(read_count,
+                                   std::move(datas),
+                                   serialization_service,
+                                   item_seqs,
+                                   next_seq);
     }
 
 private:
+    /// Shared by the copies, a mutex of its own would make this class not
+    /// copyable
+    std::shared_ptr<std::mutex> buffer_capacity_mutex_{
+        std::make_shared<std::mutex>()
+    };
     boost::shared_future<int64_t> buffer_capacity_;
 
     static void check_sequence(int64_t sequence)

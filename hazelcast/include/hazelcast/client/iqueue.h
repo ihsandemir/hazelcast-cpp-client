@@ -160,7 +160,7 @@ public:
     template<typename E>
     boost::future<size_t> drain_to(std::vector<E>& elements)
     {
-        return to_object_drain(proxy::IQueueImpl::drain_to_data(), elements);
+        return invoke_and_drain(elements, drain_to_request(), partition_id_);
     }
 
     /**
@@ -174,8 +174,8 @@ public:
     boost::future<size_t> drain_to(std::vector<E>& elements,
                                    size_t max_elements)
     {
-        return to_object_drain(proxy::IQueueImpl::drain_to_data(max_elements),
-                               elements);
+        return invoke_and_drain(
+          elements, drain_to_request(max_elements), partition_id_);
     }
 
     /**

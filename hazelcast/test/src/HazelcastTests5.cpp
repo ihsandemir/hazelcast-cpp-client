@@ -64,6 +64,8 @@
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
+#include "hazelcast/util/SampleableConcurrentHashMap.h"
+#include "hazelcast/util/random_entries.h"
 #include "hazelcast/util/read_section.h"
 #include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/striped_counter.h"
@@ -5157,6 +5159,342 @@ TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
     ASSERT_EQ(map.size(), map.entry_set().size());
 }
 
+/**
+ * Lets the evaluator of a near cache choose among candidates in a given order.
+ */
+class eviction_evaluator_test : public ::testing::Test
+{
+protected:
+    using data = serialization::pimpl::data;
+    using record = internal::nearcache::impl::record::NearCacheDataRecord;
+    using base =
+      internal::eviction::EvictionCandidate<data, data, data, record>;
+
+    class candidate : public base
+    {
+    public:
+        candidate(int64_t access_time, int64_t expiry_time)
+          : record_(std::make_shared<record>(std::make_shared<data>(),
+                                             access_time,
+                                             expiry_time))
+        {
+            record_->set_access_time(access_time);
+        }
+
+        std::shared_ptr<data> get_accessor() const override { return nullptr; }
+        std::shared_ptr<record> get_evictable() const override
+        {
+            return record_;
+        }
+        std::shared_ptr<data> get_key() const override { return nullptr; }
+        std::shared_ptr<data> get_value() const override { return nullptr; }
+        int64_t get_creation_time() const override
+        {
+            return record_->get_creation_time();
+        }
+        int64_t get_last_access_time() const override
+        {
+            return record_->get_last_access_time();
+        }
+        int64_t get_access_hit() const override
+        {
+            return record_->get_access_hit();
+        }
+
+    private:
+        std::shared_ptr<record> record_;
+    };
+
+    class candidates
+      : public util::Iterable<base>
+      , public util::Iterator<base>
+    {
+    public:
+        util::Iterator<base>* iterator() override { return this; }
+        bool has_next() override { return next_ < all_.size(); }
+        std::shared_ptr<base> next() override { return all_[next_++]; }
+        void remove() override {}
+
+        std::vector<std::shared_ptr<base>> all_;
+        std::size_t next_{ 0 };
+    };
+
+    std::shared_ptr<base> add(int64_t access_time, int64_t expiry_time = NEVER)
+    {
+        candidates_.all_.push_back(
+          std::make_shared<candidate>(access_time, expiry_time));
+        return candidates_.all_.back();
+    }
+
+    std::shared_ptr<base> evaluate()
+    {
+        auto evaluator = internal::eviction::EvictionPolicyEvaluatorProvider::
+          get_eviction_policy_evaluator<data, data, data, record>(
+            config::eviction_config());
+        auto chosen = evaluator->evaluate(candidates_);
+        return chosen ? chosen->front() : nullptr;
+    }
+
+    static constexpr int64_t NEVER = -1;
+
+    candidates candidates_;
+};
+
+constexpr int64_t eviction_evaluator_test::NEVER;
+
+TEST_F(eviction_evaluator_test, chooses_the_entry_which_was_not_used_longest)
+{
+    add(1000);
+    auto oldest = add(500);
+    add(2000);
+
+    ASSERT_EQ(oldest, evaluate());
+}
+
+TEST_F(eviction_evaluator_test, chooses_an_expired_entry_before_an_older_one)
+{
+    add(500);
+    auto expired = add(2000, 1);
+    add(1000);
+
+    ASSERT_EQ(expired, evaluate());
+}
+
+TEST_F(eviction_evaluator_test, chooses_nothing_without_candidates)
+{
+    ASSERT_EQ(nullptr, evaluate());
+}
+
+/**
+ * Evicts from a store which is nothing but a number of entries.
+ */
+class eviction_strategy_test : public ::testing::Test
+{
+protected:
+    struct store
+    {
+        int size;
+    };
+
+    class strategy
+      : public internal::eviction::impl::strategy::
+          AbstractEvictionStrategy<int, int, int, int, store>
+    {
+    protected:
+        int evict_internal(
+          store* from,
+          internal::eviction::EvictionPolicyEvaluator<int, int, int, int>*,
+          internal::eviction::EvictionListener<int, int>*) override
+        {
+            --from->size;
+            return 1;
+        }
+    };
+
+    class checker : public internal::eviction::EvictionChecker
+    {
+    public:
+        checker(const store& checked, int limit)
+          : store_(checked)
+          , limit_(limit)
+        {
+        }
+
+        bool is_eviction_required() const override
+        {
+            return store_.size >= limit_;
+        }
+
+    private:
+        const store& store_;
+        int limit_;
+    };
+
+    int evict()
+    {
+        return strategy_.evict(&store_, nullptr, &checker_, nullptr);
+    }
+
+    strategy strategy_;
+    store store_{ 0 };
+    checker checker_{ store_, 10 };
+};
+
+TEST_F(eviction_strategy_test, makes_room_for_one_entry)
+{
+    store_.size = 9;
+    ASSERT_EQ(0, evict());
+
+    store_.size = 10;
+    ASSERT_EQ(1, evict());
+    ASSERT_EQ(9, store_.size);
+}
+
+TEST_F(eviction_strategy_test, reduces_an_excess_with_each_addition)
+{
+    store_.size = 15;
+    for (int additions = 0; additions < 6; ++additions) {
+        evict();
+        ++store_.size;
+    }
+
+    ASSERT_EQ(10, store_.size);
+}
+
+TEST_F(eviction_strategy_test, evicts_once_without_a_checker)
+{
+    store_.size = 15;
+
+    ASSERT_EQ(1, strategy_.evict(&store_, nullptr, nullptr, nullptr));
+    ASSERT_EQ(14, store_.size);
+}
+
+TEST(random_entries_test, picks_different_entries)
+{
+    const int count = 300;
+    util::random_entries<int, int> entries;
+    std::vector<std::shared_ptr<int>> values;
+    for (int i = 0; i < count; ++i) {
+        values.push_back(std::make_shared<int>(i));
+        entries.add(values.back(), values.back());
+    }
+
+    std::set<int> seen;
+    for (int i = 0; i < 1000; ++i) {
+        std::set<int> picked;
+        for (const auto& entry : entries.pick(15)) {
+            picked.insert(*entry.second);
+        }
+        ASSERT_EQ(15U, picked.size());
+        seen.insert(picked.begin(), picked.end());
+    }
+    ASSERT_EQ(count, static_cast<int>(seen.size()));
+    ASSERT_EQ(count, static_cast<int>(entries.pick(2 * count).size()));
+}
+
+/**
+ * Counts the keys of a map with samples which are still in memory.
+ */
+class sampleable_map_test : public ::testing::Test
+{
+protected:
+    using data = serialization::pimpl::data;
+    using map_type = util::SampleableConcurrentHashMap<data, data, data, int>;
+
+    static constexpr int COUNT = 20000;
+
+    /// Puts COUNT entries and removes the first ones
+    void fill(map_type& map, int removed)
+    {
+        for (int i = 0; i < COUNT; ++i) {
+            std::vector<byte> bytes(12);
+            std::memcpy(&bytes[0], &i, sizeof(i));
+            std::memcpy(&bytes[8], &i, sizeof(i));
+            auto key = std::make_shared<data>(std::move(bytes));
+            keys_.push_back(key);
+            map.put(key, std::make_shared<int>(i));
+        }
+        for (int i = 0; i < removed; ++i) {
+            ASSERT_TRUE(map.remove(keys_[i].lock()));
+        }
+        ASSERT_EQ(static_cast<std::size_t>(COUNT - removed), map.size());
+    }
+
+    int keys_in_memory() const
+    {
+        return static_cast<int>(std::count_if(
+          keys_.begin(), keys_.end(), [](const std::weak_ptr<data>& key) {
+              return !key.expired();
+          }));
+    }
+
+    std::vector<std::weak_ptr<data>> keys_;
+};
+
+constexpr int sampleable_map_test::COUNT;
+
+TEST_F(sampleable_map_test, frees_the_keys_of_removed_entries)
+{
+    map_type map(10, true);
+    fill(map, COUNT);
+
+    // 16 stripes with up to 64 entries each, and what a stripe collected
+    // since a removal last looked at it
+    ASSERT_GT(1500, keys_in_memory());
+    ASSERT_TRUE(map.get_random_samples(15).empty());
+}
+
+TEST_F(sampleable_map_test, keeps_the_entries_which_are_left_as_samples)
+{
+    map_type map(10, true);
+    fill(map, COUNT - 100);
+
+    ASSERT_GT(100 + 1500, keys_in_memory());
+    ASSERT_EQ(100U, map.get_random_samples(1000).size());
+}
+
+TEST_F(sampleable_map_test, keeps_nothing_for_samples_that_nobody_takes)
+{
+    map_type map(10, false);
+    fill(map, COUNT);
+
+    // The map itself may free the last ones with a later removal
+    ASSERT_GT(100, keys_in_memory());
+}
+
+TEST(random_entries_test, serves_threads_which_add_and_pick)
+{
+    util::random_entries<int, int> entries;
+    std::vector<std::thread> workers;
+    std::atomic<int> wrong{ 0 };
+    for (int t = 0; t < 8; ++t) {
+        workers.emplace_back([&, t]() {
+            std::vector<std::shared_ptr<int>> kept(100);
+            for (int i = 0; i < 5000; ++i) {
+                // Lets go of an earlier value
+                auto& value = kept[i % kept.size()];
+                value = std::make_shared<int>(t);
+                entries.add(std::make_shared<int>(t), value);
+                for (const auto& entry : entries.pick(5)) {
+                    if (*entry.first != *entry.second) {
+                        ++wrong;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_EQ(0, wrong);
+    ASSERT_TRUE(entries.pick(5).empty());
+}
+
+TEST(random_entries_test, does_not_pick_what_is_gone)
+{
+    util::random_entries<int, int> entries;
+    auto key = std::make_shared<int>(1);
+    auto kept = std::make_shared<int>(2);
+    entries.add(key, kept);
+    for (int i = 0; i < 10000; ++i) {
+        entries.add(key, std::make_shared<int>(3));
+    }
+
+    // Not only when they are met: additions drop them, too
+    ASSERT_GT(16 * 64 + 1, key.use_count());
+    auto picked = entries.pick(15);
+    ASSERT_EQ(1U, picked.size());
+    ASSERT_EQ(kept, picked.front().second);
+
+    kept.reset();
+    picked.clear();
+    ASSERT_TRUE(entries.pick(15).empty());
+
+    entries.remove_gone();
+    ASSERT_EQ(1, key.use_count());
+}
+
 TEST(striped_counter_test, sums_what_every_thread_added)
 {
     util::striped_counter counter;
@@ -5441,6 +5779,261 @@ TEST_F(decoded_invocation_result_test,
     ASSERT_TRUE(result->set_exception(exception, true));
     ASSERT_EQ(1, calls);
     ASSERT_THROW(future.get(), std::runtime_error);
+}
+
+/**
+ * A result whose decoder fills a container of the caller.
+ */
+class caller_changer_test : public ::testing::Test
+{
+protected:
+    caller_changer_test()
+    {
+        auto fill = [this](protocol::ClientMessage&) {
+            filled_.push_back(7);
+            return filled_.size();
+        };
+        auto result = spi::impl::make_decoded_result<std::size_t>(
+          spi::impl::caller_changer<decltype(fill)>{ fill },
+          std::make_shared<util::lifetime_guard>());
+        result_ = result;
+        future_ = spi::impl::future_of(std::move(result));
+    }
+
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
+    boost::shared_ptr<spi::impl::invocation_result> result_;
+    boost::future<std::size_t> future_;
+    std::vector<int> filled_;
+};
+
+TEST_F(caller_changer_test, fills_the_container_before_the_future_is_ready)
+{
+    ASSERT_FALSE(result_->set_value(response_, false));
+    ASSERT_FALSE(future_.is_ready());
+    ASSERT_TRUE(filled_.empty());
+
+    ASSERT_TRUE(result_->set_value(response_, true));
+    ASSERT_TRUE(future_.is_ready());
+    ASSERT_EQ(1U, filled_.size());
+
+    ASSERT_EQ(1U, future_.get());
+    ASSERT_EQ(1U, filled_.size());
+}
+
+TEST_F(caller_changer_test, fills_the_container_for_a_thread_which_only_waits)
+{
+    std::atomic<bool> waiting{ false };
+    std::size_t size = 0;
+    std::thread waiter([&] {
+        waiting = true;
+        future_.wait();
+        size = filled_.size();
+    });
+    while (!waiting) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    EXPECT_FALSE(result_->set_value(response_, false));
+    EXPECT_TRUE(result_->set_value(response_, true));
+
+    waiter.join();
+    ASSERT_EQ(1U, size);
+}
+
+TEST_F(caller_changer_test, fills_the_container_although_the_future_is_dropped)
+{
+    future_ = boost::future<std::size_t>();
+
+    // The invocation keeps the result
+    ASSERT_TRUE(result_->is_needed_without_future());
+    ASSERT_FALSE(result_->set_value(response_, false));
+    ASSERT_TRUE(result_->set_value(response_, true));
+
+    ASSERT_EQ(1U, filled_.size());
+}
+
+TEST_F(caller_changer_test, does_not_leave_the_decoding_to_a_shared_reader)
+{
+    auto shared = future_.share();
+    std::atomic<bool> reading{ false };
+    std::size_t size = 0;
+    std::thread reader([&, shared] {
+        reading = true;
+        size = shared.get();
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    // Lets the reader fall asleep
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // Ready with an empty container, for a thread which only waits
+    EXPECT_FALSE(result_->set_value(response_, false));
+    EXPECT_FALSE(shared.is_ready());
+    EXPECT_TRUE(result_->set_value(response_, true));
+    EXPECT_TRUE(shared.is_ready());
+    EXPECT_EQ(1U, filled_.size());
+
+    reader.join();
+    ASSERT_EQ(1U, size);
+    ASSERT_EQ(1U, filled_.size());
+}
+
+#ifdef __linux__
+TEST_F(caller_changer_test, leaves_the_decoding_to_a_thread_in_get)
+{
+    std::atomic<bool> done{ false };
+    std::size_t size = 0;
+    std::thread reader([&] {
+        size = future_.get();
+        done = true;
+    });
+    // Refused until the reader sleeps
+    while (!result_->set_value(response_, false)) {
+        std::this_thread::yield();
+    }
+
+    reader.join();
+    ASSERT_TRUE(done);
+    ASSERT_EQ(1U, size);
+    ASSERT_EQ(1U, filled_.size());
+}
+#endif
+
+/**
+ * Fills a near cache which is a plain map.
+ */
+class near_cache_fill_test : public ::testing::Test
+{
+protected:
+    using data = serialization::pimpl::data;
+    using fill = map::impl::nearcache::near_cache_fill;
+
+    class plain_near_cache : public internal::nearcache::NearCache<data, data>
+    {
+    public:
+        void put(const std::shared_ptr<data>& key,
+                 const std::shared_ptr<data>& value) override
+        {
+            if (fail_) {
+                throw std::logic_error("refused");
+            }
+            entries_[key->to_byte_array()] = value;
+        }
+
+        bool invalidate(const std::shared_ptr<data>& key) override
+        {
+            return entries_.erase(key->to_byte_array()) > 0;
+        }
+
+        std::shared_ptr<monitor::near_cache_stats> get_near_cache_stats()
+          const override
+        {
+            return nullptr;
+        }
+
+        const std::string& get_name() const override { return name_; }
+
+        void clear() override { entries_.clear(); }
+
+        void destroy() override { entries_.clear(); }
+
+        bool fail_{ false };
+        std::map<std::vector<byte>, std::shared_ptr<data>> entries_;
+        std::string name_;
+    };
+
+    static data make_data(byte last)
+    {
+        return data(std::vector<byte>{ 0, 0, 0, 0, 0, 0, 0, 0, last });
+    }
+
+    void arrive(fill& read, byte last)
+    {
+        auto bytes = make_data(last).to_byte_array();
+        read.arrived(boost::span<const byte>(bytes));
+    }
+
+    std::shared_ptr<data> cached() const
+    {
+        auto found = plain_->entries_.find(key_.to_byte_array());
+        return found == plain_->entries_.end() ? nullptr : found->second;
+    }
+
+    std::shared_ptr<plain_near_cache> plain_ =
+      std::make_shared<plain_near_cache>();
+    // All keys share one mark
+    std::shared_ptr<fill::near_cache_type> near_cache_ =
+      std::make_shared<fill::near_cache_type>(plain_, 1);
+    data key_ = make_data(1);
+};
+
+TEST_F(near_cache_fill_test, keeps_the_value_when_it_arrives)
+{
+    fill read(near_cache_, key_, true);
+    ASSERT_EQ(nullptr, cached());
+
+    arrive(read, 2);
+
+    ASSERT_EQ(make_data(2), *cached());
+}
+
+TEST_F(near_cache_fill_test, drops_a_value_which_was_invalidated_on_its_way)
+{
+    fill read(near_cache_, key_, true);
+    near_cache_->invalidate(std::make_shared<data>(key_));
+
+    arrive(read, 2);
+    ASSERT_EQ(nullptr, cached());
+
+    // The mark is free again
+    fill next(near_cache_, key_, true);
+    arrive(next, 3);
+    ASSERT_EQ(make_data(3), *cached());
+}
+
+TEST_F(near_cache_fill_test, does_not_keep_the_value_of_a_second_read)
+{
+    fill first(near_cache_, key_, true);
+    fill second(near_cache_, key_, true);
+
+    arrive(second, 2);
+    ASSERT_EQ(nullptr, cached());
+
+    arrive(first, 3);
+    ASSERT_EQ(make_data(3), *cached());
+}
+
+TEST_F(near_cache_fill_test, keeps_that_there_is_no_value_if_asked)
+{
+    fill(near_cache_, key_, false).arrived(boost::none);
+    ASSERT_EQ(nullptr, cached());
+
+    fill(near_cache_, key_, true).arrived(boost::none);
+    ASSERT_EQ(fill::near_cache_type::NULL_OBJECT, cached());
+}
+
+TEST_F(near_cache_fill_test, frees_the_mark_when_a_read_fails)
+{
+    fill(near_cache_, key_, true).failed();
+
+    plain_->fail_ = true;
+    fill refused(near_cache_, key_, true);
+    ASSERT_THROW(arrive(refused, 2), std::logic_error);
+    plain_->fail_ = false;
+
+    // Neither a value nor an exception came, for instance at shutdown
+    {
+        fill first(near_cache_, key_, true);
+        fill moved(std::move(first));
+    }
+
+    fill next(near_cache_, key_, true);
+    arrive(next, 3);
+    ASSERT_EQ(make_data(3), *cached());
 }
 
 /**

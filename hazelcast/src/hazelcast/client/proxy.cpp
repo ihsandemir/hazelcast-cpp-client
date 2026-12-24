@@ -1327,22 +1327,17 @@ IQueueImpl::contains(const serialization::pimpl::data& element)
     return invoke_and_get_future<bool>(request, partition_id_);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IQueueImpl::drain_to_data(size_t max_elements)
+protocol::ClientMessage
+IQueueImpl::drain_to_request(size_t max_elements)
 {
-    auto request = protocol::codec::queue_draintomaxsize_encode(
-      get_name(), (int32_t)max_elements);
-
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::queue_draintomaxsize_encode(
+      get_name(), static_cast<int32_t>(max_elements));
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IQueueImpl::drain_to_data()
+protocol::ClientMessage
+IQueueImpl::drain_to_request()
 {
-    auto request = protocol::codec::queue_drainto_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::queue_drainto_encode(get_name());
 }
 
 protocol::ClientMessage
@@ -1692,14 +1687,6 @@ IMapImpl::put_request(const serialization::pimpl::data& key,
       get_name(), key, value, util::get_current_thread_id(), ttl.count());
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::get_data(const serialization::pimpl::data& key)
-{
-    auto request = get_request(key);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
-}
-
 protocol::ClientMessage
 IMapImpl::remove_request(const serialization::pimpl::data& key)
 {
@@ -1722,14 +1709,6 @@ IMapImpl::replace_request(const serialization::pimpl::data& key,
 {
     return protocol::codec::map_replace_encode(
       get_name(), key, value, util::get_current_thread_id());
-}
-
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::remove_data(const serialization::pimpl::data& key)
-{
-    auto request = remove_request(key);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
 }
 
 boost::future<bool>
@@ -1792,16 +1771,6 @@ IMapImpl::try_put(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request, key);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::put_data(const serialization::pimpl::data& key,
-                   const serialization::pimpl::data& value,
-                   std::chrono::milliseconds ttl)
-{
-    auto request = put_request(key, value, ttl);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
-}
-
 boost::future<void>
 IMapImpl::put_transient(const serialization::pimpl::data& key,
                         const serialization::pimpl::data& value,
@@ -1816,16 +1785,6 @@ IMapImpl::put_transient(const serialization::pimpl::data& key,
     return invoke_and_get_future<void>(request, key);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::put_if_absent_data(const serialization::pimpl::data& key,
-                             const serialization::pimpl::data& value,
-                             std::chrono::milliseconds ttl)
-{
-    auto request = put_if_absent_request(key, value, ttl);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
-}
-
 boost::future<bool>
 IMapImpl::replace(const serialization::pimpl::data& key,
                   const serialization::pimpl::data& old_value,
@@ -1835,15 +1794,6 @@ IMapImpl::replace(const serialization::pimpl::data& key,
       get_name(), key, old_value, new_value, util::get_current_thread_id());
 
     return invoke_and_get_future<bool>(request, key);
-}
-
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::replace_data(const serialization::pimpl::data& key,
-                       const serialization::pimpl::data& value)
-{
-    auto request = replace_request(key, value);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
 }
 
 boost::future<void>
@@ -2036,18 +1986,12 @@ IMapImpl::key_set_request(const serialization::pimpl::data& predicate)
     return request;
 }
 
-boost::future<
-  std::pair<std::vector<serialization::pimpl::data>, query::anchor_data_list>>
-IMapImpl::key_set_for_paging_predicate_data(
+protocol::ClientMessage
+IMapImpl::key_set_request(
   protocol::codec::holder::paging_predicate_holder const& predicate)
 {
-    auto request = protocol::codec::map_keysetwithpagingpredicate_encode(
-      get_name(), predicate);
-    return invoke(request).then(
-      boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-          return get_paging_predicate_response<
-            std::vector<serialization::pimpl::data>>(std::move(f));
-      });
+    return protocol::codec::map_keysetwithpagingpredicate_encode(get_name(),
+                                                                 predicate);
 }
 
 protocol::ClientMessage
@@ -2065,16 +2009,12 @@ IMapImpl::entry_set_request(const serialization::pimpl::data& predicate)
     return request;
 }
 
-boost::future<std::pair<EntryVector, query::anchor_data_list>>
-IMapImpl::entry_set_for_paging_predicate_data(
+protocol::ClientMessage
+IMapImpl::entry_set_request(
   protocol::codec::holder::paging_predicate_holder const& predicate)
 {
-    auto request = protocol::codec::map_entrieswithpagingpredicate_encode(
-      get_name(), predicate);
-    return invoke(request).then(
-      boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-          return get_paging_predicate_response<EntryVector>(std::move(f));
-      });
+    return protocol::codec::map_entrieswithpagingpredicate_encode(get_name(),
+                                                                  predicate);
 }
 
 protocol::ClientMessage
@@ -2092,18 +2032,12 @@ IMapImpl::values_request(const serialization::pimpl::data& predicate)
     return request;
 }
 
-boost::future<
-  std::pair<std::vector<serialization::pimpl::data>, query::anchor_data_list>>
-IMapImpl::values_for_paging_predicate_data(
+protocol::ClientMessage
+IMapImpl::values_request(
   protocol::codec::holder::paging_predicate_holder const& predicate)
 {
-    auto request = protocol::codec::map_valueswithpagingpredicate_encode(
-      get_name(), predicate);
-    return invoke(request).then(
-      boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-          return get_paging_predicate_response<
-            std::vector<serialization::pimpl::data>>(std::move(f));
-      });
+    return protocol::codec::map_valueswithpagingpredicate_encode(get_name(),
+                                                                 predicate);
 }
 
 boost::future<protocol::ClientMessage>
@@ -2125,14 +2059,6 @@ IMapImpl::is_empty()
 {
     auto request = protocol::codec::map_isempty_encode(get_name());
     return invoke_and_get_future<bool>(request);
-}
-
-boost::future<protocol::ClientMessage>
-IMapImpl::put_all_data(int partition_id, const EntryVector& entries)
-{
-    auto request =
-      protocol::codec::map_putall_encode(get_name(), entries, true);
-    return invoke_on_partition(request, partition_id);
 }
 
 void
@@ -2159,15 +2085,6 @@ IMapImpl::execute_on_key_request(const serialization::pimpl::data& key,
 {
     return protocol::codec::map_executeonkey_encode(
       get_name(), processor, key, util::get_current_thread_id());
-}
-
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::execute_on_key_data(const serialization::pimpl::data& key,
-                              const serialization::pimpl::data& processor)
-{
-    auto request = execute_on_key_request(key, processor);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, get_partition_id(key));
 }
 
 protocol::ClientMessage
