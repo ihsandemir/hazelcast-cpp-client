@@ -4804,21 +4804,26 @@ TEST(concurrency_detection_test, is_detected_within_the_window)
 TEST(concurrency_detection_test, is_not_detected_after_the_window)
 {
     hazelcast::util::concurrency_detection detection(
-      std::chrono::milliseconds(1));
-    detection.on_detected();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    ASSERT_FALSE(detection.is_detected());
+      std::chrono::nanoseconds(200));
+    const auto start = hazelcast::util::concurrency_detection::now();
+    detection.on_detected(start);
+    ASSERT_TRUE(detection.is_detected(start + 199));
+    ASSERT_FALSE(detection.is_detected(start + 200));
 }
 
 TEST(concurrency_detection_test, a_new_detection_extends_the_window)
 {
     hazelcast::util::concurrency_detection detection(
-      std::chrono::milliseconds(200));
-    detection.on_detected();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    detection.on_detected();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    ASSERT_TRUE(detection.is_detected());
+      std::chrono::nanoseconds(200));
+    const auto start = hazelcast::util::concurrency_detection::now();
+    detection.on_detected(start);
+    // In the first half of the window it does not
+    detection.on_detected(start + 90);
+    ASSERT_FALSE(detection.is_detected(start + 200));
+
+    detection.on_detected(start + 150);
+    ASSERT_TRUE(detection.is_detected(start + 349));
+    ASSERT_FALSE(detection.is_detected(start + 350));
 }
 
 TEST(HashUtilTest, hash_to_index_is_the_absolute_hash_modulo_the_length)
