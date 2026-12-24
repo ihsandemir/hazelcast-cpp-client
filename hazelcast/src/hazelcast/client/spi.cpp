@@ -915,6 +915,34 @@ ClientInvocationServiceImpl::start()
 {
     start_response_handler();
 
+    // Continuations of the application that wait for each other block all
+    // threads without a sign
+    auto check = std::make_shared<util::hz_thread_pool::busy_check>(
+      std::chrono::seconds(5), std::chrono::minutes(1));
+    busy_check_timer_ =
+      client_.get_client_execution_service().schedule_with_repetition(
+        [this, check]() {
+            auto state = client_.get_client_execution_service()
+                           .get_user_executor()
+                           .get_frequent_work_state();
+            if (check->is_due(state, std::chrono::steady_clock::now())) {
+                HZ_LOG(
+                  logger_,
+                  warning,
+                  boost::str(
+                    boost::format(
+                      "All threads of the user executor have been busy for "
+                      "seconds, and %1% result(s) or continuation(s) wait for "
+                      "one. Do continuations wait for something that needs "
+                      "another thread of it? Attach them with "
+                      "boost::launch::async, or raise the number of threads "
+                      "with client_config::set_executor_pool_size().") %
+                    state.waiting));
+            }
+        },
+        std::chrono::seconds(1),
+        std::chrono::seconds(1));
+
     if (backup_acks_enabled_) {
         std::chrono::milliseconds clean_resources_millis =
           client_.get_client_properties().get_positive_millis_or_default(
@@ -944,6 +972,10 @@ void
 ClientInvocationServiceImpl::shutdown()
 {
     is_shutdown_.store(true);
+    if (busy_check_timer_) {
+        // The internal executor would wait for the next check when it ends
+        client_.get_client_execution_service().cancel(busy_check_timer_);
+    }
     if (response_handler_) {
         response_handler_->shutdown();
     }

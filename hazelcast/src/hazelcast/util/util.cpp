@@ -1643,6 +1643,42 @@ hz_thread_pool::wake_one_if_needed(std::unique_lock<std::mutex>& lock)
     }
 }
 
+hz_thread_pool::frequent_work_state
+hz_thread_pool::get_frequent_work_state()
+{
+    std::lock_guard<std::mutex> lock(frequent_mutex_);
+    return { frequent_.size(), started_ };
+}
+
+hz_thread_pool::busy_check::busy_check(clock::duration limit,
+                                       clock::duration pause)
+  : limit_(limit)
+  , pause_(pause)
+{
+}
+
+bool
+hz_thread_pool::busy_check::is_due(const frequent_work_state& state,
+                                   clock::time_point now)
+{
+    if (state.waiting == 0) {
+        is_waiting_ = false;
+        return false;
+    }
+    if (!is_waiting_ || state.started != started_) {
+        is_waiting_ = true;
+        started_ = state.started;
+        since_ = now;
+        return false;
+    }
+    if (now - since_ < limit_ || (was_reported_ && now - reported_ < pause_)) {
+        return false;
+    }
+    was_reported_ = true;
+    reported_ = now;
+    return true;
+}
+
 void
 hz_thread_pool::run_frequent()
 {
@@ -1656,6 +1692,7 @@ hz_thread_pool::run_frequent()
         {
             auto next = std::move(frequent_.front());
             frequent_.pop_front();
+            ++started_;
             // This work may block, so another thread takes what is left
             wake_one_if_needed(lock);
             next();

@@ -3195,6 +3195,58 @@ TEST(HzThreadPoolTest, delayed_work_runs_beside_a_stream_of_frequent_work)
     ASSERT_TRUE(ran_beside);
 }
 
+TEST(HzThreadPoolTest, tells_that_all_threads_are_busy_while_work_waits)
+{
+    boost::latch go(1);
+    boost::latch busy(2);
+    util::hz_thread_pool pool(2);
+    ASSERT_EQ(0U, pool.get_frequent_work_state().waiting);
+    for (int i = 0; i < 2; ++i) {
+        pool.submit_frequent([&]() {
+            busy.count_down();
+            go.wait();
+        });
+    }
+    busy.wait();
+    for (int i = 0; i < 3; ++i) {
+        pool.submit_frequent([]() {});
+    }
+
+    auto state = pool.get_frequent_work_state();
+    EXPECT_EQ(3U, state.waiting);
+    EXPECT_EQ(state.started, pool.get_frequent_work_state().started);
+
+    go.count_down();
+    pool.close();
+    ASSERT_EQ(0U, pool.get_frequent_work_state().waiting);
+    ASSERT_LT(state.started, pool.get_frequent_work_state().started);
+}
+
+TEST(HzThreadPoolTest, reports_busy_threads_after_a_while_and_not_too_often)
+{
+    using std::chrono::seconds;
+    util::hz_thread_pool::busy_check check(seconds(5), seconds(60));
+    // Any time will do
+    const util::hz_thread_pool::busy_check::clock::time_point start;
+    auto is_due = [&](std::size_t waiting, uint64_t started, int second) {
+        return check.is_due({ waiting, started }, start + seconds(second));
+    };
+
+    EXPECT_FALSE(is_due(1, 7, 0));
+    EXPECT_FALSE(is_due(1, 7, 4));
+    // A thread got to the work, so it starts again
+    EXPECT_FALSE(is_due(1, 8, 6));
+    EXPECT_FALSE(is_due(2, 8, 10));
+    EXPECT_TRUE(is_due(2, 8, 11));
+    EXPECT_FALSE(is_due(2, 8, 12));
+    EXPECT_FALSE(is_due(2, 8, 70));
+    EXPECT_TRUE(is_due(2, 8, 71));
+    // Nothing waits any more, and then again
+    EXPECT_FALSE(is_due(0, 8, 140));
+    EXPECT_FALSE(is_due(1, 8, 141));
+    EXPECT_TRUE(is_due(1, 8, 146));
+}
+
 TEST(HzThreadPoolTest, submit_frequent_on_a_closed_pool_runs_the_work)
 {
     util::hz_thread_pool pool(1);
