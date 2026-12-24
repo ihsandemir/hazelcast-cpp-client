@@ -39,6 +39,7 @@
 #include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
 #include <hazelcast/client/connection/Connection.h>
 #include <hazelcast/client/connection/AddressProvider.h>
+#include <hazelcast/client/connection/write_group.h>
 #include <hazelcast/client/spi/impl/discovery/remote_address_provider.h>
 #include <hazelcast/client/entry_event.h>
 #include <hazelcast/client/exception/protocol_exceptions.h>
@@ -1557,6 +1558,98 @@ TEST_F(ClientMapNearCacheTest, testManyRequestsOfOneCallWithFewAtATime)
     ASSERT_NO_THROW(map->put_all(entries).get());
     ASSERT_EQ(entries, (map->get_all<int, int>(keys).get()));
     client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testRequestsOfGroupKeepTheirOrder)
+{
+    auto client = new_client(get_config()).get();
+    auto map = client.get_map(get_test_name()).get();
+    std::vector<boost::future<void>> written;
+    {
+        connection::write_group group;
+        for (int i = 0; i < 100; ++i) {
+            written.push_back(map->set(1, i));
+        }
+        // They wait for the end of the group
+        ASSERT_NE(boost::future_status::ready,
+                  written.front().wait_for(boost::chrono::milliseconds(100)));
+    }
+    for (auto& each : written) {
+        each.get();
+    }
+
+    ASSERT_EQ(boost::make_optional(99), (map->get<int, int>(1).get()));
+    client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testRequestsOfGroupAreWrittenAfterException)
+{
+    auto client = new_client(get_config()).get();
+    auto map = client.get_map(get_test_name()).get();
+    boost::future<void> written;
+    try {
+        connection::write_group group;
+        written = map->set(1, 7);
+        throw std::runtime_error("while the group is open");
+    } catch (std::runtime_error&) {
+        // expected
+    }
+
+    ASSERT_EQ(boost::future_status::ready,
+              written.wait_for(boost::chrono::seconds(30)));
+    written.get();
+    // The next requests are not kept
+    ASSERT_EQ(nullptr, connection::write_group::of_this_thread());
+    ASSERT_EQ(boost::make_optional(7), (map->get<int, int>(1).get()));
+    client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testEveryCallEndsWhenBusyClientShutsDown)
+{
+    for (int round = 0; round < 5; ++round) {
+        auto client = new_client(get_config()).get();
+        auto map = client.get_map(get_test_name()).get();
+        std::atomic<int> sent{ 0 };
+        std::atomic<int> not_ended{ 0 };
+        std::vector<std::thread> callers;
+        for (int t = 0; t < 8; ++t) {
+            callers.emplace_back([&, t]() {
+                std::vector<boost::future<void>> calls;
+                try {
+                    while (true) {
+                        for (int i = 0; i < 64; ++i) {
+                            calls.push_back(map->set(t, i));
+                            ++sent;
+                        }
+                        for (auto& call : calls) {
+                            if (call.wait_for(boost::chrono::seconds(30)) !=
+                                boost::future_status::ready) {
+                                ++not_ended;
+                                return;
+                            }
+                            call.get();
+                        }
+                        calls.clear();
+                    }
+                } catch (std::exception&) {
+                    // The client is shut down
+                }
+                for (auto& call : calls) {
+                    if (call.valid() && call.wait_for(boost::chrono::seconds(
+                                          30)) != boost::future_status::ready) {
+                        ++not_ended;
+                    }
+                }
+            });
+        }
+        // The writers are in the middle of their writes and pauses
+        ASSERT_TRUE_EVENTUALLY(sent > 20000);
+        client.shutdown().get();
+        for (auto& caller : callers) {
+            caller.join();
+        }
+        ASSERT_EQ(0, not_ended);
+    }
 }
 
 TEST_F(ClientMapNearCacheTest, testRecordsExpireAgainAndAgain)

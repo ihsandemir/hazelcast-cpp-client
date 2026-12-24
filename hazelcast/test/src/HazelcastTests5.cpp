@@ -4775,6 +4775,80 @@ TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
     ASSERT_EQ(threads * entries_per_thread, taken);
 }
 
+/**
+ * Reports pauses at a clock of its own.
+ */
+class pause_meter_test : public ::testing::Test
+{
+protected:
+    using meter = internal::socket::pause_meter;
+    using us = std::chrono::microseconds;
+
+    /// @return how many of the pauses were allowed, one after the other
+    int pause(int count, us length)
+    {
+        int allowed = 0;
+        for (int i = 0; i < count; ++i) {
+            if (meter_.allows_pause(now_)) {
+                meter_.paused(now_, now_ + length);
+                ++allowed;
+            }
+            now_ += length;
+        }
+        return allowed;
+    }
+
+    meter meter_;
+    meter::clock::time_point now_ = meter::clock::now();
+};
+
+TEST_F(pause_meter_test, goes_on_while_the_pauses_are_short)
+{
+    ASSERT_EQ(1000, pause(1000, us(12)));
+    ASSERT_EQ(1000, pause(1000, us(25)));
+}
+
+TEST_F(pause_meter_test, forgives_a_pause_that_is_long_once)
+{
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_EQ(1, pause(1, std::chrono::milliseconds(5)));
+        ASSERT_EQ(50, pause(50, us(12)));
+    }
+}
+
+TEST_F(pause_meter_test, stops_soon_when_the_timers_of_the_machine_are_late)
+{
+    auto allowed = pause(100, us(70));
+    ASSERT_LT(0, allowed);
+    ASSERT_GT(20, allowed);
+    ASSERT_FALSE(meter_.allows_pause(now_));
+
+    // It tries again more and more rarely: these are ten minutes
+    allowed = 0;
+    for (int second = 0; second < 600; ++second) {
+        now_ += std::chrono::seconds(1);
+        allowed += pause(100, us(70));
+    }
+    ASSERT_LT(20, allowed);
+    ASSERT_GT(400, allowed);
+}
+
+TEST_F(pause_meter_test, starts_again_when_the_timers_are_good)
+{
+    pause(100, us(200));
+    ASSERT_FALSE(meter_.allows_pause(now_));
+
+    now_ += std::chrono::seconds(2);
+    ASSERT_EQ(1000, pause(1000, us(12)));
+
+    // After a long good time a bad moment stops it for a second only
+    now_ += std::chrono::minutes(2);
+    pause(100, us(200));
+    ASSERT_FALSE(meter_.allows_pause(now_));
+    now_ += std::chrono::seconds(1);
+    ASSERT_TRUE(meter_.allows_pause(now_));
+}
+
 TEST(call_pattern_test, tells_calls_in_flight_from_awaited_ones)
 {
     using spi::impl::call_pattern;
@@ -6912,6 +6986,54 @@ TEST_F(arrival_observer_test, is_told_about_a_response_that_nobody_reads)
     ASSERT_EQ(0, decoded_);
 }
 
+#if defined(BOOST_ASIO_HAS_TIMERFD)
+TEST(write_pause_test, goes_on_after_each_pause)
+{
+    boost::asio::io_context io;
+    boost::asio::io_context::strand strand(io);
+    internal::socket::write_pause pause(io);
+
+    for (int i = 0; i < 3; ++i) {
+        bool went_on = false;
+        bool on_strand = false;
+        auto start = std::chrono::steady_clock::now();
+        ASSERT_TRUE(pause.start(strand, [&]() {
+            went_on = true;
+            on_strand = strand.running_in_this_thread();
+        }));
+        ASSERT_FALSE(went_on);
+
+        io.restart();
+        io.run();
+
+        ASSERT_TRUE(went_on);
+        ASSERT_TRUE(on_strand);
+        ASSERT_LE(internal::socket::pause_meter::PAUSE.count(),
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count());
+    }
+}
+
+TEST(write_pause_test, frees_what_it_holds_if_the_client_ends_during_a_pause)
+{
+    auto connection = std::make_shared<int>(0);
+    std::weak_ptr<int> held = connection;
+    bool went_on = false;
+    {
+        boost::asio::io_context io;
+        boost::asio::io_context::strand strand(io);
+        internal::socket::write_pause pause(io);
+        ASSERT_TRUE(
+          pause.start(strand, [connection, &went_on]() { went_on = true; }));
+        connection.reset();
+        ASSERT_FALSE(held.expired());
+    }
+    ASSERT_TRUE(held.expired());
+    ASSERT_FALSE(went_on);
+}
+#endif
+
 /**
  * Completes a handled result the way the client does, without a member.
  */
@@ -6977,6 +7099,22 @@ TEST_F(handled_invocation_result_test, handles_the_response_without_a_future)
     ASSERT_TRUE(result->set_value(response_, false));
 
     ASSERT_EQ(1, responses_);
+}
+
+TEST_F(handled_invocation_result_test, keeps_its_owner_as_long_as_the_future)
+{
+    auto invocation = std::make_shared<int>(0);
+    std::weak_ptr<int> owner = invocation;
+    auto result = make_result();
+
+    // What the invocation does with the outcome
+    result->set_owner(std::move(invocation));
+    ASSERT_TRUE(result->set_value(response_, false));
+    result.reset();
+
+    ASSERT_FALSE(owner.expired());
+    future_ = boost::future<int>();
+    ASSERT_TRUE(owner.expired());
 }
 
 TEST_F(handled_invocation_result_test,

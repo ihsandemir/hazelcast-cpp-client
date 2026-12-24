@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <unordered_set>
 
@@ -1904,6 +1906,28 @@ wait_strategy::sleep()
 
 namespace internal {
 namespace socket {
+constexpr std::chrono::microseconds pause_meter::PAUSE;
+constexpr std::chrono::microseconds pause_meter::LONGEST_AVERAGE;
+constexpr int pause_meter::WEIGHT;
+
+void
+pause_meter::paused(clock::time_point start, clock::time_point end)
+{
+    // One pause during which the thread lost its processor says little
+    auto took = (std::min)(end - start, clock::duration(4 * LONGEST_AVERAGE));
+    average_ += (took - average_) / WEIGHT;
+    if (average_ > LONGEST_AVERAGE) {
+        // Tries again now and then: the machine may only have been busy
+        if (end - resume_at_ > std::chrono::minutes(1)) {
+            next_stop_ = std::chrono::seconds(1);
+        }
+        resume_at_ = end + next_stop_;
+        next_stop_ =
+          (std::min)(2 * next_stop_, clock::duration(std::chrono::minutes(1)));
+        average_ = PAUSE;
+    }
+}
+
 SocketFactory::SocketFactory(spi::ClientContext& client_context)
   : client_context_(client_context)
 {

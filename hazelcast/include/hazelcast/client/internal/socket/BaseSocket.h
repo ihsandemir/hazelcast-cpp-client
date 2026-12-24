@@ -33,6 +33,7 @@
 #include "hazelcast/client/connection/Connection.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
 #include "hazelcast/client/internal/socket/outbound_entry.h"
+#include "hazelcast/client/internal/socket/write_pause.h"
 #include "hazelcast/client/socket_interceptor.h"
 
 namespace hazelcast {
@@ -57,6 +58,7 @@ public:
       , io_(io)
       , socket_strand_(io)
       , write_strand_(output_io)
+      , pause_(output_io)
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
       , socket_(io)
@@ -80,6 +82,7 @@ public:
       , io_(io)
       , socket_strand_(io)
       , write_strand_(io)
+      , pause_(io)
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
       , socket_(io, context)
@@ -437,9 +440,12 @@ protected:
         connection->last_write_time(std::chrono::steady_clock::now());
         if (!stop_writing()) {
             // Posted, so that other sockets of the thread get their turn
-            boost::asio::post(write_strand(), [this, connection]() {
+            auto go_on = [this, connection]() {
                 flush_write_queue(connection);
-            });
+            };
+            if (!pause_.start(write_strand(), go_on)) {
+                boost::asio::post(write_strand(), go_on);
+            }
         }
     }
 
@@ -473,6 +479,7 @@ protected:
     boost::asio::io_context& io_;
     boost::asio::io_context::strand socket_strand_;
     boost::asio::io_context::strand write_strand_;
+    write_pause pause_;
     std::chrono::milliseconds connect_timeout_;
     boost::asio::ip::tcp::resolver& resolver_;
     T socket_;
