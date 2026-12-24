@@ -99,6 +99,29 @@ public:
     boost::future<protocol::ClientMessage> clear_data();
 
 protected:
+    /// @return the near cache of this map, null if there is none
+    virtual std::shared_ptr<near_cache_write::near_cache_type> get_near_cache()
+      const
+    {
+        return nullptr;
+    }
+
+    /// invoke_and_get_future for a request which changes the entry of the key
+    template<typename T>
+    boost::future<T> invoke_write_and_get_future(
+      protocol::ClientMessage& request,
+      const serialization::pimpl::data& key)
+    {
+        auto result = make_result<T>();
+        invoke(request, near_cache_write(get_near_cache(), key), key, result);
+        return spi::impl::future_of(std::move(result));
+    }
+
+    /// Invokes a request which may change any entry. The future may go to the
+    /// application: its then() uses the user executor.
+    boost::future<protocol::ClientMessage> invoke_and_clear_near_cache(
+      protocol::ClientMessage& request);
+
     IMapImpl(const std::string& instance_name, spi::ClientContext* context);
 
     boost::future<bool> contains_key(const serialization::pimpl::data& key);

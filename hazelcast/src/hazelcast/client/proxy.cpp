@@ -1711,13 +1711,42 @@ IMapImpl::replace_request(const serialization::pimpl::data& key,
       get_name(), key, value, util::get_current_thread_id());
 }
 
+boost::future<protocol::ClientMessage>
+IMapImpl::invoke_and_clear_near_cache(protocol::ClientMessage& request)
+{
+    auto near_cache = get_near_cache();
+    if (!near_cache) {
+        return invoke(request);
+    }
+    boost::future<protocol::ClientMessage> call;
+    try {
+        call = invoke(request);
+    } catch (...) {
+        near_cache->clear();
+        throw;
+    }
+    near_cache->clear();
+    // As in near_cache_write. Not on the thread which receives the response,
+    // since a clear frees all entries.
+    auto clear_again = [near_cache](boost::future<protocol::ClientMessage> f) {
+        near_cache->clear();
+        return f.get();
+    };
+    auto& executor =
+      get_context().get_client_execution_service().get_user_executor();
+    if (executor.closed()) {
+        return call.then(boost::launch::sync, std::move(clear_again));
+    }
+    return call.then(executor, std::move(clear_again));
+}
+
 boost::future<bool>
 IMapImpl::remove(const serialization::pimpl::data& key,
                  const serialization::pimpl::data& value)
 {
     auto request = protocol::codec::map_removeifsame_encode(
       get_name(), key, value, util::get_current_thread_id());
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
 boost::future<protocol::ClientMessage>
@@ -1725,7 +1754,7 @@ IMapImpl::remove_all(const serialization::pimpl::data& predicate_data)
 {
     auto request =
       protocol::codec::map_removeall_encode(get_name(), predicate_data);
-    return invoke(request);
+    return invoke_and_clear_near_cache(request);
 }
 
 boost::future<void>
@@ -1733,7 +1762,7 @@ IMapImpl::delete_entry(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_delete_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_and_get_future<void>(request, key);
+    return invoke_write_and_get_future<void>(request, key);
 }
 
 boost::future<protocol::ClientMessage>
@@ -1753,7 +1782,7 @@ IMapImpl::try_remove(const serialization::pimpl::data& key,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count());
 
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
 boost::future<bool>
@@ -1768,7 +1797,7 @@ IMapImpl::try_put(const serialization::pimpl::data& key,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count());
 
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
 boost::future<void>
@@ -1782,7 +1811,7 @@ IMapImpl::put_transient(const serialization::pimpl::data& key,
       value,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
-    return invoke_and_get_future<void>(request, key);
+    return invoke_write_and_get_future<void>(request, key);
 }
 
 boost::future<bool>
@@ -1793,7 +1822,7 @@ IMapImpl::replace(const serialization::pimpl::data& key,
     auto request = protocol::codec::map_replaceifsame_encode(
       get_name(), key, old_value, new_value, util::get_current_thread_id());
 
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
 boost::future<void>
@@ -1807,7 +1836,7 @@ IMapImpl::set(const serialization::pimpl::data& key,
       value,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
-    return invoke_and_get_future<void>(request, key);
+    return invoke_write_and_get_future<void>(request, key);
 }
 
 boost::future<void>
@@ -1943,14 +1972,14 @@ IMapImpl::evict(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_evict_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
 boost::future<protocol::ClientMessage>
 IMapImpl::evict_all()
 {
     auto request = protocol::codec::map_evictall_encode(get_name());
-    return invoke(request);
+    return invoke_and_clear_near_cache(request);
 }
 
 boost::future<EntryVector>
@@ -2076,7 +2105,7 @@ boost::future<protocol::ClientMessage>
 IMapImpl::clear_data()
 {
     auto request = protocol::codec::map_clear_encode(get_name());
-    return invoke(request);
+    return invoke_and_clear_near_cache(request);
 }
 
 protocol::ClientMessage

@@ -86,6 +86,12 @@ public:
         if (!key_) {
             return;
         }
+        // From here to the end of unmark an invalidation may miss the value.
+        // The near cache does not return it then, see KeyStateMarker.
+        if (!near_cache_->get_key_state_marker()->try_fill(*key_)) {
+            unmark();
+            return;
+        }
         try {
             if (value) {
                 near_cache_->put(

@@ -38,9 +38,12 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
+#include <hazelcast/client/internal/nearcache/impl/DefaultNearCache.h>
+#include <hazelcast/client/internal/nearcache/impl/KeyStateMarkerImpl.h>
 #include <hazelcast/client/internal/nearcache/impl/NearCacheRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheDataRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
+#include <hazelcast/client/map/impl/nearcache/InvalidationAwareWrapper.h>
 #include <hazelcast/client/lifecycle_listener.h>
 #include <hazelcast/client/pipelining.h>
 #include <hazelcast/client/serialization_config.h>
@@ -2940,6 +2943,67 @@ TEST_P(
   evictionTriggeredAndHandledSuccessfullyWithEntryCountMaxSizePolicyAndRandomEvictionPolicy)
 {
     do_eviction_with_entry_count_max_size_policy(GetParam(), config::RANDOM);
+}
+
+TEST_P(NearCacheRecordStoreTest, valueOfReadOvertakenByInvalidationIsNotSeen)
+{
+    using data = serialization::pimpl::data;
+    logger lg{ "", "", logger::level::off, nullptr };
+    auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
+    auto cache = std::make_shared<hazelcast::client::internal::nearcache::impl::
+                                    DefaultNearCache<data, data, data>>(
+      DEFAULT_NEAR_CACHE_NAME, config, nullptr, *ss_, lg);
+    cache->initialize();
+    hazelcast::client::map::impl::nearcache::InvalidationAwareWrapper<data,
+                                                                      data>
+      near_cache(cache, 1);
+    auto* marker = near_cache.get_key_state_marker();
+    auto key = get_shared_key(1);
+
+    // The invalidation comes when the value has arrived, before it is put
+    ASSERT_TRUE(marker->try_mark(*key));
+    ASSERT_TRUE(marker->try_fill(*key));
+    near_cache.invalidate(key);
+    near_cache.put(key, get_shared_value(1));
+    ASSERT_FALSE(near_cache.get(key));
+    ASSERT_EQ(1, near_cache.get_near_cache_stats()->get_misses());
+
+    // What the read does then
+    ASSERT_FALSE(marker->try_unmark(*key));
+    near_cache.invalidate(key);
+    marker->force_unmark(*key);
+    ASSERT_FALSE(near_cache.get(key));
+
+    near_cache.put(key, get_shared_value(2));
+    ASSERT_TRUE(near_cache.get(key));
+}
+
+TEST_P(NearCacheRecordStoreTest, valueInvalidatedBeforeItArrivesIsNotPut)
+{
+    using data = serialization::pimpl::data;
+    logger lg{ "", "", logger::level::off, nullptr };
+    auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
+    auto cache = std::make_shared<hazelcast::client::internal::nearcache::impl::
+                                    DefaultNearCache<data, data, data>>(
+      DEFAULT_NEAR_CACHE_NAME, config, nullptr, *ss_, lg);
+    cache->initialize();
+    using fill = hazelcast::client::map::impl::nearcache::near_cache_fill;
+    auto near_cache = std::make_shared<fill::near_cache_type>(cache, 1);
+    auto key = get_shared_key(1);
+    auto other_key = get_shared_key(2);
+    near_cache->put(other_key, get_shared_value(2));
+
+    fill read(near_cache, *key, true);
+    near_cache->invalidate(key);
+    ASSERT_FALSE(near_cache->get_key_state_marker()->try_fill(*key));
+    // The keys have the same mark, but only one has an old value on its way
+    ASSERT_TRUE(near_cache->get(other_key));
+
+    auto old_value = get_shared_value(1)->to_byte_array();
+    read.arrived(boost::span<const byte>(old_value));
+    ASSERT_FALSE(near_cache->get(key));
+    ASSERT_EQ(1, near_cache->size());
+    ASSERT_TRUE(near_cache->get_key_state_marker()->try_mark(*key));
 }
 
 INSTANTIATE_TEST_SUITE_P(BasicStoreTest,

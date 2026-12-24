@@ -45,6 +45,7 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
+#include <hazelcast/client/internal/nearcache/impl/DefaultNearCache.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheDataRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
 #include <hazelcast/client/internal/socket/SSLSocket.h>
@@ -989,23 +990,21 @@ protected:
 
         f();
 
-        // if near cache is enabled
-        if (nearCacheStatsImpl) {
-            ASSERT_TRUE_EVENTUALLY(
-              initialInvalidationRequests <
-              nearCacheStatsImpl->get_invalidation_requests());
-            // When ttl expires at server, the server sends another
-            // invalidation.
-            ASSERT_EQ_EVENTUALLY(
-              initialInvalidationRequests + 2,
-              nearCacheStatsImpl->get_invalidation_requests());
-        } else {
+        // if near cache is disabled
+        if (!nearCacheStatsImpl) {
             // trigger eviction
             ASSERT_TRUE_EVENTUALLY(
               (!map->get<std::string, std::string>("key1").get().has_value()));
         }
 
         ASSERT_OPEN_EVENTUALLY(expiry);
+        if (nearCacheStatsImpl) {
+            // Two from the client, one from the server for the write and one
+            // for the expiry
+            ASSERT_EQ_EVENTUALLY(
+              initialInvalidationRequests + 4,
+              nearCacheStatsImpl->get_invalidation_requests());
+        }
         ASSERT_TRUE(map->remove_entry_listener(id).get());
     }
 
@@ -3623,6 +3622,71 @@ TEST_P(ClientMapTest, testSubmitToKey)
       employees_->submit_to_key<int, int, EntryMultiplier>(4, processor).get();
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(4 * processor.get_multiplier(), result.value());
+}
+
+TEST_P(ClientMapTest, testEntryProcessorsInvalidateNearCache)
+{
+    auto stats = employees_->get_local_map_stats().get_near_cache_stats();
+    if (!stats) {
+        return;
+    }
+    employees_->put(4, employee("mehmet", 21)).get();
+    EntryMultiplier processor(4);
+    // The invalidation of the put above can arrive late
+    auto cached = [&]() {
+        employees_->get<int, employee>(4).get();
+        return stats->get_owned_entry_count() == 1;
+    };
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->submit_to_key<int, int>(4, processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->execute_on_keys<int, int>({ 4 }, processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->execute_on_entries<int, int>(processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_
+      ->execute_on_entries<int, int>(
+        processor,
+        query::equal_predicate(
+          client_, query::query_constants::KEY_ATTRIBUTE_NAME, 4))
+      .get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+}
+
+TEST_P(ClientMapTest, testReadDuringEntryProcessorKeepsNoOldValue)
+{
+    auto stats = employees_->get_local_map_stats().get_near_cache_stats();
+    if (!stats) {
+        return;
+    }
+    auto other_client = new_client(get_config()).get();
+    auto other_map = other_client.get_map(employees_->get_name()).get();
+    EntryMultiplier processor(4);
+    employees_->put(4, employee("mehmet", 21)).get();
+    // The invalidation of the put above can arrive late
+    auto cached = [&]() {
+        employees_->get<int, employee>(4).get();
+        return stats->get_owned_entry_count() == 1;
+    };
+
+    for (bool submit : { false, true }) {
+        // The processor waits on the member for the lock, a read does not
+        other_map->lock(4).get();
+        auto done = submit ? employees_->submit_to_key<int, int>(4, processor)
+                           : employees_->execute_on_key<int, int>(4, processor);
+        ASSERT_TRUE_EVENTUALLY(cached());
+        other_map->unlock(4).get();
+        done.get();
+        ASSERT_EQ(0, stats->get_owned_entry_count()) << "submit " << submit;
+    }
+    other_client.shutdown().get();
 }
 
 TEST_P(ClientMapTest, testExecuteOnNonExistentKey)
@@ -6267,6 +6331,297 @@ TEST_F(near_cache_fill_test, frees_the_mark_when_a_read_fails)
     fill next(near_cache_, key_, true);
     arrive(next, 3);
     ASSERT_EQ(make_data(3), *cached());
+}
+
+/**
+ * Delivers the outcome of a write the way an invocation does.
+ */
+class near_cache_write_test : public near_cache_fill_test
+{
+protected:
+    using write = map::impl::nearcache::near_cache_write;
+
+    /// Notes what is passed on to it, and what the near cache has then
+    class next_result : public spi::impl::invocation_result
+    {
+    public:
+        explicit next_result(plain_near_cache& near_cache)
+          : near_cache_(near_cache)
+        {
+        }
+
+        void set_owner(std::shared_ptr<void>) override {}
+
+        bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
+                       bool may_block) override
+        {
+            outcomes_ += may_block ? "V" : "v";
+            cached_ = near_cache_.entries_.size();
+            return may_block;
+        }
+
+        bool set_exception(const boost::exception_ptr&, bool) override
+        {
+            outcomes_ += "e";
+            cached_ = near_cache_.entries_.size();
+            return true;
+        }
+
+        void abandon() override { outcomes_ += "a"; }
+
+        plain_near_cache& near_cache_;
+        std::string outcomes_;
+        std::size_t cached_{ 0 };
+    };
+
+    void cache(byte key)
+    {
+        near_cache_->put(std::make_shared<data>(make_data(key)),
+                         std::make_shared<data>(make_data(10)));
+    }
+
+    boost::shared_ptr<next_result> next_ =
+      boost::make_shared<next_result>(*plain_);
+};
+
+TEST_F(near_cache_write_test, invalidates_its_keys_before_the_future_is_ready)
+{
+    write keys(near_cache_, key_);
+    keys.add(make_data(2));
+    auto result = keys.before(next_);
+    ASSERT_TRUE(result->is_needed_without_future());
+    cache(1);
+    cache(2);
+    cache(3);
+
+    ASSERT_FALSE(result->set_value(nullptr, false));
+    ASSERT_EQ(1U, next_->cached_);
+
+    // The call is repeated by another thread. What was read since then is new.
+    cache(1);
+    ASSERT_TRUE(result->set_value(nullptr, true));
+    ASSERT_EQ(2U, next_->cached_);
+    ASSERT_EQ("vV", next_->outcomes_);
+}
+
+TEST_F(near_cache_write_test, invalidates_when_the_write_fails)
+{
+    write keys(near_cache_, key_);
+    auto failed = keys.before(next_);
+    cache(1);
+    ASSERT_TRUE(failed->set_exception(boost::exception_ptr(), false));
+    ASSERT_EQ(0U, next_->cached_);
+
+    auto abandoned = keys.before(next_);
+    cache(1);
+    abandoned->abandon();
+    ASSERT_EQ(nullptr, cached());
+    ASSERT_EQ("ea", next_->outcomes_);
+}
+
+TEST_F(near_cache_write_test, drops_a_value_which_was_read_before_the_write)
+{
+    write keys(near_cache_, key_);
+    auto result = keys.before(next_);
+    fill read(near_cache_, key_, true);
+
+    result->set_value(nullptr, true);
+    arrive(read, 2);
+
+    ASSERT_EQ(nullptr, cached());
+}
+
+TEST_F(near_cache_write_test, invalidates_after_sending_or_failing_to)
+{
+    write keys(near_cache_, key_);
+    cache(1);
+    keys.invalidate_after([&]() { ASSERT_TRUE(cached()); });
+    ASSERT_EQ(nullptr, cached());
+
+    cache(1);
+    ASSERT_THROW(
+      keys.invalidate_after([]() { throw std::logic_error("not sent"); }),
+      std::logic_error);
+    ASSERT_EQ(nullptr, cached());
+}
+
+TEST_F(near_cache_write_test, does_nothing_without_a_near_cache)
+{
+    write keys(nullptr, key_);
+    ASSERT_EQ(next_, keys.before(next_));
+    ASSERT_NO_THROW(keys.invalidate());
+}
+
+/**
+ * Reads and writes the keys of a member, which is an array of numbers, through
+ * a near cache. A put takes its time, so that invalidations often come between
+ * it and the end of the read.
+ */
+class near_cache_race_test : public offline_serialization
+{
+protected:
+    using data = serialization::pimpl::data;
+    using fill = map::impl::nearcache::near_cache_fill;
+    using write = map::impl::nearcache::near_cache_write;
+
+    class slow_near_cache
+      : public internal::nearcache::impl::DefaultNearCache<data, data, data>
+    {
+    public:
+        using DefaultNearCache::DefaultNearCache;
+
+        void put(const std::shared_ptr<data>& key,
+                 const std::shared_ptr<data>& value) override
+        {
+            DefaultNearCache::put(key, value);
+            for (int i = 0; i < 5; ++i) {
+                std::this_thread::yield();
+            }
+        }
+    };
+
+    /// The outcome of a write that nobody waits for
+    class no_result : public spi::impl::invocation_result
+    {
+    public:
+        void set_owner(std::shared_ptr<void>) override {}
+        bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
+                       bool) override
+        {
+            return true;
+        }
+        bool set_exception(const boost::exception_ptr&, bool) override
+        {
+            return true;
+        }
+        void abandon() override {}
+    };
+
+    static constexpr int KEYS = 4;
+
+    static data make_data(int number)
+    {
+        std::vector<byte> bytes(12);
+        std::memcpy(&bytes[8], &number, sizeof(number));
+        return data(std::move(bytes));
+    }
+
+    near_cache_race_test()
+      : config_("near-cache", config::BINARY)
+    {
+        auto cache = std::make_shared<slow_near_cache>(
+          "near-cache", config_, nullptr, service_, logger_);
+        cache->initialize();
+        // All keys share one mark
+        near_cache_ = std::make_shared<fill::near_cache_type>(cache, 1);
+        for (int i = 0; i < KEYS; ++i) {
+            keys_.push_back(make_data(i));
+            on_member_[i] = 0;
+            written_[i] = 0;
+        }
+    }
+
+    /// @return whether it was a hit
+    bool read(int key)
+    {
+        auto written = written_[key].load();
+        {
+            util::read_section section;
+            auto* found =
+              near_cache_->find(serialization::pimpl::lookup_key(keys_[key]));
+            if (found) {
+                int value;
+                std::memcpy(
+                  &value, &(*found)->to_byte_array()[8], sizeof(value));
+                if (value < written) {
+                    ++old_values_;
+                }
+                return true;
+            }
+        }
+        fill request(near_cache_, keys_[key], true);
+        auto response = make_data(on_member_[key]).to_byte_array();
+        std::this_thread::yield();
+        request.arrived(boost::span<const byte>(response));
+        return false;
+    }
+
+    /// Only one thread may write to a key
+    void write_next(int key)
+    {
+        write request(near_cache_, keys_[key]);
+        auto result = request.before(boost::make_shared<no_result>());
+        request.invalidate_after([]() {});
+        auto value = ++on_member_[key];
+        result->set_value(nullptr, false);
+        written_[key] = value;
+    }
+
+    logger logger_{ "", "", logger::level::off, nullptr };
+    config::near_cache_config config_;
+    std::shared_ptr<fill::near_cache_type> near_cache_;
+    std::vector<data> keys_;
+    std::array<std::atomic<int>, KEYS> on_member_;
+    /// What a caller knows to be written, since its write has completed
+    std::array<std::atomic<int>, KEYS> written_;
+    std::atomic<int> old_values_{ 0 };
+};
+
+constexpr int near_cache_race_test::KEYS;
+
+TEST_F(near_cache_race_test, no_read_finds_a_value_older_than_a_completed_write)
+{
+    std::atomic<bool> stop{ false };
+    std::atomic<int> hits{ 0 };
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 6; ++t) {
+        readers.emplace_back([&, t]() {
+            for (int i = t; !stop; ++i) {
+                hits += read(i % KEYS);
+            }
+        });
+    }
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 2; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < 20000; ++i) {
+                write_next(t + 2 * (i % (KEYS / 2)));
+                std::this_thread::yield();
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    stop = true;
+    for (auto& reader : readers) {
+        reader.join();
+    }
+
+    ASSERT_EQ(0, old_values_);
+    ASSERT_LT(0, hits);
+    // No mark is left behind: every key can be cached again
+    for (int i = 0; i < KEYS; ++i) {
+        read(i);
+        ASSERT_TRUE(read(i)) << "key " << i;
+    }
+}
+
+TEST_F(near_cache_race_test, a_read_which_was_overtaken_leaves_the_others_alone)
+{
+    read(0);
+    ASSERT_TRUE(read(0));
+
+    // Has the mark, which is the one of the key 0, too
+    fill overtaken(near_cache_, keys_[2], true);
+    write_next(2);
+    ASSERT_TRUE(read(0));
+
+    auto old = make_data(0).to_byte_array();
+    overtaken.arrived(boost::span<const byte>(old));
+    ASSERT_FALSE(read(2));
+    ASSERT_TRUE(read(2));
+    ASSERT_EQ(0, old_values_);
 }
 
 /**

@@ -114,6 +114,9 @@ public:
     /// @return what std::hash returns for the data
     std::size_t hash() const { return std::hash<int>{}(hash_); }
 
+    /// @return what the data has as the hash of its partition
+    int partition_hash() const { return hash_; }
+
     std::shared_ptr<data> to_data() const
     {
         return std::make_shared<data>(

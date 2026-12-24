@@ -1025,9 +1025,8 @@ public:
       const EntryProcessor& entry_processor)
     {
         auto key_data = to_data(key);
-        return invoke_and_get_object<ResultType>(
-          submit_to_key_request(key_data, to_data(entry_processor)),
-          get_partition_id(key_data));
+        return invoke_change<ResultType>(
+          submit_to_key_request(key_data, to_data(entry_processor)), key_data);
     }
 
     /**
@@ -1054,11 +1053,13 @@ public:
         }
         std::vector<serialization::pimpl::data> keys_data;
         keys_data.reserve(keys.size());
+        near_cache_write write(get_near_cache());
         for (const auto& k : keys) {
             keys_data.push_back(to_data<K>(k));
+            write.add(keys_data.back());
         }
         return invoke_and_get_object_map<K, ResultType>(
-          execute_on_keys_request(keys_data, to_data(entry_processor)));
+          execute_on_keys_request(keys_data, to_data(entry_processor)), write);
     }
 
     /**
@@ -1078,7 +1079,7 @@ public:
     boost::future<std::unordered_map<K, boost::optional<ResultType>>>
     execute_on_entries(const EntryProcessor& entry_processor)
     {
-        return invoke_and_get_object_map<K, ResultType>(
+        return invoke_on_entries<K, ResultType>(
           execute_on_entries_request(to_data(entry_processor)));
     }
 
@@ -1105,9 +1106,8 @@ public:
     execute_on_entries(const EntryProcessor& entry_processor,
                        const P& predicate)
     {
-        return invoke_and_get_object_map<K, ResultType>(
-          execute_on_entries_request(to_data(entry_processor),
-                                     to_data(predicate)));
+        return invoke_on_entries<K, ResultType>(execute_on_entries_request(
+          to_data(entry_processor), to_data(predicate)));
     }
 
     /**
@@ -1141,23 +1141,16 @@ public:
           collector, [](spi::impl::response_collector&) {}, nullptr);
         std::size_t index = 0;
         for (auto& partitionEntry : entryMap) {
-            auto& partition_entries = partitionEntry.second;
-            auto invalidate = [&]() {
-                for (auto& entry : partition_entries) {
-                    invalidate_near_cached(entry.first);
-                }
-            };
-            try {
-                proxy::IMapImpl::put_all_data(
-                  partitionEntry.first,
-                  partition_entries,
-                  spi::impl::response_collector::part_result(collector,
-                                                             index++));
-            } catch (...) {
-                invalidate();
-                throw;
+            near_cache_write write(get_near_cache());
+            for (auto& entry : partitionEntry.second) {
+                write.add(entry.first);
             }
-            invalidate();
+            auto result = write.before(
+              spi::impl::response_collector::part_result(collector, index++));
+            write.invalidate_after([&]() {
+                proxy::IMapImpl::put_all_data(
+                  partitionEntry.first, partitionEntry.second, result);
+            });
         }
         return future;
     }
@@ -1252,31 +1245,43 @@ protected:
         return near_cache_fill();
     }
 
-    /// Does nothing without a near cache
-    virtual void invalidate_near_cached(
-      const serialization::pimpl::data& /* key_data */)
-    {
-    }
-
-    /**
-     * For a request that changes the entry of the key and returns a value. The
-     * near cache drops the key once the request is sent: a read which misses it
-     * after that is sent later than the change.
-     */
+    /// For a request that changes the entry of the key and returns a value
     template<typename R>
     boost::future<boost::optional<R>> invoke_change(
       protocol::ClientMessage request,
       const serialization::pimpl::data& key_data)
     {
+        return invoke_and_get_object<R>(
+          std::move(request),
+          near_cache_write(get_near_cache(), key_data),
+          key_data);
+    }
+
+    /// For an entry processor which may change any entry: the result does not
+    /// name all entries that it changed
+    template<typename K, typename R>
+    boost::future<std::unordered_map<K, boost::optional<R>>> invoke_on_entries(
+      protocol::ClientMessage request)
+    {
+        auto near_cache = get_near_cache();
+        if (!near_cache) {
+            return invoke_and_get_object_map<K, R>(std::move(request));
+        }
+        using result_type = std::unordered_map<K, boost::optional<R>>;
+        boost::future<result_type> call;
         try {
-            auto result =
-              invoke_and_get_object<R>(std::move(request), key_data);
-            invalidate_near_cached(key_data);
-            return result;
+            call = invoke_and_get_object_map<K, R>(std::move(request));
         } catch (...) {
-            invalidate_near_cached(key_data);
+            near_cache->clear();
             throw;
         }
+        near_cache->clear();
+        // As in near_cache_write; the continuation runs on the user executor
+        return call.then(boost::launch::sync,
+                         [near_cache](boost::future<result_type> f) {
+                             near_cache->clear();
+                             return f.get();
+                         });
     }
 
     virtual boost::future<bool> contains_key_internal(

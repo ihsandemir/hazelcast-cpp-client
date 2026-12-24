@@ -25,6 +25,7 @@
 #include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/client/entry_view.h"
 #include "hazelcast/client/map/impl/nearcache/near_cache_fill.h"
+#include "hazelcast/client/map/impl/nearcache/near_cache_write.h"
 #include "hazelcast/client/spi/impl/invocation_anchor.h"
 #include "hazelcast/client/spi/impl/invocation_result.h"
 #include "hazelcast/client/serialization/pimpl/lookup_key.h"
@@ -121,6 +122,35 @@ protected:
                 const boost::shared_ptr<spi::impl::invocation_result>& result)
     {
         invoke_on_member(request, member, result);
+    }
+
+    using near_cache_write = map::impl::nearcache::near_cache_write;
+
+    /// Like the ones above, for a request which writes to the keys of write
+    template<typename... Target>
+    void invoke_write(
+      protocol::ClientMessage& request,
+      const near_cache_write& write,
+      const boost::shared_ptr<spi::impl::invocation_result>& result,
+      const Target&... target)
+    {
+        auto observer = write.before(result);
+        write.invalidate_after([&]() { invoke(request, target..., observer); });
+    }
+
+    void invoke(protocol::ClientMessage& request,
+                const near_cache_write& write,
+                const boost::shared_ptr<spi::impl::invocation_result>& result)
+    {
+        invoke_write(request, write, result);
+    }
+
+    void invoke(protocol::ClientMessage& request,
+                const near_cache_write& write,
+                const serialization::pimpl::data& key,
+                const boost::shared_ptr<spi::impl::invocation_result>& result)
+    {
+        invoke_write(request, write, result, key);
     }
 
     boost::future<protocol::ClientMessage> invoke_on_member(
@@ -594,9 +624,10 @@ protected:
      * Like invoke_and_get_entry_vector, for a response with one entry per key,
      * whose value may be null.
      */
-    template<typename K, typename V>
+    template<typename K, typename V, typename... Target>
     boost::future<std::unordered_map<K, boost::optional<V>>>
-    invoke_and_get_object_map(protocol::ClientMessage request)
+    invoke_and_get_object_map(protocol::ClientMessage request,
+                              const Target&... target)
     {
         // The decoder may run after the proxy is destroyed
         auto& serialization_service = serialization_service_;
@@ -613,7 +644,7 @@ protected:
               return result;
           };
         return invoke_and_decode<std::unordered_map<K, boost::optional<V>>>(
-          std::move(decoder), request);
+          std::move(decoder), request, target...);
     }
 
     template<typename T>
