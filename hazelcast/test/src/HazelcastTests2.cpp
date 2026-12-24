@@ -1063,6 +1063,71 @@ TEST(pipelining_test, reports_an_exception_after_every_call_completed)
     ASSERT_TRUE(returned);
 }
 
+TEST(pipelining_test, returns_the_results_in_the_order_of_the_calls)
+{
+    auto calls = pipelining<int>::create(4);
+    std::vector<boost::promise<boost::optional<int>>> promises(20);
+    for (int i = 0; i < 20; ++i) {
+        calls->add(promises[i].get_future());
+        // In pairs, the later one first, so that some are read by the add
+        if (i % 2 == 1 && i < 18) {
+            promises[i].set_value(i);
+            promises[i - 1].set_value(i - 1);
+        }
+    }
+    std::thread responses([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        promises[19].set_value(19);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        promises[18].set_value(18);
+    });
+    auto results = calls->results();
+    responses.join();
+
+    ASSERT_EQ(20U, results.size());
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_TRUE(results[i]);
+        ASSERT_EQ(i, *results[i]);
+    }
+}
+
+TEST(pipelining_test, returns_the_results_again_with_the_ones_of_later_calls)
+{
+    auto calls = pipelining<std::string>::create(1);
+    calls->add(
+      boost::make_ready_future(boost::make_optional<std::string>("a")));
+    calls->add(
+      boost::make_ready_future(boost::make_optional<std::string>("b")));
+    std::vector<boost::optional<std::string>> expected{ std::string("a"),
+                                                        std::string("b") };
+    ASSERT_EQ(expected, calls->results());
+    ASSERT_EQ(expected, calls->results());
+
+    calls->add(
+      boost::make_ready_future(boost::make_optional<std::string>("c")));
+    expected.emplace_back(std::string("c"));
+    ASSERT_EQ(expected, calls->results());
+}
+
+TEST(pipelining_test, reports_the_exception_of_the_first_call_that_failed)
+{
+    auto calls = pipelining<int>::create(2);
+    std::vector<boost::promise<boost::optional<int>>> promises(4);
+    calls->add(promises[0].get_future());
+    calls->add(promises[1].get_future());
+    // The later one is read first, by an add which does not throw
+    promises[1].set_exception(boost::copy_exception(std::logic_error("later")));
+    ASSERT_NO_THROW(calls->add(promises[2].get_future()));
+    promises[2].set_value(2);
+    ASSERT_NO_THROW(calls->add(promises[3].get_future()));
+    promises[3].set_value(3);
+    promises[0].set_exception(
+      boost::copy_exception(std::runtime_error("first")));
+
+    ASSERT_THROW(calls->results(), std::runtime_error);
+    ASSERT_THROW(calls->results(), std::runtime_error);
+}
+
 TEST_F(PipeliningTest, testConstructor_whenNegativeDepth)
 {
     ASSERT_THROW(pipelining<std::string>::create(0),
