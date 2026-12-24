@@ -25,6 +25,7 @@
 
 #include <boost/container/vector.hpp>
 
+#include "hazelcast/client/connection/write_group.h"
 #include "hazelcast/client/monitor/local_map_stats.h"
 #include "hazelcast/client/monitor/impl/NearCacheStatsImpl.h"
 #include "hazelcast/client/monitor/impl/LocalMapStatsImpl.h"
@@ -750,6 +751,7 @@ public:
           std::move(merger),
           invocation_anchors_->guard_of_this_thread());
         std::size_t index = 0;
+        connection::write_group requests;
         for (auto& entry : partition_to_key_data) {
             auto result =
               spi::impl::response_collector::part_result(collector, index++);
@@ -761,6 +763,7 @@ public:
             }
             proxy::IMapImpl::get_all_data(entry.first, entry.second, result);
         }
+        requests.write();
         return future;
     }
 
@@ -1158,18 +1161,29 @@ public:
         auto future = spi::impl::future_of_collected<void>(
           collector, [](spi::impl::response_collector&) {}, nullptr);
         std::size_t index = 0;
+        near_cache_write all(get_near_cache());
         for (auto& partitionEntry : entryMap) {
-            near_cache_write write(get_near_cache());
             for (auto& entry : partitionEntry.second) {
-                write.add(entry.first);
+                all.add(entry.first);
             }
-            auto result = write.before(
-              spi::impl::response_collector::part_result(collector, index++));
-            write.invalidate_after([&]() {
-                proxy::IMapImpl::put_all_data(
-                  partitionEntry.first, partitionEntry.second, result);
-            });
         }
+        // Not before the requests are written: until then another thread can
+        // read an old value and put it into the near cache
+        all.invalidate_after([&]() {
+            connection::write_group requests;
+            for (auto& partitionEntry : entryMap) {
+                near_cache_write write(get_near_cache());
+                for (auto& entry : partitionEntry.second) {
+                    write.add(entry.first);
+                }
+                proxy::IMapImpl::put_all_data(
+                  partitionEntry.first,
+                  partitionEntry.second,
+                  write.before(spi::impl::response_collector::part_result(
+                    collector, index++)));
+            }
+            requests.write();
+        });
         return future;
     }
 

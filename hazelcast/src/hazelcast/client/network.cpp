@@ -30,6 +30,7 @@
 #include "hazelcast/client/connection/ClientConnectionManagerImpl.h"
 #include "hazelcast/client/connection/ConnectionListener.h"
 #include "hazelcast/client/connection/Connection.h"
+#include "hazelcast/client/connection/write_group.h"
 #include "hazelcast/client/spi/ClientContext.h"
 #include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
 #include "hazelcast/client/serialization/serialization.h"
@@ -1368,18 +1369,94 @@ Connection::write(
     entry->correlation_id = correlation_id;
     entry->message = std::move(message);
     entry->invocation = client_invocation;
-    // Mirrors the Java client: a thread writes only while the client is not
-    // used concurrently, so that busy threads do not wait for each other.
-    auto& detection = connection->client_context_.get_invocation_service()
-                        .get_concurrency_detection();
+    if (auto* group = write_group::of_this_thread()) {
+        group->add(connection, entry);
+        return;
+    }
     // The clock is read once for each attempt, when the invocation is created
     auto now = client_invocation ? util::concurrency_detection::to_nanos(
                                      client_invocation->recent_time())
                                  : util::concurrency_detection::now();
-    bool one_of_many = spi::impl::call_pattern::is_one_of_many(now);
-    if (connection->socket_->enqueue_write(
-          connection, entry, !one_of_many && !detection.is_detected(now))) {
+    write(connection,
+          entry,
+          entry,
+          now,
+          spi::impl::call_pattern::is_one_of_many(now));
+}
+
+void
+Connection::write(const std::shared_ptr<Connection>& connection,
+                  internal::socket::OutboundEntry* newest,
+                  internal::socket::OutboundEntry* oldest,
+                  int64_t now,
+                  bool one_of_many)
+{
+    // Mirrors the Java client: a thread writes only while the client is not
+    // used concurrently, so that busy threads do not wait for each other.
+    auto& detection = connection->client_context_.get_invocation_service()
+                        .get_concurrency_detection();
+    if (connection->socket_->enqueue_write(connection,
+                                           newest,
+                                           oldest,
+                                           !one_of_many &&
+                                             !detection.is_detected(now))) {
         detection.on_detected(now);
+    }
+}
+
+namespace {
+thread_local write_group* group_of_this_thread = nullptr;
+} // namespace
+
+write_group::write_group()
+  : outer_(group_of_this_thread)
+{
+    group_of_this_thread = this;
+}
+
+write_group::~write_group()
+{
+    group_of_this_thread = outer_;
+    try {
+        write();
+    } catch (...) {
+        // Only after another exception, or without memory: the calls time out
+    }
+}
+
+write_group*
+write_group::of_this_thread()
+{
+    return group_of_this_thread;
+}
+
+void
+write_group::add(const std::shared_ptr<Connection>& connection,
+                 internal::socket::OutboundEntry* entry)
+{
+    for (auto& each : parts_) {
+        if (each.connection == connection) {
+            entry->next = each.newest;
+            each.newest = entry;
+            return;
+        }
+    }
+    parts_.push_back(part{ connection, entry, entry });
+}
+
+void
+write_group::write()
+{
+    if (parts_.empty()) {
+        return;
+    }
+    auto now = util::concurrency_detection::now();
+    bool one_of_many = spi::impl::call_pattern::is_one_of_many(now);
+    while (!parts_.empty()) {
+        auto each = std::move(parts_.back());
+        parts_.pop_back();
+        Connection::write(
+          each.connection, each.newest, each.oldest, now, one_of_many);
     }
 }
 

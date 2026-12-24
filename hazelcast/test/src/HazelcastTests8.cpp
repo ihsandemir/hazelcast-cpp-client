@@ -1234,6 +1234,43 @@ TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteIsNoHit)
     }
 }
 
+TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnPutAllFindsNewValue)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    constexpr int key = 7;
+    std::unordered_map<int, int> entries;
+    for (int i = 0; i < 300; ++i) {
+        entries.emplace(i, 0);
+    }
+    map->put_all(entries).get();
+
+    // Puts the value into the near cache again as soon as it is gone
+    std::atomic<bool> stop{ false };
+    std::thread reader([&]() {
+        while (!stop) {
+            map->get<int, int>(key).get();
+        }
+    });
+
+    int old_values = 0;
+    for (int i = 1; i <= 500; ++i) {
+        for (auto& entry : entries) {
+            entry.second = i;
+        }
+        auto written = map->put_all(entries);
+        // The put_all is on its way, but not completed
+        if (map->get<int, int>(key).get() != boost::make_optional(i)) {
+            ++old_values;
+        }
+        written.get();
+    }
+    stop = true;
+    reader.join();
+
+    ASSERT_EQ(0, old_values);
+}
+
 TEST_F(ClientMapNearCacheTest, testOwnClearAndEvictAllClearNearCache)
 {
     auto map =
@@ -1498,6 +1535,28 @@ TEST_F(ClientMapNearCacheTest, testRemoveAllNearCache)
       .get();
 
     assert_that_owned_entry_count_equals(*map, 0);
+}
+
+TEST_F(ClientMapNearCacheTest, testManyRequestsOfOneCallWithFewAtATime)
+{
+    auto config = get_config();
+    config.set_property(client_properties::MAX_CONCURRENT_INVOCATIONS, "3");
+    config.set_property(client_properties::BACKPRESSURE_BACKOFF_TIMEOUT_MILLIS,
+                        "30000");
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(get_test_name()).get();
+    std::unordered_map<int, int> entries;
+    std::unordered_set<int> keys;
+    for (int i = 0; i < 100; ++i) {
+        entries.emplace(i, 2 * i);
+        keys.insert(i);
+    }
+
+    // Each has more requests than may be under way: the caller waits for the
+    // responses of the first ones before it has sent the last ones
+    ASSERT_NO_THROW(map->put_all(entries).get());
+    ASSERT_EQ(entries, (map->get_all<int, int>(keys).get()));
+    client.shutdown().get();
 }
 
 TEST_F(ClientMapNearCacheTest, testRecordsExpireAgainAndAgain)

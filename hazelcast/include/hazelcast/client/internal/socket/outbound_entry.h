@@ -78,16 +78,22 @@ public:
      * @return true if there was no writer; then the calling thread is the
      * writer, or has to start one
      */
-    bool push(OutboundEntry* entry)
+    bool push(OutboundEntry* entry) { return push(entry, entry); }
+
+    /**
+     * Pushes several entries at once.
+     * @param newest linked through next up to the oldest one
+     */
+    bool push(OutboundEntry* newest, OutboundEntry* oldest)
     {
         auto* head = head_.entry.load(std::memory_order_relaxed);
         // Releases the entry to the writer. Acquires as well: a thread that
         // becomes the writer here goes on with what the writer before it left,
         // which that one released in stop_writer.
         do {
-            entry->next = head == no_writer() ? nullptr : head;
+            oldest->next = head == no_writer() ? nullptr : head;
         } while (!head_.entry.compare_exchange_weak(
-          head, entry, std::memory_order_acq_rel, std::memory_order_relaxed));
+          head, newest, std::memory_order_acq_rel, std::memory_order_relaxed));
         return head == no_writer();
     }
 

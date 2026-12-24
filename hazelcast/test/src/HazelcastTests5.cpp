@@ -4657,6 +4657,32 @@ TEST(outbound_queue_test, hands_the_entries_over_in_the_order_they_were_pushed)
     ASSERT_EQ(nullptr, queue.take_all());
 }
 
+TEST(outbound_queue_test, takes_several_entries_at_once_in_their_order)
+{
+    internal::socket::outbound_queue queue;
+    internal::socket::OutboundEntry entries[4];
+    ASSERT_TRUE(queue.push(&entries[0]));
+
+    entries[2].next = &entries[1];
+    ASSERT_FALSE(queue.push(&entries[2], &entries[1]));
+    ASSERT_FALSE(queue.push(&entries[3]));
+
+    auto* entry = queue.take_all();
+    for (auto& expected : entries) {
+        ASSERT_EQ(&expected, entry);
+        entry = entry->next;
+    }
+    ASSERT_EQ(nullptr, entry);
+    ASSERT_TRUE(queue.stop_writer());
+
+    entries[1].next = &entries[0];
+    ASSERT_TRUE(queue.push(&entries[1], &entries[0]));
+    entry = queue.take_all();
+    ASSERT_EQ(&entries[0], entry);
+    ASSERT_EQ(&entries[1], entry->next);
+    ASSERT_EQ(nullptr, entry->next->next);
+}
+
 TEST(outbound_queue_test, keeps_the_writer_while_entries_arrive)
 {
     internal::socket::outbound_queue queue;

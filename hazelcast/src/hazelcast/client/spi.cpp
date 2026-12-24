@@ -57,6 +57,7 @@
 #include "hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h"
 #include "hazelcast/client/spi/impl/sequence/CallIdFactory.h"
 #include "hazelcast/client/connection/ClientConnectionManagerImpl.h"
+#include "hazelcast/client/connection/write_group.h"
 #include "hazelcast/util/AddressHelper.h"
 #include "hazelcast/util/HashUtil.h"
 #include "hazelcast/util/concurrent/BackoffIdleStrategy.h"
@@ -3394,6 +3395,10 @@ int64_t
 AbstractCallIdSequence::next()
 {
     if (!has_space()) {
+        // The responses which make room may be the ones of these requests
+        if (auto* group = connection::write_group::of_this_thread()) {
+            group->write();
+        }
         handle_no_space_left();
     }
     return force_next();

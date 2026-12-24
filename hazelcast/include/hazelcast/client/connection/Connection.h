@@ -97,6 +97,17 @@ public:
       const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation,
       std::shared_ptr<protocol::ClientMessage> message);
 
+    /**
+     * Hands requests to the socket.
+     * @param newest linked through next up to the oldest one
+     * @param now when they are written, for the concurrency_detection
+     */
+    static void write(const std::shared_ptr<Connection>& connection,
+                      internal::socket::OutboundEntry* newest,
+                      internal::socket::OutboundEntry* oldest,
+                      int64_t now,
+                      bool one_of_many);
+
     const boost::optional<address>& get_remote_address() const;
 
     void set_remote_address(boost::optional<address> endpoint);

@@ -134,10 +134,11 @@ public:
 
     bool enqueue_write(
       const std::shared_ptr<connection::Connection>& connection,
-      OutboundEntry* entry,
+      OutboundEntry* newest,
+      OutboundEntry* oldest,
       bool write_through) override
     {
-        if (!write_queue_.push(entry)) {
+        if (!write_queue_.push(newest, oldest)) {
             // The current writer takes the entry before it stops.
             return true;
         }
