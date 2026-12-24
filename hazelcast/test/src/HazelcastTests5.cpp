@@ -4413,6 +4413,13 @@ protected:
           }));
     }
 
+    // What sending the request does: a response with another id is taken for
+    // the one of an earlier attempt
+    static void set_correlation_id(const invocation_ptr& invocation, int64_t id)
+    {
+        invocation->correlation_id_.store(id);
+    }
+
     static void check_response_while_connection_closes(
       hazelcast_client& client,
       const std::function<void(spi::impl::ClientInvocationServiceImpl&,
@@ -4449,6 +4456,7 @@ TEST_F(client_invocation_test, backup_timeout_ends_one_call_after_the_other)
             request.set_correlation_id(id);
             auto invocation = spi::impl::ClientInvocation::create(
               context, request, "ping", connection);
+            set_correlation_id(invocation, id);
             auto result = invocation->get_promise().get_future();
             service.register_invocation(id, invocation);
             invocation->set_send_connection(connection);
