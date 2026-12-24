@@ -1664,8 +1664,14 @@ TEST_F(ClientMapNearCacheTest, testManyRequestsOfOneCallWithFewAtATime)
 
     // Each has more requests than may be under way: the caller waits for the
     // responses of the first ones before it has sent the last ones
-    ASSERT_NO_THROW(map->put_all(entries).get());
-    ASSERT_EQ(entries, (map->get_all<int, int>(keys).get()));
+    auto put = map->put_all(entries);
+    ASSERT_EQ(boost::future_status::ready,
+              put.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(put.get());
+    auto got = map->get_all<int, int>(keys);
+    ASSERT_EQ(boost::future_status::ready,
+              got.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(entries, got.get());
     client.shutdown().get();
 }
 
@@ -1715,6 +1721,8 @@ TEST_F(ClientMapNearCacheTest, testRequestsOfGroupKeepTheirOrder)
                   written.front().wait_for(boost::chrono::milliseconds(100)));
     }
     for (auto& each : written) {
+        ASSERT_EQ(boost::future_status::ready,
+                  each.wait_for(boost::chrono::seconds(60)));
         each.get();
     }
 
@@ -1783,11 +1791,13 @@ TEST_F(ClientMapNearCacheTest, testEveryCallEndsWhenBusyClientShutsDown)
             });
         }
         // The writers are in the middle of their writes and pauses
-        ASSERT_TRUE_EVENTUALLY(sent > 20000);
+        WAIT_TRUE_EVENTUALLY(sent > 20000);
+        const bool are_busy = sent > 20000;
         client.shutdown().get();
         for (auto& caller : callers) {
             caller.join();
         }
+        ASSERT_TRUE(are_busy);
         ASSERT_EQ(0, not_ended);
     }
 }

@@ -8197,6 +8197,7 @@ TEST(write_pause_test, goes_on_after_each_pause)
     boost::asio::io_context::strand strand(io);
     internal::socket::write_pause pause(io);
 
+    // More could be refused if the timers of the machine are late
     for (int i = 0; i < 3; ++i) {
         bool went_on = false;
         bool on_strand = false;
@@ -9173,13 +9174,15 @@ TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
             }
         });
     }
-    ASSERT_TRUE_EVENTUALLY(sent > 2000);
+    WAIT_TRUE_EVENTUALLY(sent > 2000);
+    const bool are_busy = sent > 2000;
 
     client_->shutdown().get();
 
     for (auto& t : threads) {
         t.join();
     }
+    ASSERT_TRUE(are_busy);
     ASSERT_EQ(0, not_ended);
 }
 
