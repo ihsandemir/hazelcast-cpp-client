@@ -4373,6 +4373,53 @@ protected:
           boost::make_shared<std::shared_ptr<protocol::ClientMessage>>(msg));
     }
 
+    /// Gives the invocation a result, as invoke() does, but sends nothing
+    static void set_result(
+      const invocation_ptr& invocation,
+      const boost::shared_ptr<spi::impl::invocation_result>& result)
+    {
+        spi::impl::ClientInvocation::set_result(invocation, result);
+        // It is given back when the outcome is delivered
+        invocation->anchor_->call_id_sequence->force_next();
+    }
+
+    static boost::future<protocol::ClientMessage> future_of(
+      const invocation_ptr& invocation)
+    {
+        auto result = spi::impl::make_message_result();
+        set_result(invocation, result);
+        return spi::impl::future_of(std::move(result));
+    }
+
+    /// Runs a function on the thread that delivers the outcome
+    class observing_result : public spi::impl::invocation_result
+    {
+    public:
+        explicit observing_result(std::function<void(bool)> f)
+          : f_(std::move(f))
+        {
+        }
+
+        void set_owner(std::shared_ptr<spi::impl::result_owner>) override {}
+
+        bool set_value(const message_ptr&, bool) override
+        {
+            f_(false);
+            return true;
+        }
+
+        bool set_exception(const boost::exception_ptr&, bool) override
+        {
+            f_(true);
+            return true;
+        }
+
+        void abandon() override {}
+
+    private:
+        std::function<void(bool)> f_;
+    };
+
     // Invokes the private complete(); erase=false so we do not touch the
     // invocation registry for this manually created invocation.
     static void complete(const invocation_ptr& invocation,
@@ -4457,7 +4504,7 @@ TEST_F(client_invocation_test, backup_timeout_ends_one_call_after_the_other)
             auto invocation = spi::impl::ClientInvocation::create(
               context, request, "ping", connection);
             set_correlation_id(invocation, id);
-            auto result = invocation->get_promise().get_future();
+            auto result = future_of(invocation);
             service.register_invocation(id, invocation);
             invocation->set_send_connection(connection);
 
@@ -4505,7 +4552,7 @@ TEST_F(client_invocation_test,
     auto request = protocol::codec::client_ping_encode();
     auto invocation =
       spi::impl::ClientInvocation::create(context, request, "ping");
-    auto future = invocation->get_promise().get_future();
+    auto future = future_of(invocation);
 
     auto response = std::make_shared<protocol::ClientMessage>(
       protocol::codec::client_ping_encode());
@@ -4668,7 +4715,9 @@ client_invocation_test::check_response_while_connection_closes(
     // client itself.
     const int64_t ids[] = { -1, -2 };
     std::shared_ptr<spi::impl::ClientInvocation> calls[2];
-    boost::future<bool> failed[2];
+    boost::shared_ptr<observing_result> results[2];
+    std::atomic<int> ended[2];
+    std::atomic<bool> failed[2];
     for (int i = 0; i < 2; ++i) {
         auto request = protocol::codec::client_ping_encode();
         request.set_correlation_id(ids[i]);
@@ -4679,15 +4728,16 @@ client_invocation_test::check_response_while_connection_closes(
         calls[i]->set_send_connection(connection);
     }
     for (int i = 0; i < 2; ++i) {
+        ended[i] = 0;
+        failed[i] = false;
         // Runs inside notify_connection_closed(), as soon as this call has
         // failed: the primary of the other call answers, with one backup. It
         // runs at the end of the test for a call that never completed, when
         // the other one may be gone.
         std::weak_ptr<spi::impl::ClientInvocation> other = calls[1 - i];
         const int64_t other_id = ids[1 - i];
-        failed[i] = calls[i]->get_promise().get_future().then(
-          boost::launch::sync,
-          [other, other_id](boost::future<protocol::ClientMessage> f) {
+        results[i] = boost::make_shared<observing_result>(
+          [&ended, &failed, i, other, other_id](bool is_exception) {
               auto response = std::make_shared<protocol::ClientMessage>(
                 protocol::codec::client_ping_encode());
               response->set_correlation_id(other_id);
@@ -4696,26 +4746,28 @@ client_invocation_test::check_response_while_connection_closes(
               if (auto call = other.lock()) {
                   call->notify(response);
               }
-              return f.has_exception();
+              failed[i] = is_exception;
+              ++ended[i];
           });
+        set_result(calls[i], results[i]);
     }
 
     service.notify_connection_closed(connection, "test");
 
     // The order of the two calls is not defined
-    const int first = failed[0].is_ready() ? 0 : 1;
+    const int first = ended[0] == 1 ? 0 : 1;
     const int second = 1 - first;
-    ASSERT_TRUE(failed[first].is_ready());
-    ASSERT_TRUE(failed[first].get());
+    ASSERT_EQ(1, ended[first]);
+    ASSERT_TRUE(failed[first]);
     ASSERT_FALSE(service.get_invocation(ids[first]));
 
-    ASSERT_FALSE(failed[second].is_ready());
+    ASSERT_EQ(0, ended[second]);
     auto waiting = service.get_invocation(ids[second]);
     ASSERT_TRUE(waiting) << "nothing can complete the call any more";
 
     end_call(service, *waiting);
-    ASSERT_TRUE(failed[second].is_ready());
-    ASSERT_FALSE(failed[second].get());
+    ASSERT_EQ(1, ended[second]);
+    ASSERT_FALSE(failed[second]);
     ASSERT_FALSE(service.get_invocation(ids[second]));
 }
 
@@ -4801,7 +4853,7 @@ TEST_F(
     auto request = protocol::codec::client_ping_encode();
     auto invocation =
       spi::impl::ClientInvocation::create(context, request, "ping");
-    auto future = invocation->get_promise().get_future();
+    auto future = future_of(invocation);
 
     auto first_response = std::make_shared<protocol::ClientMessage>(
       protocol::codec::client_ping_encode());

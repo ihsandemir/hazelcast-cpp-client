@@ -3118,6 +3118,45 @@ TEST_F(IssueTest, near_cached_maps_should_be_created_with_one_free_user_thread)
     ASSERT_NO_THROW(replicated_map.get());
 }
 
+TEST_F(IssueTest, client_should_reconnect_while_all_user_threads_wait_for_calls)
+{
+    constexpr int USER_THREADS = 2;
+    std::unique_ptr<HazelcastServer> server(
+      new HazelcastServer(default_server_factory()));
+    auto config = get_config();
+    config.set_executor_pool_size(USER_THREADS);
+    auto client = new_client(std::move(config)).get();
+    auto disconnected = std::make_shared<boost::latch>(1);
+    client.add_lifecycle_listener(lifecycle_listener().on_disconnected(
+      [disconnected]() { disconnected->try_count_down(); }));
+    auto map = client.get_map("map").get();
+    auto waiting = std::make_shared<boost::latch>(USER_THREADS);
+    auto go = std::make_shared<boost::latch>(1);
+    auto ended = std::make_shared<boost::latch>(USER_THREADS);
+    spi::ClientContext context(client);
+    for (int i = 0; i < USER_THREADS; ++i) {
+        context.get_client_execution_service().get_user_executor().submit(
+          [=]() {
+              waiting->count_down();
+              go->wait();
+              EXPECT_NO_THROW((map->get<int, int>(1).get()));
+              ended->count_down();
+          });
+    }
+    ASSERT_OPEN_EVENTUALLY(*waiting);
+
+    EXPECT_TRUE(server->shutdown());
+    EXPECT_EQ(boost::cv_status::no_timeout,
+              disconnected->wait_for(boost::chrono::seconds(60)));
+    // The calls start when there is no connection
+    go->count_down();
+    server.reset(new HazelcastServer(default_server_factory()));
+
+    // The calls would end with an exception after two minutes
+    EXPECT_EQ(boost::cv_status::no_timeout,
+              ended->wait_for(boost::chrono::seconds(60)));
+}
+
 TEST_F(IssueTest, listener_should_be_added_and_removed_with_no_free_user_thread)
 {
     HazelcastServer server(default_server_factory());

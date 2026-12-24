@@ -811,16 +811,14 @@ ClientProxy::get_serialization_service()
 boost::future<void>
 ClientProxy::destroy_remotely()
 {
-    auto clientMessage = protocol::codec::client_destroyproxy_encode(
+    auto request = protocol::codec::client_destroyproxy_encode(
       get_name(), get_service_name());
-    return spi::impl::ClientInvocation::create(
-             get_context(),
-             std::make_shared<protocol::ClientMessage>(
-               std::move(clientMessage)),
-             get_name())
-      ->invoke()
-      .then(boost::launch::sync,
-            [](boost::future<protocol::ClientMessage> f) { f.get(); });
+    auto result =
+      impl::make_decoded_result<void>([](protocol::ClientMessage&) {}, nullptr);
+    impl::ClientInvocation::invoke(
+      impl::ClientInvocation::create(get_context(), request, get_name()),
+      result);
+    return impl::future_of(std::move(result));
 }
 
 boost::future<boost::uuids::uuid>
@@ -2181,7 +2179,8 @@ ClientInvocation::ClientInvocation(
 
 ClientInvocation::~ClientInvocation()
 {
-    if (has_result_ && !result_delivered_.load(std::memory_order_relaxed)) {
+    if (!result_delivered_.load(std::memory_order_relaxed)) {
+        // Null also if the invocation was never started
         if (auto result = result_.lock()) {
             result->abandon();
         }
@@ -2192,30 +2191,22 @@ boost::future<protocol::ClientMessage>
 ClientInvocation::invoke()
 {
     assert(get_client_message());
-    get_promise();
+    auto result = make_message_result();
+    invoke(shared_from_this(), result);
+    return future_of(std::move(result));
+}
 
-    auto self = shared_from_this();
-
-    auto actual_work = [this]() {
-        start_invocation();
-        return complete_call_id_sequence();
-    };
-
-    const auto& schemas = current_message().schemas_will_be_replicated();
-
-    if (!schemas.empty()) {
-
-        return replicate_schemas(schemas)
-          .then(boost::launch::sync,
-                [actual_work, self](boost::future<void> replication) {
-                    replication.get();
-
-                    return actual_work();
-                })
-          .unwrap();
+void
+ClientInvocation::set_result(const std::shared_ptr<ClientInvocation>& self,
+                             const boost::shared_ptr<invocation_result>& result)
+{
+    self->result_ = result;
+    self->is_costly_to_deliver_ = result->is_costly_to_set();
+    if (result->is_needed_without_future()) {
+        self->kept_result_ = result;
+    } else {
+        result->set_owner(self);
     }
-
-    return actual_work();
 }
 
 void
@@ -2223,14 +2214,7 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
                          const boost::shared_ptr<invocation_result>& result,
                          bool may_block)
 {
-    self->result_ = result;
-    self->has_result_ = true;
-    self->is_costly_to_deliver_ = result->is_costly_to_set();
-    if (result->is_needed_without_future()) {
-        self->kept_result_ = result;
-    } else {
-        result->set_owner(self);
-    }
+    set_result(self, result);
 
     const auto& schemas = self->current_message().schemas_will_be_replicated();
     if (schemas.empty()) {
@@ -2307,10 +2291,6 @@ void
 ClientInvocation::deliver(
   const std::shared_ptr<protocol::ClientMessage>& response)
 {
-    if (!has_result_) {
-        get_promise().set_value(*response);
-        return;
-    }
     // Null if the future is gone: then nobody waits for the outcome
     auto result = result_.lock();
     deliver_to_result(result, [result, response](bool may_block) {
@@ -2321,10 +2301,6 @@ ClientInvocation::deliver(
 void
 ClientInvocation::deliver(boost::exception_ptr exception)
 {
-    if (!has_result_) {
-        get_promise().set_exception(std::move(exception));
-        return;
-    }
     auto result = result_.lock();
     deliver_to_result(result, [result, exception](bool may_block) {
         return !result || result->set_exception(exception, may_block);
@@ -2334,32 +2310,25 @@ ClientInvocation::deliver(boost::exception_ptr exception)
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke_urgent()
 {
-    send_urgent();
-    return complete_call_id_sequence();
-}
-
-protocol::ClientMessage
-ClientInvocation::invoke_urgent_and_wait()
-{
-    send_urgent();
-    auto response = get_promise().get_future();
-    response.wait();
-    anchor_->call_id_sequence->complete();
-    return response.get();
+    auto result = make_message_result();
+    invoke_urgent(shared_from_this(), result);
+    return future_of(std::move(result));
 }
 
 void
-ClientInvocation::send_urgent()
+ClientInvocation::invoke_urgent(
+  const std::shared_ptr<ClientInvocation>& invocation,
+  const boost::shared_ptr<invocation_result>& result)
 {
-    assert(get_client_message());
-    get_promise();
-    urgent_ = true;
+    assert(invocation->get_client_message());
+    set_result(invocation, result);
+    invocation->urgent_ = true;
 
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.forceNext())
-    auto correlation_id = anchor_->call_id_sequence->force_next();
-    current_message().set_correlation_id(correlation_id);
-    correlation_id_.store(correlation_id);
-    invoke_on_selection();
+    auto correlation_id = invocation->anchor_->call_id_sequence->force_next();
+    invocation->current_message().set_correlation_id(correlation_id);
+    invocation->correlation_id_.store(correlation_id);
+    invocation->invoke_on_selection(invocation);
 }
 
 boost::future<void>
@@ -2885,15 +2854,6 @@ ClientInvocation::copy_message()
     return std::make_shared<protocol::ClientMessage>(*get_client_message());
 }
 
-boost::promise<protocol::ClientMessage>&
-ClientInvocation::get_promise()
-{
-    if (!invocation_promise_) {
-        invocation_promise_.emplace();
-    }
-    return *invocation_promise_;
-}
-
 void
 ClientInvocation::log_exception(exception::iexception& e)
 {
@@ -3123,19 +3083,6 @@ ClientInvocation::notify_exception_with_owned_permission(
     } catch (...) {
         assert(false);
     }
-}
-
-boost::future<protocol::ClientMessage>
-ClientInvocation::complete_call_id_sequence()
-{
-    auto id_seq = anchor_->call_id_sequence;
-    auto self = shared_from_this();
-    return get_promise().get_future().then(
-      anchor_->execution_service->get_user_executor(),
-      [self, id_seq](boost::future<protocol::ClientMessage> f) {
-          id_seq->complete();
-          return f.get();
-      });
 }
 
 ClientContext&
@@ -3907,7 +3854,7 @@ listener_service_impl::deregister_listener_internal(
               listenerMessageCodec->encode_remove_request(serverRegistrationId);
             auto invocation = ClientInvocation::create(
               client_context_, request, "", subscriber);
-            invocation->invoke_urgent_and_wait();
+            invocation->invoke_urgent().get();
 
             remove_event_handler(registration->call_id, subscriber);
 
@@ -3995,7 +3942,7 @@ listener_service_impl::invoke(
       "",
       connection);
     invocation->set_event_handler(handler);
-    auto clientMessage = invocation->invoke_urgent_and_wait();
+    auto clientMessage = invocation->invoke_urgent().get();
 
     auto serverRegistrationId = codec->decode_add_response(clientMessage);
     handler->on_listener_register();
@@ -4066,6 +4013,48 @@ cluster_view_listener::cluster_view_listener(ClientContext& client_context)
 {
 }
 
+namespace {
+/// Calls a function with the outcome where it arrives. The functions must not
+/// block. So no thread of the user executor is needed.
+class registration_result final : public invocation_result
+{
+public:
+    registration_result(
+      std::function<void()> on_success,
+      std::function<void(const boost::exception_ptr&)> on_failure)
+      : on_success_(std::move(on_success))
+      , on_failure_(std::move(on_failure))
+    {
+    }
+
+    void set_owner(std::shared_ptr<void>) override {}
+
+    bool is_needed_without_future() const override { return true; }
+
+    bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
+                   bool) override
+    {
+        on_success_();
+        return true;
+    }
+
+    bool set_exception(const boost::exception_ptr& exception, bool) override
+    {
+        on_failure_(exception);
+        return true;
+    }
+
+    void abandon() override
+    {
+        on_failure_(boost::copy_exception(boost::broken_promise()));
+    }
+
+private:
+    const std::function<void()> on_success_;
+    const std::function<void(const boost::exception_ptr&)> on_failure_;
+};
+} // namespace
+
 void
 cluster_view_listener::try_register(
   std::shared_ptr<connection::Connection> connection)
@@ -4092,30 +4081,36 @@ cluster_view_listener::try_register(
     std::weak_ptr<cluster_view_listener> weak_self = shared_from_this();
     auto conn_id = connection->get_connection_id();
 
-    invocation->invoke_urgent().then(
-      boost::launch::sync,
-      [weak_self, handler, conn_id](boost::future<protocol::ClientMessage> f) {
-          auto self = weak_self.lock();
-          if (!self)
-              return;
-
-          if (f.has_value()) {
-              handler->on_listener_register();
-              return;
-          }
-
-          try {
-              f.get();
-          } catch (exception::hazelcast_client_not_active&) {
-              /**
-               * If client is shutdown, we should not retry for another
-               * connection
-               * */
-              return;
-          }
-          // completes with exception, listener needs to be reregistered
-          self->try_reregister_to_random_connection(conn_id);
-      });
+    ClientInvocation::invoke_urgent(
+      invocation,
+      boost::make_shared<registration_result>(
+        [weak_self, handler]() {
+            if (weak_self.lock()) {
+                handler->on_listener_register();
+            }
+        },
+        [weak_self, conn_id](const boost::exception_ptr& exception) {
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
+            try {
+                boost::rethrow_exception(exception);
+            } catch (exception::hazelcast_client_not_active&) {
+                // If client is shutdown, we should not retry for another
+                // connection
+                return;
+            } catch (...) {
+                // completes with exception, listener needs to be reregistered
+            }
+            // Not on the thread which received the response
+            self->client_context_.get_client_execution_service().execute(
+              [weak_self, conn_id]() {
+                  if (auto listener = weak_self.lock()) {
+                      listener->try_reregister_to_random_connection(conn_id);
+                  }
+              });
+        }));
 }
 
 void

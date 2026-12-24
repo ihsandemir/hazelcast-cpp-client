@@ -693,6 +693,23 @@ make_decoded_result(Decoder decoder,
       std::move(decoder), std::move(guard));
 }
 
+/// For a caller which reads the response itself
+struct whole_response
+{
+    protocol::ClientMessage operator()(protocol::ClientMessage& response) const
+    {
+        return response;
+    }
+};
+
+inline boost::shared_ptr<
+  decoded_invocation_result<protocol::ClientMessage, whole_response>>
+make_message_result()
+{
+    return make_decoded_result<protocol::ClientMessage>(whole_response(),
+                                                        nullptr);
+}
+
 /// @return the future of the result; to be called once
 template<typename T, typename Decoder>
 boost::future<T>
