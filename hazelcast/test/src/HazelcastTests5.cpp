@@ -4571,13 +4571,21 @@ TEST_F(client_invocation_test, keeps_a_request_given_by_reference_inside)
 
 // Requests are written by whichever thread becomes the writer of the
 // connection: the caller, or the output thread. The member applies the puts to
-// a key in the order they arrive, so the last value proves the order held.
+// a key in the order they arrive, so each put returns the value of the one
+// before it.
 TEST_F(client_invocation_test, concurrent_async_puts_keep_their_order)
 {
     auto client = new_client(get_config()).get();
     auto map = client.get_map(random_map_name()).get();
     constexpr int threads = 8;
     constexpr int puts = 2000;
+    // A member that has just started assigns its partitions at the first call,
+    // and refuses the ones which come meanwhile. Retried, they lose their turn.
+    for (int t = 0; t < threads; ++t) {
+        map->put<int, int>(t, -1).get();
+    }
+    std::atomic<int> out_of_order{ 0 };
+    std::atomic<int> not_ended{ 0 };
     std::vector<std::thread> writers;
     for (int t = 0; t < threads; ++t) {
         writers.emplace_back([&, t]() {
@@ -4586,14 +4594,23 @@ TEST_F(client_invocation_test, concurrent_async_puts_keep_their_order)
             for (int i = 0; i < puts; ++i) {
                 results.push_back(map->put<int, int>(t, i));
             }
-            for (auto& r : results) {
-                r.get();
+            for (int i = 0; i < puts; ++i) {
+                if (results[i].wait_for(boost::chrono::seconds(60)) !=
+                    boost::future_status::ready) {
+                    ++not_ended;
+                    return;
+                }
+                if (results[i].get() != boost::make_optional(i - 1)) {
+                    ++out_of_order;
+                }
             }
         });
     }
     for (auto& w : writers) {
         w.join();
     }
+    ASSERT_EQ(0, not_ended);
+    ASSERT_EQ(0, out_of_order);
     for (int t = 0; t < threads; ++t) {
         auto value = map->get<int, int>(t).get();
         ASSERT_TRUE(value.has_value());
