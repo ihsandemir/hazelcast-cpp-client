@@ -4852,9 +4852,69 @@ TEST(invocation_registry_test, keeps_invocations_whose_ids_lead_to_one_slot)
         ASSERT_TRUE(registry.erase(id));
     }
     ASSERT_TRUE(registry.snapshot().empty());
-    // A slot which became free is used again
+    // It goes on after so many
     registry.insert_or_assign(count + 1, values[0]);
     ASSERT_EQ(values[0], registry.get(count + 1));
+}
+
+TEST(invocation_registry_test, assigns_an_id_again_where_it_is)
+{
+    spi::impl::invocation_registry<int> registry;
+    auto one = std::make_shared<int>(1);
+    auto two = std::make_shared<int>(2);
+    auto three = std::make_shared<int>(3);
+
+    // In its slot
+    registry.insert_or_assign(1, one);
+    registry.insert_or_assign(1, two);
+    ASSERT_EQ(two, registry.get(1));
+    ASSERT_EQ(1, one.use_count());
+
+    // Next to it, since it leads to the same slot. It stays there when the
+    // slot is free, or it would be there twice.
+    const int64_t same_slot = 1 + (int64_t(1) << 20);
+    registry.insert_or_assign(same_slot, one);
+    ASSERT_TRUE(registry.erase(1));
+    registry.insert_or_assign(same_slot, three);
+
+    ASSERT_EQ(three, registry.get(same_slot));
+    ASSERT_EQ(1, one.use_count());
+    ASSERT_EQ(1U, registry.snapshot().size());
+    ASSERT_TRUE(registry.erase(same_slot));
+    ASSERT_EQ(nullptr, registry.get(same_slot));
+    ASSERT_EQ(1, three.use_count());
+}
+
+TEST(invocation_registry_test, serves_threads_which_meet_in_one_slot)
+{
+    spi::impl::invocation_registry<int> registry;
+    constexpr int threads = 8;
+    constexpr int64_t ids_per_thread = 20000;
+    std::atomic<int> failures{ 0 };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&, t] {
+            auto value = std::make_shared<int>(t);
+            for (int64_t i = 0; i < ids_per_thread; ++i) {
+                // More than the registry has slots apart
+                auto id = 7 + ((i * threads + t) << 20);
+                registry.insert_or_assign(id, value);
+                if (registry.get(id) != value || !registry.erase(id) ||
+                    registry.get(id)) {
+                    ++failures;
+                }
+            }
+            if (value.use_count() != 1) {
+                ++failures;
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_EQ(0, failures);
+    ASSERT_TRUE(registry.snapshot().empty());
 }
 
 TEST(invocation_registry_test, serves_threads_which_register_and_remove)
