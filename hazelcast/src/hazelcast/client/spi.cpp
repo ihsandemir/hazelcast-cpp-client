@@ -2471,6 +2471,7 @@ ClientInvocation::retry()
     // connection.
     {
         auto copy = copy_message();
+        copy->set_correlation_id(correlation_id_.load());
         std::lock_guard<std::mutex> guard(replaced_message_mutex_);
         replaced_message_ = std::move(copy);
         message_replaced_.store(true, std::memory_order_release);
@@ -2850,9 +2851,9 @@ ClientInvocation::execute()
     // old invocation slot immediately after It is important that we first
     // 'force' taking a new slot; otherwise it could be that a sneaky invocation
     // gets through that takes our slot!
-    int64_t callId = anchor_->call_id_sequence->force_next();
-    get_client_message()->set_correlation_id(callId);
-    correlation_id_.store(callId);
+    // The request gets the new id in the copy that retry() sends: a writer may
+    // still send this one.
+    correlation_id_.store(anchor_->call_id_sequence->force_next());
 
     // we release the old slot
     anchor_->call_id_sequence->complete();

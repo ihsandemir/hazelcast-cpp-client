@@ -4732,6 +4732,34 @@ TEST_F(
     client.shutdown().get();
 }
 
+// The writer of a closed connection can still have the request in its queue
+// while the call is retried, or be sending it
+TEST_F(client_invocation_test,
+       a_retry_leaves_the_request_it_sent_before_as_it_is)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    // The member does not answer, since nothing is offered to the queue
+    auto request = protocol::codec::queue_take_encode("never-offered-to");
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "queue", 0);
+    auto result = invocation->invoke();
+    auto sent = invocation->get_client_message();
+    const auto id = sent->get_correlation_id();
+
+    invocation->notify_exception(
+      id, std::make_exception_ptr(exception::io("test", "retry the call")));
+
+    ASSERT_EQ(id, sent->get_correlation_id());
+    auto id_of_retry = [&]() {
+        return invocation->get_client_message()->get_correlation_id();
+    };
+    ASSERT_TRUE_EVENTUALLY(id_of_retry() != id);
+    ASSERT_EQ(id, sent->get_correlation_id());
+    client.shutdown().get();
+    ASSERT_THROW(result.get(), exception::hazelcast_client_not_active);
+}
+
 TEST_F(client_invocation_test, shutdown_fails_a_call_that_waits_for_a_backup)
 {
     auto client = new_client(get_config()).get();
