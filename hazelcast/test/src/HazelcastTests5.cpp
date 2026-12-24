@@ -6625,6 +6625,89 @@ TEST_F(continuation_reader_test, shows_the_continuation_a_failure_to_decode)
     ASSERT_TRUE(with_reader.get());
 }
 
+TEST_F(continuation_reader_test, shows_a_late_continuation_a_failure_to_decode)
+{
+    auto result = make_result(
+      [](protocol::ClientMessage&) -> int {
+          throw std::runtime_error("bad response");
+      },
+      guard_);
+    auto future = spi::impl::future_of(result);
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_TRUE(future
+                  .then(boost::launch::sync,
+                        [](boost::future<int> f) { return f.has_exception(); })
+                  .get());
+}
+
+TEST_F(continuation_reader_test, then_decodes_only_for_what_it_runs_itself)
+{
+    // The proxy of a CP semaphore waits for a request in its decoder
+    std::atomic<int> decoded{ 0 };
+    std::thread::id decoded_on;
+    auto make_ready = [&] {
+        auto result = make_result(
+          [&](protocol::ClientMessage&) {
+              ++decoded;
+              decoded_on = std::this_thread::get_id();
+              return 7;
+          },
+          guard_);
+        EXPECT_TRUE(result->set_value(response_, false));
+        return spi::impl::future_of(result);
+    };
+    auto me = std::this_thread::get_id();
+
+    auto sync = make_ready().then(boost::launch::sync,
+                                  [](boost::future<int> f) { return f.get(); });
+    ASSERT_EQ(1, decoded);
+    ASSERT_EQ(me, decoded_on);
+    ASSERT_EQ(7, sync.get());
+
+    auto async = make_ready().then(
+      boost::launch::async, [](boost::future<int> f) { return f.get(); });
+    ASSERT_EQ(7, async.get());
+    ASSERT_NE(me, decoded_on);
+
+    util::hz_thread_pool executor(1);
+    decoded_on = me;
+    auto own =
+      make_ready().then(executor, [](boost::future<int> f) { return f.get(); });
+    ASSERT_EQ(7, own.get());
+    ASSERT_NE(me, decoded_on);
+
+    decoded = 0;
+    auto deferred = make_ready().then(
+      boost::launch::deferred, [](boost::future<int> f) { return f.get(); });
+    ASSERT_EQ(0, decoded);
+    ASSERT_EQ(7, deferred.get());
+    ASSERT_EQ(1, decoded);
+}
+
+TEST_F(continuation_reader_test, ends_an_unwrapped_future_that_fails_to_decode)
+{
+    // The second response is there before the first one
+    auto second = make_result(
+      [](protocol::ClientMessage&) -> int {
+          throw std::runtime_error("bad response");
+      },
+      guard_);
+    ASSERT_TRUE(second->set_value(response_, false));
+    auto future = spi::impl::future_of(result_)
+                    .then(boost::launch::sync,
+                          [second](boost::future<int>) {
+                              return spi::impl::future_of(second);
+                          })
+                    .unwrap();
+
+    ASSERT_TRUE(result_->set_value(response_, true));
+
+    ASSERT_EQ(boost::future_status::ready,
+              future.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(future.get(), std::runtime_error);
+}
+
 TEST_F(continuation_reader_test, counts_the_call_as_awaited_once)
 {
     using spi::impl::call_pattern;

@@ -158,6 +158,12 @@ public:
                   reader_of_continuation{ this->weak_from_this(),
                                           continuation.get() };
             }
+        } else if (continuation->policy_ == boost::launch::none) {
+            // With launch::sync or of an unwrap(): it is launched right here.
+            // The state of an unwrap() is never ready if the value throws when
+            // it is read. The others decode the value where they run: that may
+            // wait for another request, which then() must not.
+            decode_outcome();
         }
         boost::detail::shared_state<T>::set_continuation_ptr(
           std::move(continuation), lock);
@@ -414,7 +420,9 @@ struct caller_changer
  * intermediate future is needed, and a thread waiting on the future is woken up
  * directly by the thread which received the response. If a continuation is
  * attached before the response arrives, the value is decoded before the
- * continuation runs.
+ * continuation is launched. If the response is there already, that is so for a
+ * continuation with launch::sync; the others decode the value when they read
+ * it.
  *
  * The result is the shared state of the future, so a call allocates one object
  * for both. The future owns it; the invocation refers to it weakly, and the
