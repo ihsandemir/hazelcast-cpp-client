@@ -100,6 +100,7 @@ public:
     ~BaseSocket() override
     {
         clear_batch();
+        release_all(taken_);
         delete_queued_entries();
     }
 
@@ -261,7 +262,7 @@ protected:
     }
 
     // @return true if there is nothing left to do for the writer
-    bool stop_writing() { return write_queue_.stop_writer(); }
+    bool stop_writing() { return !taken_ && write_queue_.stop_writer(); }
 
     // Called by the writer on the thread of the caller. Writes as much as the
     // socket accepts. @return false if the strand has to continue the write.
@@ -273,7 +274,7 @@ protected:
         std::size_t written = 0;
         {
             std::lock_guard<std::mutex> guard(close_mutex_);
-            written = send_now(socket_, batch_buffers_, ec);
+            written = send_now(socket_, unsent(), ec);
         }
         if (!consume(written)) {
             return false;
@@ -283,21 +284,35 @@ protected:
         return stop_writing();
     }
 
-    // Drops the written bytes from the batch. @return true if all are written
+    // A buffer sequence of asio, which copies it for each write
+    struct buffer_range
+    {
+        const boost::asio::const_buffer* first;
+        const boost::asio::const_buffer* last;
+
+        const boost::asio::const_buffer* begin() const { return first; }
+        const boost::asio::const_buffer* end() const { return last; }
+    };
+
+    // The part of the batch that is not written yet
+    buffer_range unsent() const
+    {
+        const auto* buffers = batch_buffers_.data();
+        return { buffers + sent_buffers_, buffers + batch_buffers_.size() };
+    }
+
+    // Takes note of the written bytes. @return true if the batch is written
     bool consume(std::size_t written)
     {
-        std::size_t done = 0;
-        while (done < batch_buffers_.size() &&
-               written >= batch_buffers_[done].size()) {
-            written -= batch_buffers_[done++].size();
+        while (sent_buffers_ < batch_buffers_.size() &&
+               written >= batch_buffers_[sent_buffers_].size()) {
+            written -= batch_buffers_[sent_buffers_++].size();
         }
-        batch_buffers_.erase(batch_buffers_.begin(),
-                             batch_buffers_.begin() + done);
-        if (!batch_buffers_.empty()) {
-            batch_buffers_.front() += written;
-            return false;
+        if (sent_buffers_ == batch_buffers_.size()) {
+            return true;
         }
-        return true;
+        batch_buffers_[sent_buffers_] += written;
+        return false;
     }
 
     // A plain socket is written on a strand of its own, on another thread than
@@ -310,17 +325,16 @@ protected:
                  : socket_strand_;
     }
 
-    static std::size_t send_now(
-      boost::asio::ip::tcp::socket& s,
-      const std::vector<boost::asio::const_buffer>& buffers,
-      boost::system::error_code& ec)
+    static std::size_t send_now(boost::asio::ip::tcp::socket& s,
+                                const buffer_range& buffers,
+                                boost::system::error_code& ec)
     {
         return s.write_some(buffers, ec);
     }
 
     template<typename S>
     static std::size_t send_now(S&,
-                                const std::vector<boost::asio::const_buffer>&,
+                                const buffer_range&,
                                 boost::system::error_code&)
     {
         return 0;
@@ -333,23 +347,27 @@ protected:
         }
         drain_batch_.clear();
         batch_buffers_.clear();
+        sent_buffers_ = 0;
     }
 
     // Called by the writer: drain lock-free queue, batch into scatter-gather
-    // buffers
+    // buffers. What does not fit into the batch waits for the next one: then
+    // its requests are released as they are written, and the other connections
+    // of the thread get their turn.
     void fill_batch()
     {
-        for (auto* e = write_queue_.take_all(); e; e = e->next) {
-            drain_batch_.push_back(e);
+        if (!taken_) {
+            taken_ = write_queue_.take_all();
         }
 
         // Correlation IDs already set and registered in global map by
         // caller thread (in invoke() + send()), matching Java client pattern.
         // Build scatter-gather buffers for batch write.
-        batch_buffers_.clear();
-        for (auto* entry : drain_batch_) {
-            auto& datas = entry->message->get_buffer();
-            for (const auto& data : datas) {
+        while (taken_ && batch_buffers_.size() < MAX_BATCH_BUFFERS) {
+            auto* entry = taken_;
+            taken_ = entry->next;
+            drain_batch_.push_back(entry);
+            for (const auto& data : entry->message->get_buffer()) {
                 batch_buffers_.emplace_back(data.data(), data.size());
             }
         }
@@ -377,7 +395,7 @@ protected:
             return;
         }
         socket_.async_write_some(
-          batch_buffers_,
+          unsent(),
           boost::asio::bind_executor(
             write_strand(),
             [this, connection](const boost::system::error_code& ec,
@@ -594,7 +612,7 @@ protected:
             // One call sends 64 buffers at most, so go on until the socket is
             // full: waiting for it needs a turn of the thread that reads
             do {
-                written = send_now(socket_, batch_buffers_, ec);
+                written = send_now(socket_, unsent(), ec);
                 done = consume(written);
             } while (!done && !ec);
             if (done || ec == boost::asio::error::would_block) {
@@ -626,7 +644,7 @@ protected:
             auto go_on = [this, connection]() {
                 flush_write_queue(connection);
             };
-            if (!pause_.start(write_strand(), go_on)) {
+            if (taken_ || !pause_.start(write_strand(), go_on)) {
                 boost::asio::post(write_strand(), go_on);
             }
         }
@@ -636,6 +654,7 @@ protected:
                     const boost::system::error_code& ec)
     {
         clear_batch();
+        release_all(taken_);
         connection->close(
           (boost::format("Error %1% during batch write on connection %2%") %
            ec % *connection)
@@ -648,10 +667,16 @@ protected:
     // The invocations of the entries are notified by the connection
     void delete_queued_entries()
     {
-        for (auto* e = write_queue_.take_all(); e;) {
-            auto* next = e->next;
-            OutboundEntry::release(e);
-            e = next;
+        auto* entries = write_queue_.take_all();
+        release_all(entries);
+    }
+
+    static void release_all(OutboundEntry*& first)
+    {
+        while (first) {
+            auto* entry = first;
+            first = entry->next;
+            OutboundEntry::release(entry);
         }
     }
 
@@ -681,10 +706,19 @@ protected:
     // User threads push, the writer drains
     outbound_queue write_queue_;
 
-    // State of the writer for batch writing
+    // A batch ends when it has so many. A busy connection has some tens at
+    // once.
+    static constexpr std::size_t MAX_BATCH_BUFFERS = 1024;
+
     std::mutex close_mutex_;
+
+    // State of the writer for batch writing
+    // Taken from the queue and not in the batch yet, linked through next
+    OutboundEntry* taken_{ nullptr };
     std::vector<OutboundEntry*> drain_batch_;
     std::vector<boost::asio::const_buffer> batch_buffers_;
+    // How many of the buffers are written
+    std::size_t sent_buffers_{ 0 };
 };
 } // namespace socket
 } // namespace internal

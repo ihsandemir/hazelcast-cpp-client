@@ -935,6 +935,67 @@ TEST_F(RingbufferTest, readManyAsync_withFilter)
 namespace hazelcast {
 namespace client {
 namespace test {
+namespace {
+std::vector<byte>
+value_of_large_batch(int i)
+{
+    const std::size_t sizes[]{ 1, 8192, 100, 16384, 3, 16385, 700 };
+    std::vector<byte> value(i % 100 == 0 ? 200000 + i : sizes[i % 7]);
+    for (std::size_t p = 0; p < value.size(); ++p) {
+        value[p] = static_cast<byte>(i * 31 + p * 7 + p / 251);
+    }
+    return value;
+}
+
+// Starts so many calls at once that the requests for a member do not fit into
+// one batch, and a batch not into one send. The sizes make a send end within a
+// value now and then: some are around what goes into one TLS record, and some
+// are larger than the send buffer of the socket. Each value has bytes of its
+// own, so one that is lost, sent twice or out of place shows.
+void
+check_large_batch(hazelcast_client& client)
+{
+    auto map = client.get_map("large_batch").get();
+    constexpr int calls = 4000;
+
+    std::vector<boost::future<void>> puts;
+    puts.reserve(calls);
+    for (int i = 0; i < calls; ++i) {
+        puts.push_back(map->set(i, value_of_large_batch(i)));
+    }
+    for (auto& put : puts) {
+        ASSERT_EQ(boost::future_status::ready,
+                  put.wait_for(boost::chrono::seconds(120)));
+        ASSERT_NO_THROW(put.get());
+    }
+
+    for (int i = 0; i < calls; ++i) {
+        auto value = map->get<int, std::vector<byte>>(i).get();
+        ASSERT_TRUE(value) << "value " << i;
+        ASSERT_TRUE(value_of_large_batch(i) == *value) << "value " << i;
+    }
+}
+
+// Writes and reads a value that is many times the buffers of the socket.
+void
+check_large_value(client_config config)
+{
+    config.get_network_config().get_socket_options().set_buffer_size_in_bytes(
+      16 * 1024);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map("large_value").get();
+    const std::vector<byte> value(1024 * 1024, 7);
+    auto put = map->set(1, value);
+    ASSERT_EQ(boost::future_status::ready,
+              put.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(put.get());
+    auto read = map->get<int, std::vector<byte>>(1).get();
+    ASSERT_TRUE(read);
+    ASSERT_TRUE(value == *read);
+    client.shutdown().get();
+}
+} // namespace
+
 #ifdef HZ_BUILD_WITH_SSL
 class ssl_test_base : public ClientTest
 {
@@ -1131,6 +1192,27 @@ TEST_F(ssl_test, connect_without_any_certificate_if_no_verify_none)
     boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12);
     config.get_network_config().get_ssl_config().set_context(std::move(ctx));
     start_and_verify_client(std::move(config));
+}
+
+TEST_F(ssl_test, writes_more_at_once_than_one_batch_takes)
+{
+    HazelcastServerFactory f(server1_ssl_xml);
+    HazelcastServer instance(f);
+    auto get_tls_config = []() {
+        boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12_client);
+        ctx.set_verify_mode(boost::asio::ssl::verify_peer);
+        ctx.load_verify_file(server1_public_key);
+        auto config = new_client_config();
+        config.get_network_config().get_ssl_config().set_context(
+          std::move(ctx));
+        return config;
+    };
+
+    auto client = new_client(get_tls_config()).get();
+    check_large_batch(client);
+    client.shutdown().get();
+
+    check_large_value(get_tls_config());
 }
 
 // Accepts TCP connections and never sends a byte, so a TLS handshake with it
@@ -1559,6 +1641,17 @@ TEST_F(ClientConnectionTest, a_client_without_a_connection_timeout_connects)
 
     ASSERT_TRUE(client.get_lifecycle_service().is_running());
     client.shutdown().get();
+}
+
+TEST_F(ClientConnectionTest, writes_more_at_once_than_one_batch_takes)
+{
+    HazelcastServer instance(default_server_factory());
+
+    auto client = new_client(get_config()).get();
+    check_large_batch(client);
+    client.shutdown().get();
+
+    check_large_value(get_config());
 }
 
 TEST_F(ClientConnectionTest, testTcpSocketTimeoutToOutsideNetwork)
