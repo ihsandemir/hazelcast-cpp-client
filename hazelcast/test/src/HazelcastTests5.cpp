@@ -6380,6 +6380,424 @@ TEST_F(decoded_invocation_result_test,
 }
 
 /**
+ * A thread reads the value of a continuation before the outcome is there.
+ */
+class continuation_reader_test : public decoded_invocation_result_test
+{
+protected:
+    using result_ptr =
+      boost::shared_ptr<spi::impl::decoded_invocation_result<int, decoder_t>>;
+
+    continuation_reader_test()
+      : result_(
+          make_result([](protocol::ClientMessage&) { return 7; }, guard_))
+    {
+    }
+
+    /**
+     * A reader takes its continuation off the result right before it waits.
+     * @return whether no more than the count are left within two minutes
+     */
+    static bool continuations_left(const result_ptr& result, std::size_t count)
+    {
+        auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::minutes(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                boost::lock_guard<boost::mutex> lock(result->mutex);
+                if (result->continuations.size() <= count) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+
+    /// A thread which ends even if the test failed before the delivery
+    template<typename Thread>
+    class joined
+    {
+    public:
+        template<typename F>
+        joined(result_ptr result, F f)
+          : result_(std::move(result))
+          , thread_(std::move(f))
+        {
+        }
+
+        joined(joined&&) = default;
+
+        ~joined() { join(); }
+
+        void join()
+        {
+            if (thread_.joinable()) {
+                // Does nothing if there is an outcome
+                result_->abandon();
+                thread_.join();
+            }
+        }
+
+        Thread& get() { return thread_; }
+
+    private:
+        result_ptr result_;
+        Thread thread_;
+    };
+
+    boost::future<int> attach(const result_ptr& result)
+    {
+        return spi::impl::future_of(result).then(
+          boost::launch::sync, [this](boost::future<int> f) {
+              ++calls_;
+              ran_on_ = std::this_thread::get_id();
+              return f.get() + 1;
+          });
+    }
+
+    void read(boost::future<int>& future)
+    {
+        reader_ = std::this_thread::get_id();
+        try {
+            value_ = future.get();
+        } catch (boost::thread_interrupted&) {
+            interrupted_ = true;
+        } catch (boost::broken_promise&) {
+            broken_ = true;
+        } catch (std::runtime_error&) {
+            failed_ = true;
+        }
+    }
+
+    /// Delivers the response as soon as the reader waits
+    joined<std::thread> respond(const result_ptr& result)
+    {
+        return { result, [this, result]() {
+                    EXPECT_TRUE(continuations_left(result, 0));
+                    EXPECT_TRUE(result->set_value(response_, false));
+                } };
+    }
+
+    result_ptr result_;
+    std::atomic<int> calls_{ 0 };
+    std::thread::id ran_on_;
+    std::thread::id reader_;
+    int value_{ 0 };
+    bool interrupted_{ false };
+    bool broken_{ false };
+    bool failed_{ false };
+};
+
+TEST_F(continuation_reader_test, runs_the_continuation_itself)
+{
+    auto future = attach(result_);
+    joined<std::thread> reader(result_, [&] { read(future); });
+    ASSERT_TRUE(continuations_left(result_, 0));
+
+    ASSERT_TRUE(result_->set_value(response_, false));
+
+    reader.join();
+    ASSERT_EQ(8, value_);
+    ASSERT_EQ(1, calls_);
+    ASSERT_EQ(reader_, ran_on_);
+}
+
+TEST_F(continuation_reader_test, runs_the_continuation_on_a_boost_thread)
+{
+    auto future = attach(result_);
+    joined<boost::thread> reader(result_, [&] { read(future); });
+    ASSERT_TRUE(continuations_left(result_, 0));
+
+    ASSERT_TRUE(result_->set_value(response_, false));
+
+    reader.join();
+    ASSERT_EQ(8, value_);
+    ASSERT_EQ(1, calls_);
+    ASSERT_EQ(reader_, ran_on_);
+}
+
+TEST_F(continuation_reader_test, gets_the_exception_of_the_call)
+{
+    auto future = attach(result_);
+    joined<std::thread> reader(result_, [&] { read(future); });
+    ASSERT_TRUE(continuations_left(result_, 0));
+
+    ASSERT_TRUE(result_->set_exception(
+      boost::copy_exception(std::runtime_error("failed")), false));
+
+    reader.join();
+    ASSERT_TRUE(failed_);
+    ASSERT_EQ(1, calls_);
+}
+
+TEST_F(continuation_reader_test, wakes_up_when_the_result_is_abandoned)
+{
+    auto future = attach(result_);
+    joined<std::thread> reader(result_, [&] { read(future); });
+    ASSERT_TRUE(continuations_left(result_, 0));
+
+    result_->abandon();
+
+    reader.join();
+    ASSERT_TRUE(broken_);
+    ASSERT_EQ(1, calls_);
+}
+
+TEST_F(continuation_reader_test, leaves_the_continuation_when_interrupted)
+{
+    auto future = attach(result_);
+    joined<boost::thread> reader(result_, [&] { read(future); });
+    ASSERT_TRUE(continuations_left(result_, 0));
+    reader.get().interrupt();
+    reader.get().join();
+    ASSERT_TRUE(interrupted_);
+    ASSERT_EQ(0, calls_);
+
+    ASSERT_FALSE(result_->set_value(response_, false));
+    ASSERT_TRUE(result_->set_value(response_, true));
+
+    ASSERT_EQ(1, calls_);
+    ASSERT_EQ(std::this_thread::get_id(), ran_on_);
+}
+
+TEST_F(continuation_reader_test, comes_between_the_two_calls_of_a_delivery)
+{
+    auto future = attach(result_);
+    ASSERT_FALSE(result_->set_value(response_, false));
+    joined<std::thread> reader(result_, [&] { read(future); });
+    ASSERT_TRUE(continuations_left(result_, 0));
+
+    ASSERT_TRUE(result_->set_value(response_, true));
+
+    reader.join();
+    ASSERT_EQ(8, value_);
+    ASSERT_EQ(1, calls_);
+    ASSERT_EQ(reader_, ran_on_);
+}
+
+TEST_F(continuation_reader_test, a_wait_with_a_limit_runs_no_continuation)
+{
+    auto future = attach(result_);
+
+    ASSERT_EQ(boost::future_status::timeout,
+              future.wait_for(boost::chrono::milliseconds(10)));
+    ASSERT_FALSE(result_->set_value(response_, false));
+    ASSERT_EQ(0, calls_);
+
+    ASSERT_TRUE(result_->set_value(response_, true));
+    ASSERT_EQ(boost::future_status::ready,
+              future.wait_for(boost::chrono::milliseconds(10)));
+    ASSERT_EQ(8, future.get());
+}
+
+TEST_F(continuation_reader_test, gets_what_the_continuation_throws)
+{
+    auto future = spi::impl::future_of(result_).then(
+      boost::launch::sync, [](boost::future<int> f) -> int {
+          f.get();
+          throw std::runtime_error("continuation");
+      });
+    auto responder = respond(result_);
+
+    ASSERT_THROW(future.get(), std::runtime_error);
+}
+
+TEST_F(continuation_reader_test, shows_the_continuation_a_failure_to_decode)
+{
+    auto fails = [](protocol::ClientMessage&) -> int {
+        throw std::runtime_error("bad response");
+    };
+    auto attach_to = [](const result_ptr& result) {
+        return spi::impl::future_of(result).then(
+          boost::launch::sync,
+          [](boost::future<int> f) { return f.has_exception(); });
+    };
+    // Run by the thread which delivers the response, and by the reader
+    auto result = make_result(fails, guard_);
+    auto without_reader = attach_to(result);
+    ASSERT_TRUE(result->set_value(response_, true));
+    ASSERT_TRUE(without_reader.get());
+
+    result = make_result(fails, guard_);
+    auto with_reader = attach_to(result);
+    auto responder = respond(result);
+    ASSERT_TRUE(with_reader.get());
+}
+
+TEST_F(continuation_reader_test, counts_the_call_as_awaited_once)
+{
+    using spi::impl::call_pattern;
+    auto future = attach(result_);
+    bool one_of_many = false;
+    // A new thread has no calls yet
+    joined<std::thread> reader(result_, [&] {
+        const int64_t now = 1000;
+        for (int i = 0; i < 3; ++i) {
+            call_pattern::is_one_of_many(now);
+        }
+        read(future);
+        call_pattern::awaited();
+        // One of the three is not read yet
+        one_of_many = call_pattern::is_one_of_many(now);
+    });
+    ASSERT_TRUE(continuations_left(result_, 0));
+    ASSERT_TRUE(result_->set_value(response_, false));
+
+    reader.join();
+    ASSERT_EQ(8, value_);
+    ASSERT_TRUE(one_of_many);
+}
+
+TEST_F(continuation_reader_test, leaves_the_thread_to_launch_async)
+{
+    auto future = spi::impl::future_of(result_).then(
+      boost::launch::async, [this](boost::future<int> f) {
+          ran_on_ = std::this_thread::get_id();
+          return f.get();
+      });
+    auto responder = respond(result_);
+
+    ASSERT_EQ(7, future.get());
+
+    ASSERT_NE(std::this_thread::get_id(), ran_on_);
+}
+
+TEST_F(continuation_reader_test, leaves_the_thread_to_launch_deferred)
+{
+    auto future = spi::impl::future_of(result_).then(
+      boost::launch::deferred, [this](boost::future<int> f) {
+          ran_on_ = std::this_thread::get_id();
+          return f.get();
+      });
+    auto responder = respond(result_);
+
+    ASSERT_EQ(7, future.get());
+
+    ASSERT_EQ(std::this_thread::get_id(), ran_on_);
+}
+
+TEST_F(continuation_reader_test, leaves_the_thread_to_the_executor_of_the_user)
+{
+    std::thread::id executor_thread;
+    boost::latch known(1);
+    util::hz_thread_pool executor(1);
+    executor.submit([&]() {
+        executor_thread = std::this_thread::get_id();
+        known.count_down();
+    });
+    known.wait();
+    auto future = spi::impl::future_of(result_).then(
+      executor, [this](boost::future<int> f) {
+          ran_on_ = std::this_thread::get_id();
+          return f.get();
+      });
+    auto responder = respond(result_);
+
+    ASSERT_EQ(7, future.get());
+
+    ASSERT_EQ(executor_thread, ran_on_);
+}
+
+TEST_F(continuation_reader_test, leaves_the_other_continuation_of_a_shared_one)
+{
+    auto shared = spi::impl::future_of(result_).share();
+    std::thread::id first_ran_on;
+    auto first =
+      shared.then(boost::launch::sync, [&](boost::shared_future<int> f) {
+          first_ran_on = std::this_thread::get_id();
+          return f.get();
+      });
+    auto second =
+      shared.then(boost::launch::sync, [&](boost::shared_future<int> f) {
+          ran_on_ = std::this_thread::get_id();
+          return f.get();
+      });
+    joined<std::thread> reader(result_, [&] { read(second); });
+    ASSERT_TRUE(continuations_left(result_, 1));
+
+    // The first continuation has no reader
+    ASSERT_FALSE(result_->set_value(response_, false));
+    ASSERT_TRUE(result_->set_value(response_, true));
+
+    reader.join();
+    ASSERT_EQ(7, value_);
+    ASSERT_EQ(7, first.get());
+    ASSERT_EQ(std::this_thread::get_id(), first_ran_on);
+    ASSERT_EQ(reader_, ran_on_);
+}
+
+TEST_F(continuation_reader_test, touches_no_state_that_another_thread_uses)
+{
+    // As the state of an unwrap(), which another thread may read already when
+    // it is attached to the second future
+    auto used = boost::make_shared<spi::impl::direct_state<int>>();
+    boost::unique_lock<boost::mutex> in_use(used->mutex);
+    std::thread([&] {
+        boost::unique_lock<boost::mutex> lock(result_->mutex);
+        result_->set_continuation_ptr(used, lock);
+    }).join();
+
+    ASSERT_TRUE(used->callback.empty());
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST_F(continuation_reader_test,
+       reads_an_unwrapped_future_during_the_first_call)
+{
+    constexpr int MAX_ROUNDS = 100000;
+    using state_ptr = boost::shared_ptr<spi::impl::direct_state<int>>;
+    state_ptr first;
+    state_ptr second;
+    std::atomic<int> started{ 0 };
+    std::atomic<int> ended{ 0 };
+    std::thread responder([&] {
+        for (int round = 1;; ++round) {
+            while (started < round) {
+                std::this_thread::yield();
+            }
+            if (started > MAX_ROUNDS) {
+                return;
+            }
+            // Runs the continuation, which attaches the state of the unwrap()
+            first->set_value(1, true);
+            if (!second->set_value(7, false)) {
+                second->set_value(7, true);
+            }
+            ended = round;
+        }
+    });
+
+    int wrong = 0;
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (int round = 1;
+         round <= MAX_ROUNDS && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        first = boost::make_shared<spi::impl::direct_state<int>>();
+        second = boost::make_shared<spi::impl::direct_state<int>>();
+        auto next = second;
+        auto future = spi::impl::future_of(first)
+                        .then(boost::launch::sync,
+                              [next](boost::future<int>) {
+                                  return spi::impl::future_of(next);
+                              })
+                        .unwrap();
+        started = round;
+        for (std::atomic<int> pause{ round % 500 }; pause > 0; --pause) {
+        }
+        wrong += future.get() != 7;
+        while (ended < round) {
+            std::this_thread::yield();
+        }
+    }
+    started = MAX_ROUNDS + 1;
+
+    responder.join();
+    ASSERT_EQ(0, wrong);
+}
+
+/**
  * A result whose decoder fills a container of the caller.
  */
 class caller_changer_test : public ::testing::Test

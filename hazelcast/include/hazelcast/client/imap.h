@@ -1308,7 +1308,8 @@ protected:
             throw;
         }
         near_cache->clear();
-        // As in near_cache_write; the continuation runs on the user executor
+        // As in near_cache_write; the continuation runs on the user executor or
+        // on the thread which reads the value
         return call.then(boost::launch::sync,
                          [near_cache](boost::future<result_type> f) {
                              near_cache->clear();

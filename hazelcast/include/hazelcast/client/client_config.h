@@ -346,6 +346,15 @@ public:
     /**
      * Sets Client side Executor pool size.
      *
+     * The threads of this pool run the continuations which are attached to the
+     * future of a call with boost::launch::sync, if the result is not there
+     * yet. A thread which calls get() of the boost::future of the continuation
+     * usually runs it itself, so data of the thread and locks it holds are
+     * those of the caller. An interruption of that boost::thread can end the
+     * continuation, and the shutdown of the client does not wait for it. With
+     * wait(), wait_for(), a boost::shared_future, unwrap() or a chain of
+     * continuations the pool can run it as well: do not rely on the thread.
+     *
      * \param executorPoolSize pool size
      * \return configured client_config for chaining
      */

@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -135,6 +136,33 @@ public:
         return boost::detail::shared_state<T>::get_sh(lock);
     }
 
+    /**
+     * A thread which reads the value of the continuation has nothing to do
+     * until the continuation has run, so it runs the continuation itself: see
+     * run_for_reader. Boost calls the wait callback of a state before a thread
+     * waits for it.
+     */
+    void set_continuation_ptr(
+      boost::detail::shared_state_base::continuation_ptr_type continuation,
+      boost::unique_lock<boost::mutex>& lock) override
+    {
+        if (!this->done) {
+            // The state of an unwrap() is attached to its second future when
+            // another thread may already wait for it. Boost locks the mutex of
+            // a continuation before the one of its parent, so this must not
+            // block. Without the callback the user executor runs it.
+            boost::unique_lock<boost::mutex> own(continuation->mutex,
+                                                 boost::try_to_lock);
+            if (own.owns_lock()) {
+                continuation->callback =
+                  reader_of_continuation{ this->weak_from_this(),
+                                          continuation.get() };
+            }
+        }
+        boost::detail::shared_state<T>::set_continuation_ptr(
+          std::move(continuation), lock);
+    }
+
 protected:
     /**
      * set_value_deferred, but it constructs the value in the state. With Boost
@@ -162,6 +190,13 @@ protected:
         return wait_word_.exchange(2, std::memory_order_release) == 1;
     }
 
+    /**
+     * Called with the mutex held and the outcome there, before a continuation
+     * is launched on a thread which may block: decodes the value, so that the
+     * continuation sees a failure of that as the exception of its future.
+     */
+    virtual void decode_outcome() {}
+
     /// Whether a thread sleeps in the get. Called with the mutex held.
     bool reader_sleeps() const
     {
@@ -187,7 +222,9 @@ protected:
      */
     void sleep_until_outcome(boost::unique_lock<boost::mutex>& lock)
     {
-        call_pattern::awaited();
+        if (!was_awaited_) {
+            call_pattern::awaited();
+        }
 #ifdef __linux__
         if (this->done || this->is_deferred_ || this->callback ||
             boost::this_thread::interruption_enabled()) {
@@ -235,9 +272,81 @@ protected:
     }
 
 private:
+    /// The wait callback of a continuation
+    struct reader_of_continuation
+    {
+        void operator()() const
+        {
+            // Boost marks the state as read before the get of a boost::future
+            // waits. A wait which may end before the continuation has run,
+            // such as wait_for, does not do that.
+            if (continuation->is_valid_) {
+                return;
+            }
+            if (auto parent = state.lock()) {
+                static_cast<invocation_state*>(parent.get())
+                  ->run_for_reader(continuation);
+            }
+        }
+
+        boost::weak_ptr<boost::detail::shared_state_base> state;
+        /// It owns this callback
+        boost::detail::shared_state_base* continuation;
+    };
+
+    /**
+     * Waits for the outcome and runs the continuation on this thread, whose
+     * code waits for exactly that. So the outcome needs no user executor
+     * thread, and the thread which received the response has only this one to
+     * wake up. Does nothing if another thread is about to run the continuation.
+     */
+    void run_for_reader(boost::detail::shared_state_base* continuation)
+    {
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        auto place = std::find_if(
+          this->continuations.begin(),
+          this->continuations.end(),
+          [continuation](
+            const boost::detail::shared_state_base::continuation_ptr_type&
+              each) { return each.get() == continuation; });
+        if (place == this->continuations.end()) {
+            return;
+        }
+        auto taken = std::move(*place);
+        this->continuations.erase(place);
+        sleep_until_outcome(lock);
+        // The continuation reads the value on this thread, which is the same
+        // call and not another one
+        was_awaited_ = true;
+        try {
+            this->wait_internal(lock, false);
+        } catch (...) {
+            // The thread was interrupted
+            if (!this->done) {
+                this->continuations.push_back(std::move(taken));
+                throw;
+            }
+            launch(*taken, lock);
+            throw;
+        }
+        launch(*taken, lock);
+    }
+
+    /// @param lock holds the mutex; released when the function returns
+    void launch(boost::detail::shared_state_base& continuation,
+                boost::unique_lock<boost::mutex>& lock)
+    {
+        decode_outcome();
+        lock.unlock();
+        continuation.launch_continuation();
+    }
+
     /// 0: no reader sleeps on this word, 1: at least one does, 2: the outcome
     /// is there. Changed only with the mutex held.
     std::atomic<std::int32_t> wait_word_{ 0 };
+    /// Whether the thread which runs the continuation counted the call as
+    /// awaited. Guarded by the mutex.
+    bool was_awaited_{ false };
 };
 
 /**
@@ -304,7 +413,8 @@ struct caller_changer
  * received the response neither decodes nor allocates the value. No
  * intermediate future is needed, and a thread waiting on the future is woken up
  * directly by the thread which received the response. If a continuation is
- * attached, the value is decoded before the continuation runs.
+ * attached before the response arrives, the value is decoded before the
+ * continuation runs.
  *
  * The result is the shared state of the future, so a call allocates one object
  * for both. The future owns it; the invocation refers to it weakly, and the
@@ -503,6 +613,20 @@ private:
             // An exception is thrown by the get of the state, which follows
             this->wait_internal(lock, false);
         }
+        decode_response();
+    }
+
+    void decode_outcome() override
+    {
+        try {
+            decode_response();
+        } catch (...) {
+            // It is the exception of the state now
+        }
+    }
+
+    void decode_response()
+    {
         if (!response_) {
             return;
         }

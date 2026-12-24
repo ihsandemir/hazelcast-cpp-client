@@ -3379,6 +3379,8 @@ TEST(AutoBatcherTest, aContinuationDoesNotRunOnTheThreadWhichDeliversTheBatch)
 
     fetches.handlers[0].first(impl::id_batch(10, 1, 3));
 
+    // This thread would run the continuation itself in the get
+    runs_on.wait();
     ASSERT_NE(std::this_thread::get_id(), runs_on.get());
 }
 

@@ -1066,6 +1066,16 @@ client.shutdown().get();
 
 If you do not call the shutdown method, the client is shut down when the last copy of the `hazelcast_client` object is destroyed. The destructor blocks until the shutdown is complete. If the last copy is destroyed on a thread of the client itself, such as in a listener or in a continuation of a call, the destructor returns at once and the client is shut down on another thread. Your application cannot wait for that. If it is about to exit, call `client.shutdown().get()` on one of its own threads instead, while it still has a copy.
 
+You can attach a continuation to the future of a call with `then()`. With `boost::launch::sync`, it runs as follows:
+
+- On the thread that calls `then()`, if the result is already there.
+- Usually on the thread that calls `get()` of the `boost::future` which `then()` returned, if it does so before the result is there. The continuation then sees the `thread_local` data and the locks of this thread, an interruption of this `boost::thread` can end it, and the shutdown of the client does not wait for it.
+- Otherwise on a thread of the user executor. This is so if nobody waits, with `wait()`, `wait_for()` and a `boost::shared_future`, and for most continuations in a chain or behind `unwrap()`. `client_config::set_executor_pool_size()` sets the number of its threads. A continuation that blocks occupies one of them.
+
+Do not rely on one of the two threads: which one it is depends on the call and on the time.
+
+With another launch policy or an executor of your own, that decides where the continuation runs.
+
 ## 7.2. C++ Client Operation Modes
 
 The client has two operation modes because of the distributed nature of the data and cluster: smart and unisocket.
