@@ -862,7 +862,7 @@ protected:
      * is gone. AddressSanitizer reports a continuation that uses the map then.
      */
     static void drop_the_map_before_the_responses(
-      const std::function<void(imap&)>& send_calls)
+      const std::function<void(const std::shared_ptr<imap>&)>& send_calls)
     {
         auto near_cache = new_no_invalidation_near_cache_config();
         near_cache.set_name(get_test_name());
@@ -873,15 +873,20 @@ protected:
         auto map = client.get_map(get_test_name()).get();
         map->put(1, 1).get();
 
-        // Keeps the only thread that handles the responses
+        // Keeps the only thread that handles the responses. Once this runs, no
+        // earlier call holds the map any more.
+        auto started = std::make_shared<boost::latch>(1);
         auto dropped = std::make_shared<boost::latch>(1);
-        boost::asio::post(
-          spi::ClientContext(client)
-            .get_client_execution_service()
-            .get_user_executor()
-            .get_executor(),
-          [dropped]() { dropped->wait_for(boost::chrono::seconds(60)); });
-        send_calls(*map);
+        boost::asio::post(spi::ClientContext(client)
+                            .get_client_execution_service()
+                            .get_user_executor()
+                            .get_executor(),
+                          [started, dropped]() {
+                              started->count_down();
+                              dropped->wait_for(boost::chrono::seconds(60));
+                          });
+        ASSERT_OPEN_EVENTUALLY(*started);
+        send_calls(map);
         // Lets the member answer before the map is destroyed there
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         auto destroyed = map->destroy();
@@ -1075,11 +1080,13 @@ TEST_F(ClientMapNearCacheTest, testWritesInFlightKeepTheMap)
     boost::future<boost::optional<int>> written;
     boost::future<std::unordered_map<int, boost::optional<int>>> processed;
     boost::future<void> cleared;
-    drop_the_map_before_the_responses([&](imap& map) {
-        written = map.put<int, int>(1, 2);
+    drop_the_map_before_the_responses([&](const std::shared_ptr<imap>& map) {
+        auto handles = map.use_count();
+        written = map->put<int, int>(1, 2);
         // An int is no entry processor, so this fails
-        processed = map.execute_on_keys<int, int>({ 1 }, 5);
-        cleared = map.clear();
+        processed = map->execute_on_keys<int, int>({ 1 }, 5);
+        cleared = map->clear();
+        ASSERT_EQ(handles + 3, map.use_count());
     });
 
     ASSERT_NO_THROW(written.get());
@@ -1091,10 +1098,13 @@ TEST_F(ClientMapNearCacheTest, testReadsInFlightKeepTheMap)
 {
     boost::future<boost::optional<int>> with_mark;
     boost::future<boost::optional<int>> without_mark;
-    drop_the_map_before_the_responses([&](imap& map) {
-        // The first read has the mark of the partition
-        with_mark = map.get<int, int>(1);
-        without_mark = map.get<int, int>(1);
+    drop_the_map_before_the_responses([&](const std::shared_ptr<imap>& map) {
+        auto handles = map.use_count();
+        // The first read has the mark of the partition, and keeps it since its
+        // response is not handled yet
+        with_mark = map->get<int, int>(1);
+        without_mark = map->get<int, int>(1);
+        ASSERT_EQ(handles + 2, map.use_count());
     });
 
     ASSERT_EQ(boost::make_optional(1), with_mark.get());
@@ -1125,16 +1135,26 @@ TEST_F(ClientMapNearCacheTest, testEvictAllRunsThenOnTheUserExecutor)
     client.shutdown().get();
 }
 
-TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteGetsTheNewValue)
+TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteIsNoHit)
 {
     auto map =
       get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    auto stats = get_near_cache_stats(*map);
+    map->put(1, 0).get();
 
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 1; i <= 100; ++i) {
+        map->get<int, int>(1).get();
+        auto hits = stats->get_hits();
+        map->get<int, int>(1).get();
+        ASSERT_EQ(hits + 1, stats->get_hits());
+
+        // The near cache has the old value until the write is sent
         auto written = map->set(1, i);
-        ASSERT_EQ(boost::make_optional(i), (map->get<int, int>(1).get()));
+        auto read = map->get<int, int>(1);
+        ASSERT_EQ(hits + 1, stats->get_hits());
+
         written.get();
-        // The next round finds the value in the near cache
+        read.get();
         ASSERT_EQ(boost::make_optional(i), (map->get<int, int>(1).get()));
     }
 }
