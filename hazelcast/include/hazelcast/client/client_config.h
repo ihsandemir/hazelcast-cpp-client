@@ -349,7 +349,8 @@ public:
      * The threads of this pool run the continuations which you attach with
      * then() to the futures of the client, without a launch policy or with
      * boost::launch::sync, and other work of the client. Without this setting,
-     * or with 0 or less, the pool has two threads for each processor.
+     * or with 0 or less, the pool has two threads for each processor that the
+     * application may use: on Linux, its CPU affinity and CPU quota count.
      *
      * A continuation that blocks occupies one of the threads. If as many
      * continuations as the pool has threads wait for something that needs
