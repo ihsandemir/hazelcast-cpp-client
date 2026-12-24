@@ -1083,6 +1083,20 @@ TEST_F(ClientMapNearCacheTest, testWritesInFlightKeepTheMap)
     ASSERT_NO_THROW(cleared.get());
 }
 
+TEST_F(ClientMapNearCacheTest, testReadsInFlightKeepTheMap)
+{
+    boost::future<boost::optional<int>> with_mark;
+    boost::future<boost::optional<int>> without_mark;
+    drop_the_map_before_the_responses([&](imap& map) {
+        // The first read has the mark of the partition
+        with_mark = map.get<int, int>(1);
+        without_mark = map.get<int, int>(1);
+    });
+
+    ASSERT_EQ(boost::make_optional(1), with_mark.get());
+    ASSERT_EQ(boost::make_optional(1), without_mark.get());
+}
+
 TEST_F(ClientMapNearCacheTest, testEvictAllRunsThenOnTheUserExecutor)
 {
     auto near_cache = new_no_invalidation_near_cache_config();
