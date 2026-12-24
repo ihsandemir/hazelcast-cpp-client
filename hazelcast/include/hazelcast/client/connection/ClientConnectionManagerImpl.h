@@ -167,6 +167,8 @@ public:
 
     void connect_to_all_cluster_members();
 
+    bool running_in_this_thread() const;
+
     enum class client_state
     {
         /**
@@ -365,8 +367,8 @@ private:
 
     void connect_to_all_members();
 
-    static void shutdown_with_external_thread(
-      std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_impl);
+    void shutdown_with_external_thread(logger::level level,
+                                       const std::string& reason);
 
     void do_connect_to_cluster();
 

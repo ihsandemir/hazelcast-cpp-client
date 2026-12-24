@@ -95,6 +95,8 @@ public:
     void enqueue(
       std::vector<std::shared_ptr<protocol::ClientMessage>>& messages);
 
+    bool running_in_this_thread() const;
+
 private:
     struct ResponseQueue
     {
