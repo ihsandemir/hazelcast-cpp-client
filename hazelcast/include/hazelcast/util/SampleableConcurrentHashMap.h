@@ -16,9 +16,14 @@
 
 #pragma once
 
-#include "hazelcast/client/internal/eviction/Expirable.h"
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+
 #include "hazelcast/client/serialization/pimpl/lookup_key.h"
-#include "hazelcast/util/random_entries.h"
 #include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/Iterator.h"
 #include "hazelcast/util/Iterable.h"
@@ -39,45 +44,23 @@ class SampleableConcurrentHashMap
                        client::serialization::pimpl::stored_key>
 {
 public:
-    using sample_type = typename random_entries<KS, VS>::entry_type;
+    /// The key and the value of an entry, in the map
+    using sample_type =
+      std::pair<const std::shared_ptr<KS>*, const std::shared_ptr<VS>*>;
 
-    /// @param is_sampled false if get_random_samples is never called
-    SampleableConcurrentHashMap(int32_t /* initial_capacity */, bool is_sampled)
-      : is_sampled_(is_sampled)
-    {
-    }
-
-    /// @return the previous value, null if there was none
-    std::shared_ptr<VS> put(const std::shared_ptr<KS>& key,
-                            const std::shared_ptr<VS>& value)
-    {
-        auto previous = map_type::put(key, value);
-        if (is_sampled_) {
-            entries_.add(key, value);
-        }
-        return previous;
-    }
-
-    /// @return the removed value, null if there was none
-    std::shared_ptr<VS> remove(const std::shared_ptr<KS>& key)
-    {
-        auto removed = map_type::remove(key);
-        if (removed && is_sampled_) {
-            entries_.on_removed(this->size());
-        }
-        return removed;
-    }
-
-    void clear()
-    {
-        map_type::clear();
-        entries_.remove_gone();
-    }
+    explicit SampleableConcurrentHashMap(int32_t /* initial_capacity */) {}
 
     /**
+     * The entries which follow a random place: where an entry is depends on the
+     * hash of its key only. No lock is taken and nothing is written.
+     *
+     * The caller must have a read_section: the samples may be used until that
+     * ends.
+     *
      * @param sample_count Count of samples
-     * @return different entries, chosen at random; less than sample_count only
-     * if there are not more
+     * @return different entries; less than sample_count only if there are not
+     * more. Beside a thread that removes the key of a sample and puts it again
+     * there may be both entries.
      */
     std::vector<sample_type> get_random_samples(int32_t sample_count) const
     {
@@ -85,18 +68,44 @@ public:
             BOOST_THROW_EXCEPTION(client::exception::illegal_argument(
               "Sample count cannot be a negative value."));
         }
-        return entries_.pick(static_cast<std::size_t>(sample_count));
+        auto count = static_cast<std::size_t>(sample_count);
+        std::vector<sample_type> samples;
+        samples.reserve(count);
+        if (count > 0) {
+            this->visit_from(random(),
+                             [&](const std::shared_ptr<KS>& key,
+                                 const std::shared_ptr<VS>& value) {
+                                 samples.emplace_back(&key, &value);
+                                 return samples.size() < count;
+                             });
+        }
+        if (!samples.empty()) {
+            // An entry which follows many empty places is more often the first
+            // one, and that is what the RANDOM policy evicts
+            std::swap(samples.front(), samples[random() % samples.size()]);
+        }
+        return samples;
     }
 
 private:
-    using map_type = sharded_map<std::shared_ptr<KS>,
-                                 VS,
-                                 std::hash<std::shared_ptr<KS>>,
-                                 client::serialization::pimpl::stored_key>;
+    /// Not the id of the thread: a new thread often gets the one of a thread
+    /// that has ended, and would take the same samples
+    static std::uint64_t seed_of_next_thread()
+    {
+        static std::atomic<std::uint64_t> threads{ 0 };
+        // xorshift must not start with 0
+        return (++threads * UINT64_C(0x9E3779B97F4A7C15)) | 1;
+    }
 
-    const bool is_sampled_;
-    /// Picking drops the entries which are gone
-    mutable random_entries<KS, VS> entries_;
+    static std::uint64_t random()
+    {
+        // xorshift
+        static thread_local std::uint64_t state = seed_of_next_thread();
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    }
 };
 } // namespace util
 } // namespace hazelcast

@@ -42,10 +42,8 @@ public:
     typedef eviction::EvictionCandidate<K, V, KS, R> C;
 
     HeapNearCacheRecordMap(serialization::pimpl::SerializationService& ss,
-                           int32_t initial_capacity,
-                           bool is_sampled)
-      : util::SampleableConcurrentHashMap<K, V, KS, R>(initial_capacity,
-                                                       is_sampled)
+                           int32_t initial_capacity)
+      : util::SampleableConcurrentHashMap<K, V, KS, R>(initial_capacity)
       , serialization_service_(ss)
     {
     }
@@ -56,50 +54,66 @@ public:
     {
     public:
         NearCacheEvictableSamplingEntry(
-          typename util::SampleableConcurrentHashMap<K, V, KS, R>::sample_type&&
-            sample,
+          const typename util::SampleableConcurrentHashMap<K, V, KS, R>::
+            sample_type& sample,
           serialization::pimpl::SerializationService& ss)
-          : key_(std::move(sample.first))
-          , value_(std::move(sample.second))
+          : key_(sample.first)
+          , value_(sample.second)
           , serialization_service_(ss)
         {
         }
 
         ~NearCacheEvictableSamplingEntry() override = default;
 
-        std::shared_ptr<KS> get_accessor() const override { return key_; }
+        void keep() override
+        {
+            kept_key_ = *key_;
+            kept_value_ = *value_;
+            key_ = &kept_key_;
+            value_ = &kept_value_;
+        }
 
-        std::shared_ptr<R> get_evictable() const override { return value_; }
+        std::shared_ptr<KS> get_accessor() const override { return *key_; }
+
+        const std::shared_ptr<R>& get_evictable() const override
+        {
+            return *value_;
+        }
 
         std::shared_ptr<K> get_key() const override
         {
-            return serialization_service_.to_shared_object<K>(key_);
+            return serialization_service_.to_shared_object<K>(*key_);
         }
 
         std::shared_ptr<V> get_value() const override
         {
             return std::shared_ptr<V>(
-              serialization_service_.to_shared_object<V>(value_->get_value()));
+              serialization_service_.to_shared_object<V>(
+                (*value_)->get_value()));
         }
 
         int64_t get_creation_time() const override
         {
-            return value_->get_creation_time();
+            return (*value_)->get_creation_time();
         }
 
         int64_t get_last_access_time() const override
         {
-            return value_->get_last_access_time();
+            return (*value_)->get_last_access_time();
         }
 
         int64_t get_access_hit() const override
         {
-            return value_->get_access_hit();
+            return (*value_)->get_access_hit();
         }
 
     private:
-        std::shared_ptr<KS> key_;
-        std::shared_ptr<R> value_;
+        /// In the map until keep is called: a copy of each candidate would
+        /// write to memory that the threads share
+        const std::shared_ptr<KS>* key_;
+        const std::shared_ptr<R>* value_;
+        std::shared_ptr<KS> kept_key_;
+        std::shared_ptr<R> kept_value_;
         serialization::pimpl::SerializationService& serialization_service_;
     };
 
@@ -115,13 +129,13 @@ public:
              it != eviction_candidates->end();
              ++it) {
             const std::shared_ptr<C>& evictionCandidate = *it;
-            if (this->remove(evictionCandidate->get_accessor())) {
+            // The key may have got another record since it was chosen
+            auto removed = this->remove(evictionCandidate->get_accessor());
+            if (removed) {
                 actualEvictedCount++;
                 if (eviction_listener != NULL) {
                     eviction_listener->on_evict(
-                      evictionCandidate->get_accessor(),
-                      evictionCandidate->get_evictable(),
-                      false);
+                      evictionCandidate->get_accessor(), removed, false);
                 }
             }
         }
@@ -130,25 +144,29 @@ public:
 
     std::unique_ptr<util::Iterable<C>> sample(int32_t sample_count) const
     {
-        return std::unique_ptr<util::Iterable<C>>(new candidates(
-          this->get_random_samples(sample_count), serialization_service_));
+        return std::unique_ptr<util::Iterable<C>>(
+          new candidates(*this, sample_count, serialization_service_));
     }
 
 private:
-    /// All in one block: an eviction looks at each only for a moment
+    /**
+     * All in one block: an eviction looks at each only for a moment. They may
+     * be used as long as this object exists, by the thread that created it, and
+     * after that if they are kept.
+     */
     class candidates
       : public util::Iterable<C>
       , public util::Iterator<C>
     {
     public:
-        candidates(
-          std::vector<typename util::SampleableConcurrentHashMap<K, V, KS, R>::
-                        sample_type>&& samples,
-          serialization::pimpl::SerializationService& ss)
+        candidates(const HeapNearCacheRecordMap& map,
+                   int32_t sample_count,
+                   serialization::pimpl::SerializationService& ss)
         {
+            auto samples = map.get_random_samples(sample_count);
             entries_->reserve(samples.size());
             for (auto& sample : samples) {
-                entries_->emplace_back(std::move(sample), ss);
+                entries_->emplace_back(sample, ss);
             }
         }
 
@@ -156,7 +174,6 @@ private:
 
         bool has_next() override { return next_ < entries_->size(); }
 
-        /// The result keeps all candidates
         std::shared_ptr<C> next() override
         {
             if (!has_next()) {
@@ -173,6 +190,7 @@ private:
         }
 
     private:
+        util::read_section section_;
         std::shared_ptr<std::vector<NearCacheEvictableSamplingEntry>> entries_ =
           std::make_shared<std::vector<NearCacheEvictableSamplingEntry>>();
         std::size_t next_{ 0 };

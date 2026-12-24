@@ -63,6 +63,14 @@ protected:
         for (int i = 0; i < MAX_ATTEMPTS && evicted == 0; ++i) {
             auto samples = sampleable_evictable_store->sample(SAMPLE_COUNT);
             auto candidates = eviction_policy_evaluator->evaluate(*samples);
+            if (candidates) {
+                for (auto& candidate : *candidates) {
+                    candidate->keep();
+                }
+            }
+            // As long as the samples exist nothing that is removed can be
+            // freed, by whatever thread
+            samples.reset();
             evicted = sampleable_evictable_store->evict(candidates.get(),
                                                         eviction_listener);
         }

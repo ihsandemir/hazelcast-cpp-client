@@ -65,7 +65,6 @@
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
 #include "hazelcast/util/SampleableConcurrentHashMap.h"
-#include "hazelcast/util/random_entries.h"
 #include "hazelcast/util/read_section.h"
 #include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/striped_counter.h"
@@ -4708,6 +4707,19 @@ TEST(sharded_map_test, keeps_one_value_per_key)
     ASSERT_EQ(0U, map.size());
 }
 
+/// Removes entries until the value is freed: with many threads that read, not
+/// every removal looks for values which nobody uses any more.
+static bool
+is_freed_by_removals(util::sharded_map<int, int>& map,
+                     const std::weak_ptr<int>& value)
+{
+    for (int i = 0; i < 1000 && !value.expired(); ++i) {
+        map.put(-1, std::make_shared<int>(i));
+        map.remove(-1);
+    }
+    return value.expired();
+}
+
 TEST(sharded_map_test, keeps_a_removed_value_until_its_reader_is_done)
 {
     util::sharded_map<int, int> map;
@@ -4726,16 +4738,17 @@ TEST(sharded_map_test, keeps_a_removed_value_until_its_reader_is_done)
 
         ASSERT_EQ(nullptr, map.find(1));
         ASSERT_EQ(21, **map.find(2));
+        ASSERT_FALSE(is_freed_by_removals(map, removed));
+        ASSERT_FALSE(is_freed_by_removals(map, replaced));
         ASSERT_EQ(10, **one);
         ASSERT_EQ(20, **two);
     }
 
-    map.put(2, std::make_shared<int>(22));
-    ASSERT_TRUE(removed.expired());
-    ASSERT_TRUE(replaced.expired());
+    ASSERT_TRUE(is_freed_by_removals(map, removed));
+    ASSERT_TRUE(is_freed_by_removals(map, replaced));
 }
 
-TEST(sharded_map_test, frees_what_nobody_reads_at_once)
+TEST(sharded_map_test, frees_what_nobody_reads)
 {
     util::sharded_map<int, int> map;
     std::weak_ptr<int> values[3];
@@ -4745,11 +4758,97 @@ TEST(sharded_map_test, frees_what_nobody_reads_at_once)
     }
 
     map.remove(0);
-    ASSERT_TRUE(values[0].expired());
+    ASSERT_TRUE(is_freed_by_removals(map, values[0]));
     map.put(1, std::make_shared<int>(11));
-    ASSERT_TRUE(values[1].expired());
+    ASSERT_TRUE(is_freed_by_removals(map, values[1]));
     map.clear();
-    ASSERT_TRUE(values[2].expired());
+    ASSERT_TRUE(is_freed_by_removals(map, values[2]));
+}
+
+/**
+ * Threads which have read and stay, as many as a large application has. The
+ * more there are, the more rarely a removal looks at what they read.
+ */
+class idle_readers
+{
+public:
+    explicit idle_readers(int count)
+      : reading_(count)
+    {
+        for (int i = 0; i < count; ++i) {
+            threads_.emplace_back([this]() {
+                {
+                    util::read_section section;
+                }
+                reading_.count_down();
+                stop_.wait();
+            });
+        }
+        reading_.wait();
+    }
+
+    ~idle_readers()
+    {
+        stop_.count_down();
+        for (auto& thread : threads_) {
+            thread.join();
+        }
+    }
+
+private:
+    boost::latch reading_;
+    boost::latch stop_{ 1 };
+    std::vector<std::thread> threads_;
+};
+
+TEST(sharded_map_test, clear_frees_the_values_beside_many_readers)
+{
+    const int count = 2000;
+    idle_readers readers(200);
+    util::sharded_map<int, int> map;
+    std::vector<std::weak_ptr<int>> values;
+    for (int i = 0; i < count; ++i) {
+        auto value = std::make_shared<int>(i);
+        values.push_back(value);
+        map.put(i, std::move(value));
+    }
+
+    map.clear();
+
+    auto left =
+      std::count_if(values.begin(),
+                    values.end(),
+                    [](const std::weak_ptr<int>& v) { return !v.expired(); });
+    ASSERT_EQ(0, left);
+}
+
+TEST(sharded_map_test, removals_beside_many_readers_free_the_values_in_groups)
+{
+    const int count = 2000;
+    idle_readers readers(200);
+    util::sharded_map<int, int> map;
+    std::vector<std::weak_ptr<int>> values;
+    for (int i = 0; i < count; ++i) {
+        auto value = std::make_shared<int>(i);
+        values.push_back(value);
+        map.put(i, std::move(value));
+    }
+
+    std::size_t most = 0;
+    for (int i = 0; i < count; ++i) {
+        map.remove(i);
+        most = (std::max)(most,
+                          static_cast<std::size_t>(
+                            std::count_if(values.begin(),
+                                          values.begin() + i + 1,
+                                          [](const std::weak_ptr<int>& v) {
+                                              return !v.expired();
+                                          })));
+    }
+
+    // Not each removal looks at 200 threads, and there is no pile
+    ASSERT_LT(10U, most);
+    ASSERT_GT(500U, most);
 }
 
 TEST(sharded_map_test, is_read_while_other_threads_write)
@@ -4809,7 +4908,6 @@ TEST(removed_objects_test, waits_for_the_sections_which_were_open)
         ~counted() override { ++count_; }
         int& count_;
     };
-    int freed = 0;
     boost::promise<void> in_section;
     boost::promise<void> end_section;
     boost::promise<void> in_next_section;
@@ -4827,28 +4925,87 @@ TEST(removed_objects_test, waits_for_the_sections_which_were_open)
         in_next_section.set_value();
         end_thread.get_future().get();
     });
+    int first = 0;
+    int others = 0;
+    int added = 0;
     {
         util::removed_objects removed;
+        auto add = [&](int& count) {
+            removed.add(std::unique_ptr<util::removed_objects::object>(
+              new counted(count)));
+        };
+        // Not every call looks at the sections when there are many threads
+        auto add_until = [&](const std::function<bool()>& condition) {
+            for (int i = 0; i < 1000 && !condition(); ++i) {
+                add(others);
+                ++added;
+            }
+            return condition();
+        };
         in_section.get_future().get();
 
-        removed.add(
-          std::unique_ptr<util::removed_objects::object>(new counted(freed)));
-        EXPECT_EQ(0, freed);
+        add(first);
+        EXPECT_FALSE(add_until([&]() { return first + others > 0; }));
 
         end_section.set_value();
         in_next_section.get_future().get();
         // The section which is open now began after the first removal
-        removed.add(
-          std::unique_ptr<util::removed_objects::object>(new counted(freed)));
-        EXPECT_EQ(1, freed);
+        EXPECT_TRUE(add_until([&]() { return first == 1; }));
+        // and before the last ones
+        EXPECT_FALSE(add_until([&]() { return others == added; }));
 
         end_thread.set_value();
         reader.join();
+        auto added_before = added;
+        EXPECT_TRUE(add_until([&]() { return others >= added_before; }));
+    }
+    ASSERT_EQ(1, first);
+    ASSERT_EQ(added, others);
+}
+
+TEST(removed_objects_test, are_freed_by_many_calls_after_a_long_section)
+{
+    struct counted : public util::removed_objects::object
+    {
+        explicit counted(int& count)
+          : count_(count)
+        {
+        }
+        ~counted() override { ++count_; }
+        int& count_;
+    };
+    const int count = 1000;
+    int freed = 0;
+    util::removed_objects removed;
+    auto add = [&]() {
         removed.add(
           std::unique_ptr<util::removed_objects::object>(new counted(freed)));
-        EXPECT_EQ(3, freed);
+    };
+    {
+        util::read_section section;
+        for (int i = 0; i < count; ++i) {
+            add();
+        }
+        ASSERT_EQ(0, freed);
     }
-    ASSERT_EQ(3, freed);
+
+    for (int i = 0; i < count && freed < count; ++i) {
+        auto before = freed;
+        add();
+        ASSERT_GE(before + 10, freed);
+    }
+    ASSERT_LE(count, freed);
+
+    // Unless there is something large among them
+    {
+        util::read_section section;
+        for (int i = 0; i < count; ++i) {
+            add();
+        }
+    }
+    removed.add(
+      std::unique_ptr<util::removed_objects::object>(new counted(freed)), true);
+    ASSERT_LE(2 * count, freed);
 }
 
 /**
@@ -5181,8 +5338,12 @@ protected:
             record_->set_access_time(access_time);
         }
 
+        void keep() override { is_kept_ = true; }
+
+        bool is_kept_{ false };
+
         std::shared_ptr<data> get_accessor() const override { return nullptr; }
-        std::shared_ptr<record> get_evictable() const override
+        const std::shared_ptr<record>& get_evictable() const override
         {
             return record_;
         }
@@ -5263,6 +5424,60 @@ TEST_F(eviction_evaluator_test, chooses_an_expired_entry_before_an_older_one)
 TEST_F(eviction_evaluator_test, chooses_nothing_without_candidates)
 {
     ASSERT_EQ(nullptr, evaluate());
+}
+
+TEST_F(eviction_evaluator_test, evicts_after_the_samples_have_ended)
+{
+    /// Offers the candidates of the test
+    struct store
+    {
+        class samples : public candidates
+        {
+        public:
+            samples(const candidates& from, bool& exist)
+              : candidates(from)
+              , exist_(exist)
+            {
+                exist_ = true;
+            }
+            ~samples() override { exist_ = false; }
+
+        private:
+            bool& exist_;
+        };
+
+        std::unique_ptr<util::Iterable<base>> sample(int32_t)
+        {
+            return std::unique_ptr<util::Iterable<base>>(
+              new samples(from_, samples_exist_));
+        }
+
+        int evict(std::vector<std::shared_ptr<base>>* chosen,
+                  internal::eviction::EvictionListener<data, record>*)
+        {
+            // The samples keep what is removed from being freed
+            EXPECT_FALSE(samples_exist_);
+            evicted_ = chosen->front();
+            return 1;
+        }
+
+        const candidates& from_;
+        bool samples_exist_;
+        std::shared_ptr<base> evicted_;
+    };
+    add(1000);
+    auto oldest = add(500);
+    store from{ candidates_, false, nullptr };
+    auto evaluator = internal::eviction::EvictionPolicyEvaluatorProvider::
+      get_eviction_policy_evaluator<data, data, data, record>(
+        config::eviction_config());
+    internal::eviction::impl::strategy::sampling::
+      SamplingBasedEvictionStrategy<data, data, data, record, store>
+        strategy;
+
+    ASSERT_EQ(1, strategy.evict(&from, evaluator.get(), nullptr, nullptr));
+    ASSERT_EQ(oldest, from.evicted_);
+    ASSERT_TRUE(std::static_pointer_cast<candidate>(from.evicted_)->is_kept_);
 }
 
 /**
@@ -5349,31 +5564,8 @@ TEST_F(eviction_strategy_test, evicts_once_without_a_checker)
     ASSERT_EQ(14, store_.size);
 }
 
-TEST(random_entries_test, picks_different_entries)
-{
-    const int count = 300;
-    util::random_entries<int, int> entries;
-    std::vector<std::shared_ptr<int>> values;
-    for (int i = 0; i < count; ++i) {
-        values.push_back(std::make_shared<int>(i));
-        entries.add(values.back(), values.back());
-    }
-
-    std::set<int> seen;
-    for (int i = 0; i < 1000; ++i) {
-        std::set<int> picked;
-        for (const auto& entry : entries.pick(15)) {
-            picked.insert(*entry.second);
-        }
-        ASSERT_EQ(15U, picked.size());
-        seen.insert(picked.begin(), picked.end());
-    }
-    ASSERT_EQ(count, static_cast<int>(seen.size()));
-    ASSERT_EQ(count, static_cast<int>(entries.pick(2 * count).size()));
-}
-
 /**
- * Counts the keys of a map with samples which are still in memory.
+ * Takes samples of a map whose values are the numbers of its keys.
  */
 class sampleable_map_test : public ::testing::Test
 {
@@ -5381,118 +5573,142 @@ protected:
     using data = serialization::pimpl::data;
     using map_type = util::SampleableConcurrentHashMap<data, data, data, int>;
 
-    static constexpr int COUNT = 20000;
-
-    /// Puts COUNT entries and removes the first ones
-    void fill(map_type& map, int removed)
+    static std::shared_ptr<data> key_of(int number)
     {
-        for (int i = 0; i < COUNT; ++i) {
-            std::vector<byte> bytes(12);
-            std::memcpy(&bytes[0], &i, sizeof(i));
-            std::memcpy(&bytes[8], &i, sizeof(i));
-            auto key = std::make_shared<data>(std::move(bytes));
-            keys_.push_back(key);
-            map.put(key, std::make_shared<int>(i));
-        }
-        for (int i = 0; i < removed; ++i) {
-            ASSERT_TRUE(map.remove(keys_[i].lock()));
-        }
-        ASSERT_EQ(static_cast<std::size_t>(COUNT - removed), map.size());
+        std::vector<byte> bytes(12);
+        std::memcpy(&bytes[0], &number, sizeof(number));
+        std::memcpy(&bytes[8], &number, sizeof(number));
+        return std::make_shared<data>(std::move(bytes));
     }
 
-    int keys_in_memory() const
+    void put(int first, int last)
     {
-        return static_cast<int>(std::count_if(
-          keys_.begin(), keys_.end(), [](const std::weak_ptr<data>& key) {
-              return !key.expired();
-          }));
+        for (int i = first; i < last; ++i) {
+            map_.put(key_of(i), std::make_shared<int>(i));
+        }
     }
 
-    std::vector<std::weak_ptr<data>> keys_;
+    /// @return the numbers of the sampled entries, each one once
+    std::set<int> sample(int count) const
+    {
+        util::read_section section;
+        std::set<int> numbers;
+        for (const auto& each : map_.get_random_samples(count)) {
+            EXPECT_EQ(*key_of(**each.second), **each.first);
+            EXPECT_TRUE(numbers.insert(**each.second).second);
+        }
+        return numbers;
+    }
+
+    map_type map_{ 10 };
 };
 
-constexpr int sampleable_map_test::COUNT;
-
-TEST_F(sampleable_map_test, frees_the_keys_of_removed_entries)
+TEST_F(sampleable_map_test, takes_every_entry_at_some_time)
 {
-    map_type map(10, true);
-    fill(map, COUNT);
+    const int count = 300;
+    put(0, count);
 
-    // 16 stripes with up to 64 entries each, and what a stripe collected
-    // since a removal last looked at it
-    ASSERT_GT(1500, keys_in_memory());
-    ASSERT_TRUE(map.get_random_samples(15).empty());
+    std::set<int> seen;
+    for (int i = 0; i < 2000; ++i) {
+        auto picked = sample(15);
+        ASSERT_EQ(15U, picked.size());
+        seen.insert(picked.begin(), picked.end());
+    }
+    ASSERT_EQ(count, static_cast<int>(seen.size()));
+    ASSERT_EQ(count, static_cast<int>(sample(2 * count).size()));
 }
 
-TEST_F(sampleable_map_test, keeps_the_entries_which_are_left_as_samples)
+TEST_F(sampleable_map_test, takes_any_entry_first)
 {
-    map_type map(10, true);
-    fill(map, COUNT - 100);
+    const int count = 300;
+    const int rounds = 100;
+    put(0, count);
 
-    ASSERT_GT(100 + 1500, keys_in_memory());
-    ASSERT_EQ(100U, map.get_random_samples(1000).size());
+    util::read_section section;
+    std::map<int, int> first;
+    for (int i = 0; i < rounds * count; ++i) {
+        ++first[**map_.get_random_samples(15).front().second];
+    }
+    ASSERT_EQ(count, static_cast<int>(first.size()));
+    for (const auto& each : first) {
+        EXPECT_GT(3 * rounds, each.second) << "entry " << each.first;
+    }
 }
 
-TEST_F(sampleable_map_test, keeps_nothing_for_samples_that_nobody_takes)
+TEST_F(sampleable_map_test, new_threads_take_different_samples)
 {
-    map_type map(10, false);
-    fill(map, COUNT);
+    put(0, 1000);
 
-    // The map itself may free the last ones with a later removal
-    ASSERT_GT(100, keys_in_memory());
+    std::set<int> seen;
+    for (int i = 0; i < 50; ++i) {
+        // Each one probably gets the id of the one before
+        std::thread([&]() {
+            auto picked = sample(1);
+            seen.insert(picked.begin(), picked.end());
+        }).join();
+    }
+    ASSERT_LT(25U, seen.size());
 }
 
-TEST(random_entries_test, serves_threads_which_add_and_pick)
+TEST_F(sampleable_map_test, takes_only_what_is_left)
 {
-    util::random_entries<int, int> entries;
-    std::vector<std::thread> workers;
+    ASSERT_TRUE(sample(15).empty());
+    put(0, 1000);
+    for (int i = 5; i < 1000; ++i) {
+        map_.remove(key_of(i));
+    }
+
+    ASSERT_EQ((std::set<int>{ 0, 1, 2, 3, 4 }), sample(15));
+    ASSERT_TRUE(sample(0).empty());
+    ASSERT_THROW(map_.get_random_samples(-1), exception::illegal_argument);
+
+    map_.clear();
+    ASSERT_TRUE(sample(15).empty());
+}
+
+TEST_F(sampleable_map_test, is_sampled_while_entries_come_and_go)
+{
+    const int keys = 400;
+    std::atomic<bool> stop{ false };
     std::atomic<int> wrong{ 0 };
-    for (int t = 0; t < 8; ++t) {
-        workers.emplace_back([&, t]() {
-            std::vector<std::shared_ptr<int>> kept(100);
-            for (int i = 0; i < 5000; ++i) {
-                // Lets go of an earlier value
-                auto& value = kept[i % kept.size()];
-                value = std::make_shared<int>(t);
-                entries.add(std::make_shared<int>(t), value);
-                for (const auto& entry : entries.pick(5)) {
-                    if (*entry.first != *entry.second) {
+    std::vector<std::thread> samplers;
+    for (int t = 0; t < 4; ++t) {
+        samplers.emplace_back([&]() {
+            while (!stop) {
+                util::read_section section;
+                for (const auto& each : map_.get_random_samples(15)) {
+                    if (!(*key_of(**each.second) == **each.first)) {
                         ++wrong;
                     }
                 }
             }
         });
     }
-    for (auto& worker : workers) {
-        worker.join();
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 2; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < 40 * keys; ++i) {
+                int key = (i * 7 + t) % keys;
+                if (i % 3) {
+                    map_.put(key_of(key), std::make_shared<int>(key));
+                } else {
+                    map_.remove(key_of(key));
+                }
+                if (i % (10 * keys) == 0) {
+                    map_.clear();
+                }
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    stop = true;
+    for (auto& sampler : samplers) {
+        sampler.join();
     }
 
     ASSERT_EQ(0, wrong);
-    ASSERT_TRUE(entries.pick(5).empty());
-}
-
-TEST(random_entries_test, does_not_pick_what_is_gone)
-{
-    util::random_entries<int, int> entries;
-    auto key = std::make_shared<int>(1);
-    auto kept = std::make_shared<int>(2);
-    entries.add(key, kept);
-    for (int i = 0; i < 10000; ++i) {
-        entries.add(key, std::make_shared<int>(3));
-    }
-
-    // Not only when they are met: additions drop them, too
-    ASSERT_GT(16 * 64 + 1, key.use_count());
-    auto picked = entries.pick(15);
-    ASSERT_EQ(1U, picked.size());
-    ASSERT_EQ(kept, picked.front().second);
-
-    kept.reset();
-    picked.clear();
-    ASSERT_TRUE(entries.pick(15).empty());
-
-    entries.remove_gone();
-    ASSERT_EQ(1, key.use_count());
 }
 
 TEST(striped_counter_test, sums_what_every_thread_added)

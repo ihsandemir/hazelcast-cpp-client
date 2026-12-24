@@ -109,18 +109,11 @@ protected:
 
     std::unique_ptr<HeapNearCacheRecordMap<K, V, KS, R>>
     create_near_cache_record_map(
-      const client::config::near_cache_config& near_cache_config) override
+      const client::config::near_cache_config& /* near_cache_config */) override
     {
-        // Only an eviction takes samples
-        auto policy =
-          const_cast<client::config::near_cache_config&>(near_cache_config)
-            .get_eviction_config()
-            .get_eviction_policy();
         return std::unique_ptr<HeapNearCacheRecordMap<K, V, KS, R>>(
-          new HeapNearCacheRecordMap<K, V, KS, R>(
-            ANCRS::serialization_service_,
-            DEFAULT_INITIAL_CAPACITY,
-            policy != client::config::eviction_policy::NONE));
+          new HeapNearCacheRecordMap<K, V, KS, R>(ANCRS::serialization_service_,
+                                                  DEFAULT_INITIAL_CAPACITY));
     }
 
     std::shared_ptr<R> put_record(const std::shared_ptr<KS>& key,

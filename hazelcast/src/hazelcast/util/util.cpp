@@ -570,48 +570,90 @@ removed_objects::~removed_objects()
 {
     free_all(added_);
     free_all(waiting_);
+    free_all(unused_);
 }
 
 void
-removed_objects::add(std::unique_ptr<object> removed)
+removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
 {
-    object* unused[2] = { nullptr, nullptr };
+    object* freed = nullptr;
     {
         std::lock_guard<std::mutex> guard(mutex_);
         removed->next_removed_ = added_;
         added_ = removed.release();
 
-        sections_.erase(
-          std::remove_if(
-            sections_.begin(),
-            sections_.end(),
-            [](const std::pair<const read_section::reader*, std::uint64_t>&
-                 section) {
-                return section.first->state.load(std::memory_order_seq_cst) !=
-                       section.second;
-            }),
-          sections_.end());
-        if (sections_.empty()) {
-            std::swap(unused[0], waiting_);
-            if (find_open_sections()) {
-                std::swap(added_, waiting_);
-                if (sections_.empty()) {
-                    std::swap(unused[1], waiting_);
-                }
+        ++unchecked_;
+        if (has_many_objects) {
+            find_unused();
+            std::swap(freed, unused_);
+        } else {
+            if (!unused_ && unchecked_ * READERS_PER_REMOVAL >= readers_) {
+                find_unused();
+            }
+            for (int i = 0; i < FREED_PER_REMOVAL && unused_; ++i) {
+                auto* taken = unused_;
+                unused_ = taken->next_removed_;
+                taken->next_removed_ = freed;
+                freed = taken;
             }
         }
     }
     // Without the mutex: a destructor may take long
-    free_all(unused[0]);
-    free_all(unused[1]);
+    free_all(freed);
+}
+
+void
+removed_objects::find_unused()
+{
+    unchecked_ = 0;
+    sections_.erase(
+      std::remove_if(sections_.begin(),
+                     sections_.end(),
+                     [](const std::pair<const read_section::reader*,
+                                        std::uint64_t>& section) {
+                         return section.first->state.load(
+                                  std::memory_order_seq_cst) != section.second;
+                     }),
+      sections_.end());
+    if (!sections_.empty()) {
+        return;
+    }
+    move_all(waiting_, unused_);
+    if (find_open_sections()) {
+        std::swap(added_, waiting_);
+        if (sections_.empty()) {
+            move_all(waiting_, unused_);
+        }
+    }
+}
+
+void
+removed_objects::move_all(object*& from, object*& to)
+{
+    if (!to) {
+        std::swap(from, to);
+        return;
+    }
+    if (!from) {
+        return;
+    }
+    auto* last = from;
+    while (last->next_removed_) {
+        last = last->next_removed_;
+    }
+    last->next_removed_ = to;
+    to = from;
+    from = nullptr;
 }
 
 bool
 removed_objects::find_open_sections()
 {
+    readers_ = 0;
     try {
         for (auto* each = first_reader.load(std::memory_order_seq_cst); each;
              each = each->next) {
+            ++readers_;
             auto state = each->state.load(std::memory_order_seq_cst);
             if (state % 2) {
                 sections_.emplace_back(each, state);

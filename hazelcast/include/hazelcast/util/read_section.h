@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -56,9 +57,11 @@ private:
 /**
  * The objects which were taken out of a lock-free structure and which a thread
  * in a read section may still use. Each is freed by a later call of add, once
- * every section has ended which was open when the object was removed; most of
- * the time that is the same call. Without another removal such objects stay
- * until the structure is destroyed.
+ * every section has ended which was open when the object was removed. A call
+ * looks at the sections of all threads, which is expensive if other cores have
+ * just written to them, so with many threads only every nth call does that.
+ * Without another removal the last objects stay until the structure is
+ * destroyed.
  *
  * The structure has to load and store its pointers with
  * std::memory_order_seq_cst: a reader then either sees that an object is gone,
@@ -86,12 +89,32 @@ public:
     removed_objects(const removed_objects&) = delete;
     removed_objects& operator=(const removed_objects&) = delete;
 
-    /// @param removed can no longer be reached by a section which begins now
-    void add(std::unique_ptr<object> removed);
+    /**
+     * @param removed can no longer be reached by a section which begins now
+     * @param has_many_objects whether it owns others, as a table does: then
+     * this call looks at the sections and frees all that it may
+     */
+    void add(std::unique_ptr<object> removed, bool has_many_objects = false);
 
 private:
+    /// A call of add looks at this many readers on average
+    static constexpr std::size_t READERS_PER_REMOVAL = 4;
+
+    /**
+     * A call of add frees this many objects. If one call freed all that the
+     * other threads have removed, these would remove even more until it is
+     * done. And a call within a section keeps everything else from being freed
+     * for as long as it takes.
+     */
+    static constexpr int FREED_PER_REMOVAL = 8;
+
+    /// Moves what no section can use any more to unused_
+    void find_unused();
+
     /// @return false if there was no memory to note them
     bool find_open_sections();
+
+    static void move_all(object*& from, object*& to);
 
     static void free_all(object* first);
 
@@ -100,9 +123,15 @@ private:
     object* added_{ nullptr };
     /// Freed when none of the sections below is open any more
     object* waiting_{ nullptr };
+    /// To be freed by the next calls of add
+    object* unused_{ nullptr };
     /// A reader and what its state was
     std::vector<std::pair<const read_section::reader*, std::uint64_t>>
       sections_;
+    /// The readers which the last search for open sections has seen
+    std::size_t readers_{ 0 };
+    /// The calls of add since the sections were looked at
+    std::size_t unchecked_{ 0 };
 };
 
 } // namespace util

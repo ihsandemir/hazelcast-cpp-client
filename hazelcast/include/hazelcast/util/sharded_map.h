@@ -153,7 +153,7 @@ public:
             }
             link->store(added.release(), std::memory_order_seq_cst);
         }
-        free_later(std::move(outgrown));
+        free_later(std::move(outgrown), true);
         free_later(std::move(replaced));
         return previous;
     }
@@ -210,7 +210,7 @@ public:
                 size_.fetch_sub(shard.size, std::memory_order_relaxed);
                 shard.size = 0;
             }
-            free_later(std::move(removed));
+            free_later(std::move(removed), true);
         }
     }
 
@@ -238,6 +238,32 @@ public:
             index -= shard.size;
         }
         return nullptr;
+    }
+
+    /**
+     * Goes over the entries like a read, without a lock. The caller must have
+     * a read_section: what the visitor is given may be used until that ends.
+     *
+     * @param place where to begin, any number
+     * @param visitor called with the key and the value of an entry, which are
+     * both a const reference to a shared pointer; returns whether to go on
+     */
+    template<typename Visitor>
+    void visit_from(std::uint64_t place, Visitor visitor) const
+    {
+        for (std::size_t i = 0; i < SHARDS; ++i) {
+            auto* entries =
+              shard_of(place + i).entries.load(std::memory_order_seq_cst);
+            for (std::size_t j = 0; entries && j <= entries->mask; ++j) {
+                auto& bucket = entries->bucket_of(place + (j << SHARD_BITS));
+                for (auto* each = bucket.load(std::memory_order_seq_cst); each;
+                     each = each->next.load(std::memory_order_seq_cst)) {
+                    if (!visitor(each->key.get(), each->value)) {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
 private:
@@ -381,10 +407,11 @@ private:
         }
     }
 
-    void free_later(std::unique_ptr<removed_objects::object> removed)
+    void free_later(std::unique_ptr<removed_objects::object> removed,
+                    bool is_table = false)
     {
         if (removed) {
-            removed_.add(std::move(removed));
+            removed_.add(std::move(removed), is_table);
         }
     }
 
