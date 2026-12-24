@@ -20,6 +20,7 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <future>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -60,6 +61,9 @@
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientExecutionServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientInvocation.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/sequence/CallIdSequence.h>
 #include <hazelcast/client/topic/reliable_listener.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
@@ -953,14 +957,18 @@ protected:
         auto map = client.get_map(get_test_name()).get();
         map->put(1, 1).get();
 
-        // Keeps the only thread that handles the responses
+        // Keeps the only thread that runs what follows a call
+        auto started = std::make_shared<boost::latch>(1);
         auto dropped = std::make_shared<boost::latch>(1);
-        boost::asio::post(
-          spi::ClientContext(client)
-            .get_client_execution_service()
-            .get_user_executor()
-            .get_executor(),
-          [dropped]() { dropped->wait_for(boost::chrono::seconds(60)); });
+        boost::asio::post(spi::ClientContext(client)
+                            .get_client_execution_service()
+                            .get_user_executor()
+                            .get_executor(),
+                          [started, dropped]() {
+                              started->count_down();
+                              dropped->wait_for(boost::chrono::seconds(60));
+                          });
+        ASSERT_OPEN_EVENTUALLY(*started);
         send_calls(*map);
         // Lets the member answer before the map is destroyed there
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -1502,7 +1510,10 @@ TEST_F(ClientMapNearCacheTest, testGetAllBesideOwnPutKeepsNoOldValue)
         auto config = new_near_cache_config();
         config.set_invalidate_on_change(invalidate_on_change);
         auto map = get_near_cached_map_from_client(config);
-        for (int i = 0; i < 1000; ++i) {
+        const int size = 1000;
+        std::unordered_set<int> keys;
+        for (int i = 0; i < size; ++i) {
+            keys.insert(i);
             map->put(i, 1).get();
             auto entries = map->get_all<int, int>({ i });
             map->put(i, 2).get();
@@ -1511,8 +1522,104 @@ TEST_F(ClientMapNearCacheTest, testGetAllBesideOwnPutKeepsNoOldValue)
               << "key " << i << ", invalidate on change "
               << invalidate_on_change;
         }
+        if (!invalidate_on_change) {
+            // No invalidation arrives late, so the count is exact. A mark that
+            // a get_all had not freed would keep its partition out.
+            auto hits_before = get_near_cache_stats(*map)->get_hits();
+            map->get_all<int, int>(keys).get();
+            ASSERT_EQ(size,
+                      get_near_cache_stats(*map)->get_hits() - hits_before);
+        }
         map->destroy().get();
     }
+}
+
+/**
+ * Reads that fail because the only member is gone.
+ */
+class near_cache_failed_read_test : public ClientTest
+{
+protected:
+    near_cache_failed_read_test()
+      : factory_("hazelcast/test/resources/serialization.xml")
+      , server_(new HazelcastServer(factory_))
+    {
+    }
+
+    hazelcast_client connect(config::near_cache_config near_cache)
+    {
+        near_cache.set_name(MAP_NAME);
+        client_config config;
+        config.set_cluster_name("serialization-dev");
+        config.set_property(client_properties::INVOCATION_TIMEOUT_SECONDS, "1");
+        config.add_near_cache_config(near_cache);
+        return new_client(std::move(config)).get();
+    }
+
+    void check_reads_after_a_failed_one(bool invalidate_on_change)
+    {
+        config::near_cache_config near_cache;
+        near_cache.set_invalidate_on_change(invalidate_on_change);
+        auto client = connect(near_cache);
+        auto map = client.get_map(MAP_NAME).get();
+        server_->terminate();
+        ASSERT_THROW((map->get<int, int>(1).get()), exception::iexception);
+        server_.reset(new HazelcastServer(factory_));
+        auto put_succeeds = [&]() {
+            try {
+                map->put<int, int>(1, 1).get();
+                return true;
+            } catch (exception::iexception&) {
+                return false;
+            }
+        };
+        ASSERT_TRUE_EVENTUALLY(put_succeeds());
+
+        // The event of the put can still remove the record, so more than one
+        // read may be needed
+        auto stats = map->get_local_map_stats().get_near_cache_stats();
+        auto hits_before = stats->get_hits();
+        auto read_hits = [&]() {
+            map->get<int, int>(1).get();
+            return stats->get_hits() > hits_before;
+        };
+        ASSERT_TRUE_EVENTUALLY(read_hits());
+        client.shutdown().get();
+    }
+
+    static constexpr const char* MAP_NAME = "map";
+
+    HazelcastServerFactory factory_;
+    std::unique_ptr<HazelcastServer> server_;
+};
+
+// Without the fix the read uses the freed map, which AddressSanitizer reports
+TEST_F(near_cache_failed_read_test, a_read_in_flight_at_shutdown_keeps_the_map)
+{
+    auto client = connect(config::near_cache_config());
+    auto map = client.get_map(MAP_NAME).get();
+    server_->terminate();
+
+    auto value = map->get<int, int>(1);
+    auto entries = map->get_all<int, int>({ 2 });
+    map.reset();
+    client.shutdown().get();
+
+    ASSERT_THROW(value.get(), exception::iexception);
+    ASSERT_THROW(entries.get(), exception::iexception);
+}
+
+TEST_F(near_cache_failed_read_test, a_failed_read_does_not_keep_later_ones_out)
+{
+    check_reads_after_a_failed_one(false);
+}
+
+// The listener clears the near cache when it is registered again, and that does
+// not free a mark
+TEST_F(near_cache_failed_read_test,
+       a_failed_read_does_not_keep_later_ones_out_with_a_listener)
+{
+    check_reads_after_a_failed_one(true);
 }
 
 TEST_F(ClientMapNearCacheTest, testRemoveAllNearCache)
@@ -2674,7 +2781,7 @@ IssueTest::IssueTest()
           } else {
               // The received event should be the addition of key value: 2, 20
               ASSERT_EQ(20, event.get_value().get<int>().value());
-              this->latch2_.count_down();
+              this->latch2_.try_count_down();
           }
       })
       .on_updated([this](entry_event&& event) {
@@ -2710,6 +2817,138 @@ TEST_F(IssueTest, testOperationRedo_smartRoutingDisabled)
     client.shutdown().get();
 }
 
+// The client can get an event before it knows the member that sent it, and
+// after that member has left.
+TEST_F(IssueTest, events_of_an_unknown_member_should_be_delivered)
+{
+    HazelcastServer server(default_server_factory());
+    hazelcast_client client{ new_client(get_config()).get() };
+    spi::ClientContext context(client);
+    auto unknown = context.random_uuid();
+    std::vector<boost::uuids::uuid> members;
+
+    impl::item_event_handler<protocol::codec::set_addlistener_handler>
+      item_handler("my_set",
+                   context.get_logger(),
+                   context.get_client_cluster_service(),
+                   context.get_serialization_service(),
+                   item_listener()
+                     .on_added([&members](item_event&& event) {
+                         members.push_back(event.get_member().get_uuid());
+                     })
+                     .on_removed([&members](item_event&& event) {
+                         members.push_back(event.get_member().get_uuid());
+                     }),
+                   true);
+    boost::optional<serialization::pimpl::data> item(
+      context.get_serialization_service().to_data(1));
+    EXPECT_NO_THROW(item_handler.handle_item(
+      item, unknown, static_cast<int32_t>(item_event_type::ADDED)));
+    EXPECT_NO_THROW(item_handler.handle_item(
+      item, unknown, static_cast<int32_t>(item_event_type::REMOVED)));
+
+    impl::EntryEventHandler<protocol::codec::map_addentrylistener_handler>
+      entry_handler("my_map",
+                    context.get_client_cluster_service(),
+                    context.get_serialization_service(),
+                    entry_listener()
+                      .on_map_cleared([&members](map_event&& event) {
+                          members.push_back(event.get_member().get_uuid());
+                      })
+                      .on_map_evicted([&members](map_event&& event) {
+                          members.push_back(event.get_member().get_uuid());
+                      }),
+                    true,
+                    context.get_logger());
+    for (auto type :
+         { entry_event::type::CLEAR_ALL, entry_event::type::EVICT_ALL }) {
+        EXPECT_NO_THROW(entry_handler.handle_entry(boost::none,
+                                                   boost::none,
+                                                   boost::none,
+                                                   boost::none,
+                                                   static_cast<int32_t>(type),
+                                                   unknown,
+                                                   1));
+    }
+
+    EXPECT_EQ(std::vector<boost::uuids::uuid>(4, unknown), members);
+    client.shutdown().get();
+}
+
+class replicated_map_event_test : public ClientTest
+{
+protected:
+    using handler_t = protocol::codec::replicatedmap_addentrylistener_handler;
+
+    static std::shared_ptr<handler_t> create_handler(
+      spi::ClientContext& context,
+      const std::string& name,
+      entry_listener&& listener)
+    {
+        return std::make_shared<replicated_map::EntryEventHandler<handler_t>>(
+          name,
+          context.get_client_cluster_service(),
+          context.get_serialization_service(),
+          std::move(listener),
+          context.get_logger());
+    }
+
+    static void fire_clear_event(handler_t& handler, boost::uuids::uuid member)
+    {
+        handler.handle_entry(boost::none,
+                             boost::none,
+                             boost::none,
+                             boost::none,
+                             static_cast<int32_t>(entry_event::type::CLEAR_ALL),
+                             member,
+                             1);
+    }
+};
+
+TEST_F(replicated_map_event_test,
+       clear_event_of_an_unknown_member_should_be_delivered)
+{
+    HazelcastServer server(default_server_factory());
+    hazelcast_client client{ new_client(get_config()).get() };
+    spi::ClientContext context(client);
+    auto unknown = context.random_uuid();
+    const std::string name("my_map");
+    std::vector<boost::uuids::uuid> members;
+    auto handler = create_handler(
+      context,
+      name,
+      entry_listener().on_map_cleared([&members](map_event&& event) {
+          members.push_back(event.get_member().get_uuid());
+      }));
+
+    EXPECT_NO_THROW(fire_clear_event(*handler, unknown));
+
+    EXPECT_EQ(std::vector<boost::uuids::uuid>(1, unknown), members);
+    client.shutdown().get();
+}
+
+// The proxy, and the name in it, can be gone when an event is handled.
+TEST_F(replicated_map_event_test, handler_should_keep_the_name_of_the_map)
+{
+    HazelcastServer server(default_server_factory());
+    hazelcast_client client{ new_client(get_config()).get() };
+    spi::ClientContext context(client);
+    std::string name("my_map");
+    std::string name_of_event;
+    auto handler = create_handler(
+      context,
+      name,
+      entry_listener().on_map_cleared([&name_of_event](map_event&& event) {
+          name_of_event = event.get_name();
+      }));
+
+    name = "freed!";
+    EXPECT_NO_THROW(fire_clear_event(*handler, context.random_uuid()));
+
+    EXPECT_EQ("my_map", name_of_event);
+    client.shutdown().get();
+}
+
 TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
 {
     HazelcastServer server(default_server_factory());
@@ -2737,15 +2976,45 @@ TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
     ASSERT_TRUE(server.shutdown());
     HazelcastServer server2(default_server_factory());
 
-    // Put a 2nd entry to the map
-    (void)map->put(2, 20).get();
-
-    // Verify that the 2nd entry is received by the listener
-    ASSERT_OPEN_EVENTUALLY(latch2_);
+    // Verify that the listener receives a 2nd entry. The client registers it
+    // again after it has connected, and an entry that is put earlier sends no
+    // event, so put it until the event comes.
+    auto received = boost::cv_status::timeout;
+    for (int i = 0; i < 1200 && received == boost::cv_status::timeout; ++i) {
+        map->delete_entry(2).get();
+        map->put(2, 20).get();
+        received = latch2_.wait_for(boost::chrono::milliseconds(100));
+    }
+    ASSERT_EQ(boost::cv_status::no_timeout, received);
 
     // Shut down the server
     ASSERT_TRUE(server2.shutdown());
 
+    client.shutdown().get();
+}
+
+TEST_F(IssueTest, ringbuffer_should_ask_again_for_its_capacity_after_a_failure)
+{
+    auto config = get_config();
+    config.set_property("hazelcast.client.invocation.timeout.seconds", "1");
+    std::unique_ptr<HazelcastServer> server(
+      new HazelcastServer(default_server_factory()));
+    auto client = new_client(std::move(config)).get();
+    auto rb = client.get_ringbuffer("ring").get();
+    server->terminate();
+    ASSERT_ANY_THROW(rb->capacity().get());
+
+    server.reset(new HazelcastServer(default_server_factory()));
+    int64_t capacity = 0;
+    for (int i = 0; i < 60 && capacity == 0; ++i) {
+        try {
+            capacity = rb->capacity().get();
+        } catch (const exception::iexception&) {
+            // Not connected yet
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+    ASSERT_LT(0, capacity);
     client.shutdown().get();
 }
 
@@ -2768,6 +3037,92 @@ TEST_F(IssueTest, testIssue221)
     ASSERT_THROW((map->get<int, int>(1).get()),
                  exception::hazelcast_client_not_active);
 
+    client.shutdown().get();
+}
+
+TEST_F(IssueTest, near_cached_maps_should_be_created_with_one_free_user_thread)
+{
+    HazelcastServer server(default_server_factory());
+    // The client uses it until it is destroyed
+    boost::latch release(1);
+    auto config = get_config();
+    config.set_executor_pool_size(2);
+    config.add_near_cache_config(config::near_cache_config("near_map"));
+    config.add_near_cache_config(config::near_cache_config("near_replicated"));
+    auto client = new_client(std::move(config)).get();
+    // The client cannot be destroyed while its thread waits
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [&release](void*) { release.try_count_down(); });
+    spi::ClientContext context(client);
+    context.get_client_execution_service().get_user_executor().submit(
+      [&release]() { release.wait(); });
+
+    // The other thread initializes the maps. It waits for the registration of
+    // the invalidation listener, which has to end without a user thread.
+    auto map = client.get_map("near_map");
+    auto replicated_map = client.get_replicated_map("near_replicated");
+    auto map_status = map.wait_for(boost::chrono::seconds(60));
+    auto replicated_map_status =
+      replicated_map.wait_for(boost::chrono::seconds(60));
+    release.try_count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              client.shutdown().wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready, map_status);
+    ASSERT_EQ(boost::future_status::ready, replicated_map_status);
+    ASSERT_NO_THROW(map.get());
+    ASSERT_NO_THROW(replicated_map.get());
+}
+
+TEST_F(IssueTest, listener_should_be_added_and_removed_with_no_free_user_thread)
+{
+    HazelcastServer server(default_server_factory());
+    // The client uses it until it is destroyed
+    boost::latch release(1);
+    auto config = get_config();
+    config.set_executor_pool_size(1);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map("my_map").get();
+    // The client cannot be destroyed while its thread waits
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [&release](void*) { release.try_count_down(); });
+    spi::ClientContext context(client);
+    context.get_client_execution_service().get_user_executor().submit(
+      [&release]() { release.wait(); });
+
+    auto added = map->add_entry_listener(entry_listener(), false);
+    auto added_status = added.wait_for(boost::chrono::seconds(60));
+    if (added_status != boost::future_status::ready) {
+        release.try_count_down();
+    }
+    auto removed = map->remove_entry_listener(added.get());
+    auto removed_status = removed.wait_for(boost::chrono::seconds(60));
+    release.try_count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              client.shutdown().wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready, added_status);
+    ASSERT_EQ(boost::future_status::ready, removed_status);
+    ASSERT_TRUE(removed.get());
+}
+
+TEST_F(IssueTest, listener_should_be_removed_at_the_limit_of_concurrent_calls)
+{
+    HazelcastServer server(default_server_factory());
+    auto config = get_config();
+    config.set_property("hazelcast.client.max.concurrent.invocations", "1");
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map("my_map").get();
+    auto queue = client.get_queue("never-offered-to").get();
+    auto id = map->add_entry_listener(entry_listener(), false).get();
+
+    // The one call that is allowed, it does not end before the shutdown
+    auto take = queue->take<int>();
+    auto removed = map->remove_entry_listener(id);
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(removed.get());
     client.shutdown().get();
 }
 
@@ -2828,25 +3183,6 @@ TEST_F(IssueTest,
     hz.shutdown().get();
 }
 
-TEST_F(IssueTest, shutdown_should_keep_a_proxy_until_its_calls_have_failed)
-{
-    HazelcastServer server(default_server_factory());
-    auto client = new_client(get_config()).get();
-    // The application keeps no handle of the queue
-    std::weak_ptr<iqueue> queue = client.get_queue("never-offered-to").get();
-    auto proxy_was_alive = queue.lock()->take<int>().then(
-      boost::launch::sync, [queue](boost::future<boost::optional<int>> f) {
-          EXPECT_THROW(f.get(), exception::iexception);
-          return !queue.expired();
-      });
-    ASSERT_FALSE(proxy_was_alive.is_ready());
-
-    client.shutdown().get();
-
-    ASSERT_TRUE(proxy_was_alive.get());
-    ASSERT_TRUE(queue.expired());
-}
-
 TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)
 {
     HazelcastServer server(default_server_factory());
@@ -2859,6 +3195,26 @@ TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)
 
     ASSERT_NO_THROW(shutdown_future.get());
     ASSERT_FALSE(hz.get_lifecycle_service().is_running());
+}
+
+TEST_F(IssueTest, shutdown_should_keep_a_proxy_until_its_calls_have_failed)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    // The application keeps no handle of the queue
+    std::weak_ptr<iqueue> queue = client.get_queue("never-offered-to").get();
+    auto proxy_was_alive = queue.lock()->take<int>().then(
+      boost::launch::sync, [queue](boost::future<boost::optional<int>> f) {
+          EXPECT_THROW(f.get(), exception::hazelcast_client_not_active);
+          return !queue.expired();
+      });
+    ASSERT_FALSE(proxy_was_alive.is_ready());
+
+    client.shutdown().get();
+
+    ASSERT_TRUE(proxy_was_alive.is_ready());
+    ASSERT_TRUE(proxy_was_alive.get());
+    ASSERT_TRUE(queue.expired());
 }
 
 TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
@@ -2879,6 +3235,183 @@ TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
 
     ASSERT_NO_THROW(shutdown_future.get());
     ASSERT_TRUE(client_alive.expired());
+}
+
+TEST_F(IssueTest, shutdown_should_end_while_a_proxy_is_being_created)
+{
+    HazelcastServer server(default_server_factory());
+    boost::latch disconnected(1);
+    auto client = new_client(get_config()).get();
+    client.add_lifecycle_listener(lifecycle_listener().on_disconnected(
+      [&disconnected]() { disconnected.try_count_down(); }));
+    server.terminate();
+    ASSERT_OPEN_EVENTUALLY(disconnected);
+
+    // Tried again until the shutdown, since there is no connection
+    auto map = client.get_map("my_map");
+    auto shutdown_future = client.shutdown();
+
+    ASSERT_EQ(boost::future_status::ready,
+              shutdown_future.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(map.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, shutdown_should_wait_for_a_near_cached_map_being_created)
+{
+    HazelcastServer server(default_server_factory());
+    // The client uses them until it is destroyed
+    boost::latch release(1);
+    boost::latch shut_down(1);
+    auto config = get_config();
+    config.set_executor_pool_size(1);
+    config.add_near_cache_config(config::near_cache_config("near"));
+    auto client = new_client(std::move(config)).get();
+    client.add_lifecycle_listener(lifecycle_listener().on_shutdown(
+      [&shut_down]() { shut_down.try_count_down(); }));
+
+    // The only user thread is busy, so the map is not initialized when the
+    // member has answered
+    spi::ClientContext context(client);
+    context.get_client_execution_service().get_user_executor().submit(
+      [&release]() { release.wait(); });
+    auto map = client.get_map("near");
+    auto call_id = context.get_call_id_sequence()->get_last_call_id();
+    auto answered = [&]() {
+        return !context.get_invocation_service().get_invocation(call_id);
+    };
+    for (int i = 0; i < 600 && !answered(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_TRUE(answered());
+
+    auto shutdown_future = client.shutdown();
+    // It is fired after the listener service has stopped, which the map needs
+    auto too_early = shut_down.wait_for(boost::chrono::seconds(2));
+    release.count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              shutdown_future.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::cv_status::timeout, too_early);
+    ASSERT_NO_THROW(map.get());
+}
+
+TEST_F(IssueTest, shutdown_should_end_while_a_proxy_is_destroyed_and_created)
+{
+    HazelcastServer server(default_server_factory());
+    boost::latch disconnected(1);
+    auto client = new_client(get_config()).get();
+    client.add_lifecycle_listener(lifecycle_listener().on_disconnected(
+      [&disconnected]() { disconnected.try_count_down(); }));
+    auto stale_map = client.get_map("my_map").get();
+    stale_map->destroy().get();
+    server.terminate();
+    ASSERT_OPEN_EVENTUALLY(disconnected);
+
+    // Tried again until the shutdown, and the destroy() waits for it
+    auto map = client.get_map("my_map");
+    // Not std::async: the destructor of its future waits
+    auto destroyed = boost::async(boost::launch::async, [stale_map]() {
+        try {
+            stale_map->destroy().get();
+        } catch (const exception::iexception&) {
+            // The map could not be created
+        }
+    });
+    // Too short a time could hide the defect, but not fail the test
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    auto shutdown_future = client.shutdown();
+
+    ASSERT_EQ(boost::future_status::ready,
+              shutdown_future.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(map.get(), exception::hazelcast_client_not_active);
+    ASSERT_EQ(boost::future_status::ready,
+              destroyed.wait_for(boost::chrono::seconds(60)));
+}
+
+TEST_F(IssueTest, add_listener_after_shutdown_throws)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto id = map->add_entry_listener(entry_listener(), false);
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, add_listener_while_shutting_down_throws)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    boost::future<boost::uuids::uuid> id;
+    hz.add_lifecycle_listener(lifecycle_listener().on_shutting_down(
+      [&]() { id = map->add_entry_listener(entry_listener(), false); }));
+
+    hz.shutdown().get();
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, remove_unknown_listener_after_shutdown_returns_false)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto removed =
+      map->remove_entry_listener(boost::uuids::random_generator()());
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(120)));
+    ASSERT_FALSE(removed.get());
+}
+
+TEST_F(IssueTest, remove_listener_after_shutdown_returns_true)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    auto id = map->add_entry_listener(entry_listener(), false).get();
+    hz.shutdown().get();
+
+    auto removed = map->remove_entry_listener(id);
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(removed.get());
+}
+
+TEST_F(IssueTest, execute_after_shutdown_runs_the_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    hz.shutdown().get();
+
+    bool ran = false;
+    spi::ClientContext(hz).get_client_execution_service().execute(
+      [&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    hz.shutdown().get();
+
+    bool ran = false;
+    spi::ClientContext(hz).get_client_execution_service().schedule(
+      [&ran]() { ran = true; }, std::chrono::milliseconds(1));
+
+    ASSERT_TRUE(ran);
 }
 
 TEST_F(IssueTest, testIssue753)
@@ -3690,6 +4223,36 @@ TEST(ClientMessageTest, test_decode_sql_error)
 namespace hazelcast {
 namespace client {
 namespace test {
+
+TEST(MemberTest, every_constructor_should_set_the_address_and_the_uuid)
+{
+    // Not zero, so that a field that is not set shows. The uuid can show it
+    // only with Boost before 1.86, which the nightly builds use.
+    alignas(member) unsigned char memory[sizeof(member)];
+    auto fill = [&memory]() {
+        // volatile: the compiler may drop other writes before a placement new
+        volatile unsigned char* bytes = memory;
+        for (size_t i = 0; i < sizeof(memory); ++i) {
+            bytes[i] = 0xAB;
+        }
+    };
+    auto check = [&fill](member* m, int port, boost::uuids::uuid uuid) {
+        EXPECT_EQ(address("localhost", port), m->get_address());
+        EXPECT_EQ(uuid, m->get_uuid());
+        m->~member();
+        fill();
+    };
+    boost::uuids::uuid nil{};
+    boost::uuids::uuid uuid{};
+    uuid.data[0] = 1;
+    address with_port("localhost", 5701);
+
+    fill();
+    check(new (memory) member(), 0, nil);
+    check(new (memory) member(with_port), 5701, nil);
+    check(new (memory) member(uuid), 0, uuid);
+    check(new (memory) member(with_port, uuid, false, {}, {}), 5701, uuid);
+}
 
 TEST(hot_restart_test, test_membership_events)
 {

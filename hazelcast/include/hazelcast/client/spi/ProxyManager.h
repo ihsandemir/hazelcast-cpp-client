@@ -106,13 +106,21 @@ public:
     void init();
 
     /**
-     * Shuts the proxies down. They stay alive until release_proxies: the calls
-     * in flight fail later in the shutdown of the client, and what runs then
-     * may use the proxy of the call, which the application need not have kept.
+     * Shuts the proxies down. It does not wait for the ones that are being
+     * created: a member that does not answer could keep it waiting for ever.
      */
     void destroy();
 
-    /// Called when no call is in flight any more
+    /**
+     * Waits for the proxies that are being created. The connections have to be
+     * closed, which makes the calls of the creations end, and the user executor
+     * has to run. The proxies stay alive until release_proxies: the calls in
+     * flight fail later in the shutdown of the client, and what runs then may
+     * use the proxy of the call, which the application need not have kept.
+     */
+    void clear();
+
+    /// Called when no thread is left that could run what follows a call
     void release_proxies();
 
 private:
@@ -175,10 +183,10 @@ private:
                       0>
       ready_proxies_;
     proxy_map proxies_;
-    /// Shut down, but not released yet
-    proxy_map shut_down_proxies_;
     std::recursive_mutex lock_;
     ClientContext& client_;
+    /// Shut down, but not released yet
+    proxy_map shut_down_proxies_;
 };
 } // namespace spi
 } // namespace client

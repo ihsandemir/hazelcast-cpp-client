@@ -804,6 +804,11 @@ query_utils::member_of_same_larger_version_group(
     // The members should have at most 2 different version (ignoring the patch
     // version). Find a random member from the larger same-version group.
 
+    const auto same_group = [](const member::version& a,
+                               const member::version& b) {
+        return a.major == b.major && a.minor == b.minor;
+    };
+
     // we don't use 2-element array to save on litter
     boost::optional<member::version> version0;
     boost::optional<member::version> version1;
@@ -815,18 +820,18 @@ query_utils::member_of_same_larger_version_group(
             continue;
         }
         auto v = m->get_version();
-        if (!version0 || *version0 == v) {
+        if (!version0 || same_group(*version0, v)) {
             version0 = v;
             ++count0;
-        } else if (!version1 || *version1 == v) {
+        } else if (!version1 || same_group(*version1, v)) {
             version1 = v;
             ++count1;
         } else {
             throw exception::runtime(
               "query_utils::member_of_same_larger_version_group",
               (boost::format(
-                 "More than 2 distinct member versions found: %1% , %2%") %
-               version0 % version1)
+                 "More than 2 distinct member versions found: %1%, %2%, %3%") %
+               *version0 % *version1 % v)
                 .str());
         }
     }
@@ -855,7 +860,7 @@ query_utils::member_of_same_larger_version_group(
     std::uniform_int_distribution<int> distribution(0, (int)(count - 1));
     auto random_member_index = distribution(generator);
     for (const auto* m : members) {
-        if (!m->is_lite_member() && m->get_version() == version) {
+        if (!m->is_lite_member() && same_group(m->get_version(), version)) {
             random_member_index--;
             if (random_member_index < 0) {
                 return m->get_uuid();
@@ -987,12 +992,20 @@ sql_result::row_iterator_sync::timeout() const
     return iterator_.timeout();
 }
 
+void
+sql_result::row_iterator_sync::skip_empty_pages() const
+{
+    // only the first row of a page can be missing
+    while (row_idx_ == 0 && iterator_ != page_iterator_sync{} &&
+           iterator_.page()->rows().empty()) {
+        ++iterator_;
+    }
+}
+
 const sql_page::sql_row&
 sql_result::row_iterator_sync::operator*() const
 {
-    while (iterator_.page()->rows().empty()) {
-        ++iterator_;
-    }
+    skip_empty_pages();
 
     return iterator_.page()->rows().at(row_idx_);
 }
@@ -1006,7 +1019,12 @@ sql_result::row_iterator_sync::operator->() const
 sql_result::row_iterator_sync&
 sql_result::row_iterator_sync::operator++()
 {
-    ++row_idx_;
+    // An empty page has no row to leave. If the next page does not arrive in
+    // time, the iterator stays as it was.
+    if (iterator_ != page_iterator_sync{} &&
+        !iterator_.page()->rows().empty()) {
+        ++row_idx_;
+    }
 
     while (iterator_ != page_iterator_sync{} &&
            row_idx_ >= iterator_.page()->rows().size()) {
@@ -1021,6 +1039,10 @@ bool
 operator==(const sql_result::row_iterator_sync& x,
            const sql_result::row_iterator_sync& y)
 {
+    // an empty first page does not tell if there is a row
+    x.skip_empty_pages();
+    y.skip_empty_pages();
+
     return x.iterator_ == y.iterator_;
 }
 

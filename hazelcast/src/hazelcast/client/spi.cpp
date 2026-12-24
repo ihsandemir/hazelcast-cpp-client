@@ -112,10 +112,17 @@ ProxyManager::init()
 void
 ProxyManager::destroy()
 {
-    std::lock_guard<std::recursive_mutex> guard(lock_);
-    for (auto& p : proxies_) {
+    proxy_map proxies;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        proxies = proxies_;
+    }
+    for (auto& p : proxies) {
+        if (!p.second.is_ready()) {
+            // Still being created, there is nothing to shut down
+            continue;
+        }
         try {
-            auto proxy = p.second.get();
             p.second.get()->on_shutdown();
         } catch (std::exception& se) {
             auto& lg = client_.get_logger();
@@ -128,8 +135,23 @@ ProxyManager::destroy()
                          se.what()));
         }
     }
-    shut_down_proxies_.swap(proxies_);
-    ready_proxies_.clear();
+}
+
+void
+ProxyManager::clear()
+{
+    proxy_map proxies;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        proxies.swap(proxies_);
+        ready_proxies_.clear();
+    }
+    // Without the lock, which a creation that fails needs
+    for (auto& p : proxies) {
+        p.second.wait();
+    }
+    std::lock_guard<std::recursive_mutex> guard(lock_);
+    shut_down_proxies_.swap(proxies);
 }
 
 size_t
@@ -177,14 +199,29 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
 {
     DefaultObjectNamespace objectNamespace(proxy.get_service_name(),
                                            proxy.get_name());
-    std::shared_ptr<ClientProxy> registeredProxy;
+    boost::shared_future<std::shared_ptr<ClientProxy>> registered_future;
     {
         std::lock_guard<std::recursive_mutex> guard(lock_);
         auto it = proxies_.find(objectNamespace);
-        registeredProxy = it == proxies_.end() ? nullptr : it->second.get();
         if (it != proxies_.end()) {
+            registered_future = it->second;
+        }
+    }
+    std::shared_ptr<ClientProxy> registeredProxy;
+    if (registered_future.valid()) {
+        // It may still be created: without the lock, which a creation that
+        // fails needs
+        registeredProxy = registered_future.get();
+
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        auto it = proxies_.find(objectNamespace);
+        if (it != proxies_.end() && it->second.has_value() &&
+            it->second.get() == registeredProxy) {
             proxies_.erase(it);
             ready_proxies_.remove(objectNamespace);
+        } else {
+            // Another thread destroyed it meanwhile, or the client shuts down
+            registeredProxy.reset();
         }
     }
 
@@ -491,13 +528,14 @@ lifecycle_service::shutdown()
         client_context_.get_clientstatistics().shutdown();
         client_context_.get_proxy_manager().destroy();
         client_context_.get_connection_manager().shutdown();
+        client_context_.get_proxy_manager().clear();
         client_context_.get_client_cluster_service().shutdown();
         client_context_.get_invocation_service().shutdown();
         client_context_.get_client_listener_service().shutdown();
         client_context_.get_near_cache_manager().destroy_all_near_caches();
         fire_lifecycle_event(lifecycle_event::SHUTDOWN);
         client_context_.get_client_execution_service().shutdown();
-        // The continuations of all calls have run
+        // The threads which run what follows a call have ended
         client_context_.get_proxy_manager().release_proxies();
         client_context_.get_serialization_service().dispose();
         shutdown_completed_latch_.count_down();
@@ -612,7 +650,20 @@ lifecycle_service::fire_lifecycle_event(const lifecycle_event& lifecycle_event)
     }
 
     for (auto& item : listeners_) {
-        fire_one(item.second);
+        // What a listener throws must not end what the client is doing, such
+        // as to connect or to shut down
+        try {
+            fire_one(item.second);
+        } catch (const std::exception& e) {
+            HZ_LOG(lg,
+                   warning,
+                   (boost::format("A lifecycle listener threw an exception: "
+                                  "%1%") %
+                    e.what())
+                     .str());
+        } catch (...) {
+            HZ_LOG(lg, warning, "A lifecycle listener threw an exception");
+        }
     }
 }
 
@@ -875,14 +926,15 @@ ClientInvocationServiceImpl::shutdown()
         response_handler_->shutdown();
     }
 
-    // The connections are closed at this point. The future of an invocation
-    // keeps the invocation, so the invocation has to fail here.
+    // The connections are closed and the response threads have ended. What is
+    // still registered, such as a call that waits for the ack of a backup,
+    // would get no response any more, and the future of a call keeps the call.
     for (auto& entry : invocations_.snapshot()) {
         entry.second->notify_exception_with_owned_permission(
           std::make_exception_ptr(boost::enable_current_exception(
             exception::hazelcast_client_not_active(
               "ClientInvocationServiceImpl::shutdown",
-              "Client is shutting down"))));
+              "Client is shut down"))));
     }
 }
 
@@ -1027,11 +1079,9 @@ void
 ClientInvocationServiceImpl::check_backup_timeouts(
   std::chrono::milliseconds backup_timeout)
 {
+    // The calls are visited on a copy: one that ends removes itself
     for (auto& entry : invocations_.snapshot()) {
-        if (entry.second->detect_and_handle_backup_timeout(backup_timeout)) {
-            // A correlation id is given once, so this removes that entry
-            invocations_.erase(entry.first);
-        }
+        entry.second->detect_and_handle_backup_timeout(backup_timeout);
     }
 }
 
@@ -2176,6 +2226,23 @@ ClientInvocation::deliver(boost::exception_ptr exception)
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke_urgent()
 {
+    send_urgent();
+    return complete_call_id_sequence();
+}
+
+protocol::ClientMessage
+ClientInvocation::invoke_urgent_and_wait()
+{
+    send_urgent();
+    auto response = get_promise().get_future();
+    response.wait();
+    anchor_->call_id_sequence->complete();
+    return response.get();
+}
+
+void
+ClientInvocation::send_urgent()
+{
     assert(get_client_message());
     get_promise();
     urgent_ = true;
@@ -2185,7 +2252,6 @@ ClientInvocation::invoke_urgent()
     current_message().set_correlation_id(correlation_id);
     correlation_id_.store(correlation_id);
     invoke_on_selection();
-    return complete_call_id_sequence();
 }
 
 boost::future<void>
@@ -2693,7 +2759,7 @@ ClientInvocation::execute()
             << (invoke_count_ - MAX_FAST_INVOCATION_COUNT),
           std::chrono::duration_cast<std::chrono::milliseconds>(retry_pause_)
             .count());
-        retry_timer_ = anchor_->execution_service->schedule(
+        anchor_->execution_service->schedule(
           command, std::chrono::milliseconds(delayMillis));
     }
 }
@@ -2756,8 +2822,8 @@ ClientInvocation::notify_backup()
 }
 
 bool
-ClientInvocation::detect_and_handle_backup_timeout(
-  const std::chrono::milliseconds& backup_timeout)
+ClientInvocation::is_backup_timed_out(
+  const std::chrono::milliseconds& backup_timeout) const
 {
     // if the backups have completed, we are done; this also filters out all non
     // backup-aware operations since the backupsAcksExpected will always be
@@ -2776,9 +2842,16 @@ ClientInvocation::detect_and_handle_backup_timeout(
     // if this has not yet expired (so has not been in the system for a too long
     // period) we ignore it
     auto pending_receive_time = pending_response_received_time_.load();
-    if (pending_receive_time + backup_timeout >=
-        std::chrono::steady_clock::now()) {
-        return false;
+    return pending_receive_time + backup_timeout <
+           std::chrono::steady_clock::now();
+}
+
+void
+ClientInvocation::detect_and_handle_backup_timeout(
+  const std::chrono::milliseconds& backup_timeout)
+{
+    if (!is_backup_timed_out(backup_timeout)) {
+        return;
     }
 
     if (invocation_service_.fail_on_indeterminate_state()) {
@@ -2789,20 +2862,19 @@ ClientInvocation::detect_and_handle_backup_timeout(
            << *this << " failed because backup acks missed.")
             .build());
         notify_exception_with_owned_permission(
-          std::make_exception_ptr(exception), false);
-        return true;
+          std::make_exception_ptr(exception));
+        return;
     }
 
     // the backups have not yet completed, but we are going to release the
     // future anyway if a pendingResponse has been set
-    complete_with_pending_response(false);
-    return true;
+    complete_with_pending_response();
 }
 
 void
-ClientInvocation::complete_with_pending_response(bool erase)
+ClientInvocation::complete_with_pending_response()
 {
-    complete(*pending_response_.load(), erase);
+    complete(*pending_response_.load());
 }
 bool
 ClientInvocation::get_permission_to_notify(int64_t response_correlation_id)
@@ -2871,12 +2943,9 @@ ClientInvocation::notify_response(
 
 void
 ClientInvocation::notify_exception_with_owned_permission(
-  std::exception_ptr exception,
-  bool erase)
+  std::exception_ptr exception)
 {
-    if (erase) {
-        erase_invocation();
-    }
+    erase_invocation();
     try {
         std::rethrow_exception(exception);
     } catch (exception::iexception& iex) {
@@ -2952,22 +3021,12 @@ ClientInvocation::complete_call_id_sequence()
 {
     auto id_seq = anchor_->call_id_sequence;
     auto self = shared_from_this();
-    auto& user_executor = anchor_->execution_service->get_user_executor();
-    if (user_executor.closed()) {
-        return get_promise().get_future().then(
-          boost::launch::sync,
-          [self, id_seq](boost::future<protocol::ClientMessage> f) {
-              id_seq->complete();
-              return f.get();
-          });
-    } else {
-        return get_promise().get_future().then(
-          user_executor,
-          [self, id_seq](boost::future<protocol::ClientMessage> f) {
-              id_seq->complete();
-              return f.get();
-          });
-    }
+    return get_promise().get_future().then(
+      anchor_->execution_service->get_user_executor(),
+      [self, id_seq](boost::future<protocol::ClientMessage> f) {
+          id_seq->complete();
+          return f.get();
+      });
 }
 
 ClientContext&
@@ -3561,7 +3620,7 @@ listener_service_impl::register_listener(
         return register_listener_internal(listener_message_codec, handler);
     });
     auto f = task.get_future();
-    boost::asio::post(registration_executor_->get_executor(), std::move(task));
+    registration_executor_->submit(std::move(task));
     return f;
 }
 
@@ -3574,7 +3633,7 @@ listener_service_impl::deregister_listener(boost::uuids::uuid registration_id)
     boost::packaged_task<bool()> task(
       [=]() { return deregister_listener_internal(registration_id); });
     auto f = task.get_future();
-    boost::asio::post(registration_executor_->get_executor(), std::move(task));
+    registration_executor_->submit(std::move(task));
     return f;
 }
 
@@ -3676,6 +3735,12 @@ listener_service_impl::register_listener_internal(
   std::shared_ptr<ListenerMessageCodec> listener_message_codec,
   std::shared_ptr<client::impl::BaseEventHandler> handler)
 {
+    if (!client_context_.get_lifecycle_service().is_running()) {
+        BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
+          "listener_service_impl::register_listener_internal",
+          "Client is not active"));
+    }
+
     auto user_registration_id = client_context_.random_uuid();
 
     std::shared_ptr<listener_registration> registration(
@@ -3722,7 +3787,7 @@ listener_service_impl::deregister_listener_internal(
               listenerMessageCodec->encode_remove_request(serverRegistrationId);
             auto invocation = ClientInvocation::create(
               client_context_, request, "", subscriber);
-            invocation->invoke().get();
+            invocation->invoke_urgent_and_wait();
 
             remove_event_handler(registration->call_id, subscriber);
 
@@ -3810,7 +3875,7 @@ listener_service_impl::invoke(
       "",
       connection);
     invocation->set_event_handler(handler);
-    auto clientMessage = invocation->invoke_urgent().get();
+    auto clientMessage = invocation->invoke_urgent_and_wait();
 
     auto serverRegistrationId = codec->decode_add_response(clientMessage);
     handler->on_listener_register();

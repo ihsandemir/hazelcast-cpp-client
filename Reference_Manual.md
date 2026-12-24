@@ -2706,7 +2706,7 @@ Expiration means the eviction of expired records. A record is expired:
 - if it is not touched (accessed/read) for `max_idle_seconds`
 - `time_to_live_seconds` passed since it is put to Near Cache
 
-The actual expiration is performed when a record is accessed: it is checked if the record is expired or not. If it is expired, it is evicted and the value shall be looked up from the cluster.
+The actual expiration is performed when a record is accessed: it is checked if the record is expired or not. If it is expired, it is evicted and the value shall be looked up from the cluster. Expired records are also removed by a background task that runs every 5 seconds.
 
 #### 7.8.2.5. Near Cache Invalidation
 
@@ -3145,10 +3145,12 @@ Exceptions which can be thrown by SQL API are stated at below:
 - `sql_result::row_metadata()` can throw `illegal_state` exception if the result contains only update count.
 - `sql_page::sql_row::get_object(int)` can throw `index_out_of_bounds` exception if the index is out of range.
 - `sql_page::sql_row::get_object(std::string)` can throw `illegal_argument` exception if the column doesn't exist.
+- `sql_page::sql_row::get_object` can throw `hazelcast_client_not_active` exception for a column of the type `OBJECT` if the client is destroyed.
 - `sql_result::page_iterator_sync::operator++()` can throw `no_such_element` exception if the fetch operation is timed out.
 - `sql_result::page_iterator_sync::operator*()` can throw `no_such_element` exception if the iterator points to past-end element;
 - `sql_result::row_iterator_sync::operator++()` can throw `no_such_element` exception if the fetch operation is timed out.
 - `sql_result::row_iterator_sync::operator*()` can throw `no_such_element` exception if the iterator points to past-end element;
+- Comparing two `sql_result::row_iterator_sync` can throw `no_such_element` exception if the current page is empty and the fetch operation is timed out.
 
 In addition, any method which returns `boost::future<T>` can throw an exception.
 Unless otherwise is stated, `sql::hazelcast_sql_exception` is thrown.

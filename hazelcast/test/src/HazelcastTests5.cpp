@@ -304,15 +304,16 @@ to_optional_string(boost::future<int> f)
 TEST(OptionalFutureTest, an_empty_optional_is_a_value)
 {
     for (int i : { 0, 1 }) {
+        auto expected = boost::make_optional(i != 0, std::to_string(i));
         auto ready = to_optional_string(boost::make_ready_future(i));
-        ASSERT_EQ(i != 0, ready.get().has_value());
+        ASSERT_EQ(expected, ready.get());
 
         boost::promise<int> promise;
         auto shared = to_optional_string(promise.get_future()).share();
         ASSERT_FALSE(shared.is_ready());
         promise.set_value(i);
         ASSERT_TRUE(shared.is_ready());
-        ASSERT_EQ(i != 0, shared.get().has_value());
+        ASSERT_EQ(expected, shared.get());
     }
 }
 
@@ -4422,6 +4423,69 @@ protected:
 
 HazelcastServer* client_invocation_test::member_ = nullptr;
 
+// A call whose backup never acknowledges ends after the backup timeout, and the
+// task that ends it goes on with the next one.
+TEST_F(client_invocation_test, backup_timeout_ends_one_call_after_the_other)
+{
+    for (const bool fail : { false, true }) {
+        client_config cfg = get_config();
+        cfg.set_property(client_properties::OPERATION_BACKUP_TIMEOUT_MILLIS,
+                         "100");
+        cfg.set_property(
+          client_properties::FAIL_ON_INDETERMINATE_OPERATION_STATE,
+          fail ? "true" : "false");
+        // Deleted only if the calls end: a shutdown would wait for a task that
+        // is blocked.
+        auto client = new hazelcast_client(new_client(std::move(cfg)).get());
+        spi::ClientContext context{ *client };
+        auto& service = context.get_invocation_service();
+        auto connection =
+          context.get_connection_manager().get_random_connection();
+        ASSERT_TRUE(connection);
+
+        // The client itself does not use negative ids
+        for (const int64_t id : { -1, -2 }) {
+            auto request = protocol::codec::client_ping_encode();
+            request.set_correlation_id(id);
+            auto invocation = spi::impl::ClientInvocation::create(
+              context, request, "ping", connection);
+            auto result = invocation->get_promise().get_future();
+            service.register_invocation(id, invocation);
+            invocation->set_send_connection(connection);
+
+            // The response of the primary. A response has its number of backups
+            // where a request has the partition id.
+            auto response = std::make_shared<protocol::ClientMessage>(
+              protocol::codec::client_ping_encode());
+            response->set_correlation_id(id);
+            response->set_partition_id(1);
+            const auto answered = std::chrono::steady_clock::now();
+            invocation->notify(response);
+
+            ASSERT_EQ(boost::future_status::ready,
+                      result.wait_for(boost::chrono::seconds(30)))
+              << "fail " << fail << ", call " << id;
+            ASSERT_GE(std::chrono::steady_clock::now() - answered,
+                      std::chrono::milliseconds(100));
+            if (fail) {
+                ASSERT_THROW(result.get(),
+                             exception::indeterminate_operation_state);
+            } else {
+                ASSERT_NO_THROW(result.get());
+            }
+        }
+
+        // The task has ended after this
+        client->shutdown().get();
+        ASSERT_FALSE(service.get_invocation(-1));
+        ASSERT_FALSE(service.get_invocation(-2));
+
+        // A connection must not outlive its client
+        connection.reset();
+        delete client;
+    }
+}
+
 TEST_F(client_invocation_test,
        benign_double_completion_with_same_response_is_logged_at_finest)
 {
@@ -4658,6 +4722,33 @@ TEST_F(
     ASSERT_EQ(0, count_drop_logs(mtx, logs, logger::level::finest));
 
     client.shutdown().get();
+}
+
+TEST_F(client_invocation_test, shutdown_fails_a_call_that_waits_for_a_backup)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    // The member does not answer, since nothing is offered to the queue
+    auto request = protocol::codec::queue_take_encode("never-offered-to");
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "queue", 0);
+    auto result = invocation->invoke();
+
+    // The response of the primary. A response has its number of backups where a
+    // request has the partition id. The ack of the backup never arrives.
+    auto response = std::make_shared<protocol::ClientMessage>(
+      protocol::codec::client_ping_encode());
+    response->set_correlation_id(
+      invocation->get_client_message()->get_correlation_id());
+    response->set_partition_id(1);
+    ASSERT_EQ(1, response->get_number_of_backups());
+    invocation->notify(response);
+    ASSERT_FALSE(result.is_ready());
+
+    client.shutdown().get();
+
+    ASSERT_TRUE(result.is_ready());
+    ASSERT_THROW(result.get(), exception::hazelcast_client_not_active);
 }
 
 TEST(invocation_registry_test, finds_and_removes_what_was_registered)

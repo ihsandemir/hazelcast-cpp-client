@@ -26,7 +26,6 @@
 #include <mutex>
 
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
-#include <boost/asio/steady_timer.hpp>
 
 #include "hazelcast/util/Sync.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
@@ -138,6 +137,13 @@ public:
 
     boost::future<protocol::ClientMessage> invoke_urgent();
 
+    /**
+     * Blocks until the response arrives. Unlike invoke_urgent().get(), it needs
+     * no thread of the user executor: all of them can be waiting for the
+     * caller.
+     */
+    protocol::ClientMessage invoke_urgent_and_wait();
+
     void run();
 
     virtual const std::string get_name() const;
@@ -209,12 +215,17 @@ public:
     friend std::ostream& operator<<(std::ostream& os,
                                     const ClientInvocation& invocation);
 
-    friend class ::hazelcast::client::test::client_invocation_test;
     friend class ClientInvocationServiceImpl;
+
+    friend class ::hazelcast::client::test::client_invocation_test;
 
     boost::promise<protocol::ClientMessage>& get_promise();
 
-    bool detect_and_handle_backup_timeout(
+    /** If the response is there, but not every backup ack came in time. */
+    bool is_backup_timed_out(
+      const std::chrono::milliseconds& backup_timeout) const;
+
+    void detect_and_handle_backup_timeout(
       const std::chrono::milliseconds& backup_timeout);
 
 private:
@@ -309,8 +320,6 @@ private:
     std::atomic<std::chrono::steady_clock::time_point>
       pending_response_received_time_;
 
-    std::shared_ptr<boost::asio::steady_timer> retry_timer_;
-
     // Lets std::make_shared reach the private constructor, so that the
     // invocation and its reference count take one allocation.
     struct make_shared_enabler;
@@ -350,6 +359,8 @@ private:
      * message.
      */
     protocol::ClientMessage& current_message();
+
+    void send_urgent();
 
     void invoke_on_selection();
 
@@ -409,7 +420,7 @@ private:
     void complete(const std::shared_ptr<protocol::ClientMessage>& msg,
                   bool erase = true);
 
-    void complete_with_pending_response(bool erase = true);
+    void complete_with_pending_response();
 
     bool get_permission_to_notify(int64_t response_correlation_id);
 
@@ -422,8 +433,7 @@ private:
      * Only ones that can set a null on `send_connection` can notify the
      * invocation.
      */
-    void notify_exception_with_owned_permission(std::exception_ptr exception,
-                                                bool erase = true);
+    void notify_exception_with_owned_permission(std::exception_ptr exception);
 
     boost::future<protocol::ClientMessage> complete_call_id_sequence();
 };

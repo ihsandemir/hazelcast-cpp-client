@@ -566,8 +566,14 @@ ClientConnectionManagerImpl::connect_to_all_members()
                           get_or_connect(member_to_connect);
                       }
                       connecting_members_.remove(member_to_connect);
-                  } catch (std::exception&) {
+                  } catch (std::exception& e) {
                       connecting_members_.remove(member_to_connect);
+                      HZ_LOG(logger_,
+                             warning,
+                             (boost::format("Could not connect to member %1%: "
+                                            "%2%") %
+                              member_to_connect % e.what())
+                               .str());
                   }
               });
         }
@@ -1142,12 +1148,19 @@ ClientConnectionManagerImpl::connect(const address& addr)
       *io_resolvers_[idx]);
     connection->connect();
 
-    // call the interceptor from user thread
-    socket_interceptor_.connect_(connection->get_socket());
+    try {
+        // call the interceptor from user thread
+        socket_interceptor_.connect_(connection->get_socket());
 
-    auto result = authenticate_on_cluster(connection);
+        auto result = authenticate_on_cluster(connection);
 
-    return on_authenticated(connection, result);
+        return on_authenticated(connection, result);
+    } catch (...) {
+        // The pending read keeps the connection open, and the shutdown closes
+        // only the connections that are registered
+        connection->close("The connection attempt failed");
+        throw;
+    }
 }
 
 address
@@ -1274,6 +1287,22 @@ AddressProvider::is_default_provider()
     return false;
 }
 
+namespace {
+size_t
+read_buffer_size(const config::socket_options& options)
+{
+    auto size = options.get_buffer_size_in_bytes();
+    if (size <= 0) {
+        // Leaves the buffers of the socket alone, but the client needs a buffer
+        // to read into
+        return config::socket_options::DEFAULT_BUFFER_SIZE_BYTE;
+    }
+    // A buffer that cannot hold the header of a frame would never be read
+    constexpr int MIN_READ_BUFFER_SIZE = 16 * 1024;
+    return size < MIN_READ_BUFFER_SIZE ? MIN_READ_BUFFER_SIZE : size;
+}
+} // namespace
+
 Connection::Connection(
   const address& address,
   spi::ClientContext& client_context,
@@ -1286,10 +1315,9 @@ Connection::Connection(
   internal::socket::write_threads& writers,
   boost::asio::ip::tcp::resolver& resolver)
   : read_handler(*this,
-                 client_context.get_client_config()
-                   .get_network_config()
-                   .get_socket_options()
-                   .get_buffer_size_in_bytes())
+                 read_buffer_size(client_context.get_client_config()
+                                    .get_network_config()
+                                    .get_socket_options()))
   , start_time_(std::chrono::system_clock::now())
   , closed_time_duration_()
   , client_context_(client_context)
@@ -2132,9 +2160,12 @@ SSLSocket::get_ciphers()
 }
 
 void
-SSLSocket::post_connect()
+SSLSocket::post_connect(
+  std::function<void(const boost::system::error_code&)> done)
 {
-    socket_.handshake(boost::asio::ssl::stream_base::client);
+    socket_.async_handshake(
+      boost::asio::ssl::stream_base::client,
+      boost::asio::bind_executor(socket_strand_, std::move(done)));
 }
 
 std::ostream&

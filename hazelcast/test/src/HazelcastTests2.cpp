@@ -2936,9 +2936,65 @@ TEST_P(NearCacheRecordStoreTest, canCreateWithEntryCountMaxSizePolicy)
       GetParam(), config::eviction_config::ENTRY_COUNT, 1000);
 }
 
+namespace {
+using sampled_map =
+  hazelcast::util::SampleableConcurrentHashMap<serialization::pimpl::data,
+                                               serialization::pimpl::data,
+                                               serialization::pimpl::data,
+                                               int>;
+
+/// An entry for each number below count
+void
+fill_sampled_map(sampled_map& map, int count)
+{
+    for (int i = 0; i < count; ++i) {
+        std::vector<byte> bytes(12);
+        std::memcpy(&bytes[8], &i, sizeof(i));
+        map.put(std::make_shared<serialization::pimpl::data>(std::move(bytes)),
+                std::make_shared<int>(i));
+    }
+}
+} // namespace
+
+TEST(SampleableConcurrentHashMapTest, mapEmptiedBeforeTheWalk)
+{
+    sampled_map map(1);
+    fill_sampled_map(map, 1);
+    map.clear();
+
+    hazelcast::util::read_section section;
+    ASSERT_TRUE(map.get_random_samples(15).empty());
+}
+
+TEST(SampleableConcurrentHashMapTest, mapEmptiedDuringTheWalk)
+{
+    // If a walk does not end, its thread goes on after the test
+    auto map = std::make_shared<sampled_map>(1);
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    auto walks = boost::async(boost::launch::async, [map, stop]() {
+        bool all_were_entries = true;
+        while (!*stop) {
+            hazelcast::util::read_section section;
+            for (const auto& sample : map->get_random_samples(15)) {
+                all_were_entries = all_were_entries && **sample.second < 100;
+            }
+        }
+        return all_were_entries;
+    });
+    for (int i = 0; i < 2000; ++i) {
+        fill_sampled_map(*map, 100);
+        map->clear();
+    }
+    *stop = true;
+
+    ASSERT_EQ(boost::future_status::ready,
+              walks.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(walks.get());
+}
+
 // Another thread may empty the store between the check of the size and the
 // eviction
-TEST_P(NearCacheRecordStoreTest, evicts_nothing_from_an_empty_store)
+TEST_P(NearCacheRecordStoreTest, evictsNothingFromAnEmptyStore)
 {
     auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
     auto store = create_near_cache_record_store(config, GetParam());
@@ -3034,6 +3090,24 @@ TEST_P(NearCacheRecordStoreTest, valueInvalidatedBeforeItArrivesIsNotPut)
 INSTANTIATE_TEST_SUITE_P(BasicStoreTest,
                          NearCacheRecordStoreTest,
                          ::testing::Values(config::BINARY, config::OBJECT));
+
+TEST(key_state_marker_test, clear_does_not_free_the_mark_of_a_read)
+{
+    hazelcast::client::internal::nearcache::impl::KeyStateMarkerImpl marker(1);
+    serialization::pimpl::data first_key;
+    serialization::pimpl::data second_key;
+    ASSERT_TRUE(marker.try_mark(first_key));
+
+    // What a clear of the near cache does
+    marker.init();
+
+    ASSERT_FALSE(marker.try_mark(second_key));
+    // The first read learns that its value can be old, and frees the mark
+    ASSERT_FALSE(marker.try_unmark(first_key));
+    marker.force_unmark(first_key);
+    ASSERT_TRUE(marker.try_mark(second_key));
+    ASSERT_TRUE(marker.try_unmark(second_key));
+}
 
 } // namespace nearcache
 } // namespace internal
