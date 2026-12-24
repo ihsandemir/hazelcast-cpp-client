@@ -43,6 +43,9 @@ public:
 
     void leave() { inside_.fetch_sub(1); }
 
+    /// @return whether the object is about to be destroyed or already is
+    bool is_closed() const { return closed_.load(std::memory_order_acquire); }
+
     void close()
     {
         closed_.store(true);

@@ -24,6 +24,7 @@
 #include "hazelcast/client/sql/sql_column_type.h"
 #include "hazelcast/client/sql/sql_row_metadata.h"
 #include "hazelcast/client/serialization/serialization.h"
+#include "hazelcast/util/lifetime_guard.h"
 
 namespace hazelcast {
 namespace client {
@@ -65,6 +66,8 @@ public:
          * column index is out of bounds
          * @throws boost::bad_any_cast if the type of the column type isn't
          * assignable to the type \codeT\endcode
+         * @throws hazelcast::client::exception::hazelcast_client_not_active if
+         * the type of the column is object and the client is destroyed
          *
          * @see row_metadata()
          * @see sql_column_metadata::type
@@ -92,6 +95,8 @@ public:
          * with the given name is not found
          * @throws boost::any_cast_exception if the type of the column type
          * isn't assignable to the type \codeT\endcode
+         * @throws hazelcast::client::exception::hazelcast_client_not_active if
+         * the type of the column is object and the client is destroyed
          *
          * @see row_metadata()
          * @see sql_row_metadata::find_column
@@ -184,8 +189,12 @@ private:
     /**
      * sets the serialization service to be used if column type is object
      * @param ss the serialization service pointer
+     * @param client_guard closed when the client that owns the service is
+     * destroyed
      */
-    void serialization_service(serialization::pimpl::SerializationService* ss);
+    void serialization_service(
+      serialization::pimpl::SerializationService* ss,
+      std::shared_ptr<util::lifetime_guard> client_guard);
 
     void construct_rows();
 
@@ -200,6 +209,8 @@ private:
         std::vector<column> columns_;
         std::shared_ptr<sql_row_metadata> row_metadata_;
         serialization::pimpl::SerializationService* serialization_service_;
+        /// Closed when the client is destroyed, and with it the service
+        std::shared_ptr<util::lifetime_guard> client_guard_;
         /// The values of the columns of texts and of objects: where they are
         /// in the message, none for null. A value is made when it is read.
         /// Has no columns at all if the page has none of these types.
@@ -220,6 +231,7 @@ private:
                     return boost::none;
                 }
                 if (column_types_[column_index] == sql_column_type::object) {
+                    check_client();
                     return serialization_service_->to_object<T>(*bytes);
                 }
                 return to_text<T>(*bytes, std::is_same<T, std::string>());
@@ -236,6 +248,7 @@ private:
 
             // this is the object type, hence the value is `data`
             // and we need to de-serialize it
+            check_client();
             return serialization_service_->to_object<T>(
               boost::any_cast<serialization::pimpl::data>(any_value));
         }
@@ -244,6 +257,15 @@ private:
         std::size_t row_count() const;
 
     private:
+        /// To be called before the serialization service is used
+        void check_client() const
+        {
+            if (client_guard_ && client_guard_->is_closed()) {
+                BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
+                  "sql_page::get_column_value", "The client is destroyed"));
+            }
+        }
+
         bool is_raw(std::size_t column_index) const
         {
             return !raw_columns_.empty() &&

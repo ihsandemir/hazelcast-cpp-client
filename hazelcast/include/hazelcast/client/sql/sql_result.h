@@ -332,8 +332,16 @@ public:
 private:
     friend class sql_service;
 
+    /** The client may be destroyed before the result. No other member that
+     * points into the client may be used when this one is closed. */
+    std::shared_ptr<util::lifetime_guard> client_guard_;
     spi::ClientContext* client_context_;
     sql_service* service_;
+    serialization::pimpl::SerializationService* serialization_service_;
+    /** Owns the io_context that connection_ uses. Declared before it, to be
+     * destroyed after it. */
+    std::shared_ptr<connection::ClientConnectionManagerImpl>
+      connection_manager_;
     std::shared_ptr<connection::Connection> connection_;
     impl::query_id query_id_;
     int64_t update_count_;
@@ -359,6 +367,7 @@ private:
      *
      * @param client_context The client context object
      * @param service The sql service to be used
+     * @param connection_manager The owner of the connection
      * @param connection The connection used for the sql query
      * @param id The query id of the sql query
      * @param update_count The update count of the sql result
@@ -368,6 +377,8 @@ private:
      */
     sql_result(spi::ClientContext* client_context,
                sql_service* service,
+               std::shared_ptr<connection::ClientConnectionManagerImpl>
+                 connection_manager,
                std::shared_ptr<connection::Connection> connection,
                impl::query_id id,
                int64_t update_count,

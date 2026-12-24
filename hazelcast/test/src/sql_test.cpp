@@ -1191,6 +1191,42 @@ TEST_F(SqlTest, results_and_pages_can_outlive_the_client)
     open_result.reset();
 }
 
+TEST_F(SqlTest, futures_that_are_not_read_can_outlive_the_client)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    boost::future<std::shared_ptr<sql::sql_result>> result;
+    boost::future<std::shared_ptr<sql::sql_result>> dropped_result;
+    boost::future<std::shared_ptr<sql::sql_page>> page;
+    boost::future<void> closed;
+
+    {
+        auto short_lived = new_client(get_config()).get();
+        auto& service = short_lived.get_sql();
+        const char* query = "SELECT * FROM TABLE(generate_stream(100))";
+
+        result = service.execute(query);
+        dropped_result = service.execute(query);
+        closed = service.execute(query).get()->close();
+        auto pages = service.execute(query).get()->iterator();
+        pages.next().get();
+        page = pages.next();
+        result.wait();
+        dropped_result.wait();
+        closed.wait();
+        page.wait();
+    }
+    // the client is destroyed at this point; what the futures hold uses it as
+    // little as they do
+
+    dropped_result = {};
+    EXPECT_THROW(result.get(), exception::hazelcast_client_not_active);
+    EXPECT_THROW(page.get(), exception::hazelcast_client_not_active);
+    EXPECT_NO_THROW(closed.get());
+}
+
 TEST_F(SqlTest, statement_with_params)
 {
     // `SELECT` query without FROM clause is not supported before 5,0,0

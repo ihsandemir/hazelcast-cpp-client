@@ -146,6 +146,9 @@ private:
         bool is_partition_argument_index_exists = false;
     };
 
+    struct held_connection;
+    held_connection hold(std::shared_ptr<connection::Connection> connection);
+
     /// Make the result and the pages from the responses
     struct execute_decoder;
     struct page_decoder;
