@@ -113,7 +113,7 @@ public:
     {
     }
 
-    /// Not called, since the invocation owns this result
+    /// The next result does not need the invocation
     void set_owner(std::shared_ptr<void>) override {}
 
     bool is_needed_without_future() const override { return true; }

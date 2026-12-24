@@ -88,7 +88,8 @@ public:
 
     /**
      * Whether the outcome is to be delivered even if the future is gone. Then
-     * the invocation keeps the result alive, and set_owner is not called.
+     * the invocation keeps the result alive until the outcome is there, and
+     * calls set_owner only then.
      */
     virtual bool is_needed_without_future() const { return false; }
 
@@ -327,8 +328,6 @@ public:
         }
     }
 
-    /// Not called if the invocation owns the result, see
-    /// is_needed_without_future
     void set_owner(std::shared_ptr<void> owner) override
     {
         owner_ = std::move(owner);
@@ -601,8 +600,10 @@ public:
     {
     }
 
-    /// Not called, since the invocation owns this result
-    void set_owner(std::shared_ptr<void>) override {}
+    void set_owner(std::shared_ptr<void> owner) override
+    {
+        owner_ = std::move(owner);
+    }
 
     bool is_needed_without_future() const override { return true; }
 
@@ -666,6 +667,8 @@ private:
 
     OnResponse on_response_;
     OnException on_exception_;
+    /// The invocation, once the outcome is there
+    std::shared_ptr<void> owner_;
     /// Whether a handler ran. The invocation delivers from one thread at a
     /// time.
     bool handled_{ false };

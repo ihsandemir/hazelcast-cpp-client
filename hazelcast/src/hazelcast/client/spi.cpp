@@ -2107,13 +2107,26 @@ ClientInvocation::start_invocation(
     invoke_on_selection(self);
 }
 
+void
+ClientInvocation::hand_over_to(
+  const boost::shared_ptr<invocation_result>& result)
+{
+    if (kept_result_) {
+        result->set_owner(shared_from_this());
+        kept_result_.reset();
+    }
+}
+
 template<typename F>
 void
-ClientInvocation::deliver_to_result(F set)
+ClientInvocation::deliver_to_result(
+  const boost::shared_ptr<invocation_result>& result,
+  F set)
 {
     if (result_delivered_.exchange(true)) {
         BOOST_THROW_EXCEPTION(boost::promise_already_satisfied());
     }
+    hand_over_to(result);
     // The slot has to be free before the user can see the outcome and start the
     // next invocation.
     anchor_->call_id_sequence->complete();
@@ -2140,7 +2153,7 @@ ClientInvocation::deliver(
     }
     // Null if the future is gone: then nobody waits for the outcome
     auto result = result_.lock();
-    deliver_to_result([result, response](bool may_block) {
+    deliver_to_result(result, [result, response](bool may_block) {
         return !result || result->set_value(response, may_block);
     });
 }
@@ -2153,7 +2166,7 @@ ClientInvocation::deliver(boost::exception_ptr exception)
         return;
     }
     auto result = result_.lock();
-    deliver_to_result([result, exception](bool may_block) {
+    deliver_to_result(result, [result, exception](bool may_block) {
         return !result || result->set_exception(exception, may_block);
     });
 }

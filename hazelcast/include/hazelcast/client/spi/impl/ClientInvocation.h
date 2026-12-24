@@ -278,7 +278,7 @@ private:
     boost::weak_ptr<invocation_result> result_;
     /**
      * The same result if it is needed without its future. Then it does not
-     * keep this invocation alive.
+     * keep this invocation alive until the outcome is there.
      */
     boost::shared_ptr<invocation_result> kept_result_;
     bool has_result_{ false };
@@ -375,7 +375,15 @@ private:
      * repeated on the user executor with may_block set
      */
     template<typename F>
-    void deliver_to_result(F set);
+    void deliver_to_result(const boost::shared_ptr<invocation_result>& result,
+                           F set);
+
+    /**
+     * To be called with the outcome, before the caller sees it. From then on a
+     * result which was needed without its future is like any other: the thread
+     * that drops the future frees both, which is the one that allocated them.
+     */
+    void hand_over_to(const boost::shared_ptr<invocation_result>& result);
 
     bool is_bind_to_single_connection() const;
 
