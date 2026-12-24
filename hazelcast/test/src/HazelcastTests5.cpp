@@ -8666,6 +8666,58 @@ protected:
         return by_reader;
     }
 
+    /**
+     * Keeps the only thread that writes for the connections from doing so, as
+     * long as this object exists.
+     */
+    class held_write_thread
+    {
+    public:
+        explicit held_write_thread(hazelcast_client& client)
+        {
+            spi::ClientContext context(client);
+            // The client has one IO thread, so these are the one which reads
+            // and the one which writes
+            auto& contexts = context.get_connection_manager().io_contexts_;
+            auto release = release_;
+            auto held = std::make_shared<std::promise<void>>();
+            boost::asio::post(*contexts.at(1), [release, held]() {
+                held->set_value();
+                release->get_future().wait();
+            });
+            held->get_future().wait();
+        }
+
+        ~held_write_thread() { release_->set_value(); }
+
+    private:
+        std::shared_ptr<std::promise<void>> release_ =
+          std::make_shared<std::promise<void>>();
+    };
+
+    /// @return whether this thread writes the request of its next call, and
+    /// does not leave it to the thread that writes for the connections
+    bool writes_next_request()
+    {
+        auto connection = connection_of_key();
+        boost::future<boost::optional<std::string>> value;
+        bool is_written = false;
+        {
+            held_write_thread held(*client_);
+            // Later than now, so that the client does not take the connection
+            // for idle and write to it
+            auto mark =
+              std::chrono::steady_clock::now() + std::chrono::hours(1);
+            connection->last_write_time(mark);
+            value = map_->get<int, std::string>(1);
+            is_written = connection->last_write_time() != mark;
+        }
+        EXPECT_EQ(boost::future_status::ready,
+                  value.wait_for(boost::chrono::seconds(60)));
+        EXPECT_EQ("one", value.get().value());
+        return is_written;
+    }
+
     /// Lasts, since it is told at a time to come
     /// @return whether it is so now
     bool set_reader_busy(bool is_busy)
@@ -8990,6 +9042,40 @@ TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
         t.join();
     }
     ASSERT_EQ(0, not_ended);
+}
+
+TEST_P(map_response_processing_test, a_caller_that_is_alone_writes_its_request)
+{
+    // From the start of the client
+    ASSERT_TRUE_EVENTUALLY(!detection().is_detected());
+
+    ASSERT_TRUE(writes_next_request());
+}
+
+TEST_P(map_response_processing_test,
+       a_caller_leaves_its_request_to_the_write_thread_if_others_call)
+{
+    detect_for_long();
+
+    ASSERT_FALSE(writes_next_request());
+}
+
+TEST_P(map_response_processing_test,
+       a_caller_leaves_its_request_to_the_write_thread_if_it_made_other_calls)
+{
+    using spi::impl::call_pattern;
+    ASSERT_TRUE_EVENTUALLY(!detection().is_detected());
+
+    // A call of this thread that it did not read yet. At a time to come, so
+    // that it counts however long the next call takes.
+    call_pattern::is_one_of_many(
+      util::concurrency_detection::now() +
+      std::chrono::nanoseconds(std::chrono::minutes(5)).count());
+    ASSERT_FALSE(writes_next_request());
+
+    // Read now
+    call_pattern::awaited();
+    ASSERT_TRUE(writes_next_request());
 }
 
 TEST_P(map_response_processing_test, sequential_use_is_not_detected)

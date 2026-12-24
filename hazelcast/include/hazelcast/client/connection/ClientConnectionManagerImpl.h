@@ -75,6 +75,10 @@ namespace security {
 class credentials;
 }
 
+namespace test {
+class map_response_processing_test;
+}
+
 namespace connection {
 class Connection;
 
@@ -206,6 +210,8 @@ public:
                                                   client_state);
 
 private:
+    friend class ::hazelcast::client::test::map_response_processing_test;
+
     /// @return the member that the load balancer chooses, none without members
     boost::optional<boost::uuids::uuid> next_member();
 
