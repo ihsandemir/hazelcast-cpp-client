@@ -5995,6 +5995,23 @@ TEST_F(near_cache_fill_test, drops_a_value_which_was_invalidated_on_its_way)
     ASSERT_EQ(make_data(3), *cached());
 }
 
+TEST_F(near_cache_fill_test, drops_a_value_which_was_cleared_on_its_way)
+{
+    fill first(near_cache_, key_, true);
+    near_cache_->clear();
+
+    // With a mark of its own this read would hide the clear from the first one
+    fill second(near_cache_, key_, true);
+    arrive(first, 2);
+    ASSERT_EQ(nullptr, cached());
+    arrive(second, 3);
+    ASSERT_EQ(nullptr, cached());
+
+    fill next(near_cache_, key_, true);
+    arrive(next, 4);
+    ASSERT_EQ(make_data(4), *cached());
+}
+
 TEST_F(near_cache_fill_test, does_not_keep_the_value_of_a_second_read)
 {
     fill first(near_cache_, key_, true);
