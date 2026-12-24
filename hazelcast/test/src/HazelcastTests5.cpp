@@ -5021,6 +5021,47 @@ TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
     ASSERT_EQ(threads * entries_per_thread, taken);
 }
 
+// A writer leaves plain memory to the next one, as a socket does with its
+// batch. Only ThreadSanitizer reports it if push or stop_writer has too weak a
+// memory order: the counters of this test must not order the threads either.
+TEST(outbound_queue_test, a_writer_sees_what_the_one_before_it_left)
+{
+    constexpr int threads = 4;
+    constexpr int entries_per_thread = 20000;
+    internal::socket::outbound_queue queue;
+    std::vector<std::vector<internal::socket::OutboundEntry>> entries(threads);
+    for (auto& of_thread : entries) {
+        of_thread =
+          std::vector<internal::socket::OutboundEntry>(entries_per_thread);
+    }
+    // Of the writer
+    int writers = 0;
+    int taken = 0;
+    std::vector<std::thread> pushers;
+    for (int t = 0; t < threads; ++t) {
+        pushers.emplace_back([&, t] {
+            for (auto& entry : entries[t]) {
+                if (!queue.push(&entry)) {
+                    continue;
+                }
+                // Before it takes entries: that orders the threads as well
+                ++writers;
+                do {
+                    for (auto* e = queue.take_all(); e; e = e->next) {
+                        ++taken;
+                    }
+                } while (!queue.stop_writer());
+            }
+        });
+    }
+    for (auto& pusher : pushers) {
+        pusher.join();
+    }
+
+    ASSERT_LE(1, writers);
+    ASSERT_EQ(threads * entries_per_thread, taken);
+}
+
 /**
  * Reports pauses at a clock of its own.
  */
