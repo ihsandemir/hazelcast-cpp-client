@@ -1236,6 +1236,18 @@ AddressProvider::is_default_provider()
     return false;
 }
 
+namespace {
+size_t
+read_buffer_size(const config::socket_options& options)
+{
+    // 0 or less leaves the buffers of the socket alone, but the client needs a
+    // buffer to read into
+    auto size = options.get_buffer_size_in_bytes();
+    return static_cast<size_t>(
+      size > 0 ? size : +config::socket_options::DEFAULT_BUFFER_SIZE_BYTE);
+}
+} // namespace
+
 Connection::Connection(
   const address& address,
   spi::ClientContext& client_context,
@@ -1247,10 +1259,9 @@ Connection::Connection(
   boost::asio::io_context& io,
   boost::asio::ip::tcp::resolver& resolver)
   : read_handler(*this,
-                 client_context.get_client_config()
-                   .get_network_config()
-                   .get_socket_options()
-                   .get_buffer_size_in_bytes())
+                 read_buffer_size(client_context.get_client_config()
+                                    .get_network_config()
+                                    .get_socket_options()))
   , start_time_(std::chrono::system_clock::now())
   , closed_time_duration_()
   , client_context_(client_context)
