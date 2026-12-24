@@ -948,6 +948,8 @@ protected:
             server->shutdown();
             delete server;
         }
+        // The tests can be repeated in one process
+        instances.clear();
     }
 
     static std::vector<HazelcastServer*> instances;
