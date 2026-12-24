@@ -1045,6 +1045,30 @@ TEST_F(ClientMapNearCacheTest, testRemoveAllNearCache)
 
     assert_that_owned_entry_count_equals(*map, 0);
 }
+
+TEST_F(ClientMapNearCacheTest, testRecordsExpireAgainAndAgain)
+{
+    auto near_cache = new_near_cache_config();
+    near_cache.set_name(get_test_name());
+    near_cache.set_time_to_live_seconds(1);
+    auto config = get_config();
+    config.add_near_cache_config(near_cache);
+    // One thread, so that an expiration that does not end stops all the others
+    config.set_property(client_properties::INTERNAL_EXECUTOR_POOL_SIZE, "1");
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(get_test_name()).get();
+    auto stats = get_near_cache_stats(*map);
+
+    // The task runs every 5 seconds
+    for (int64_t round = 1; round <= 2; ++round) {
+        map->get<int, int>(1).get();
+        ASSERT_EQ(1, stats->get_owned_entry_count());
+
+        // No other read of the key, since that would expire the record as well
+        ASSERT_EQ_EVENTUALLY_WITH_TIMEOUT(round, stats->get_expirations(), 30);
+        ASSERT_EQ(0, stats->get_owned_entry_count());
+    }
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast
