@@ -4176,12 +4176,15 @@ TEST(ClientMessageTest, a_request_with_many_values_has_few_buffers)
     ASSERT_EQ("queue", msg.get<std::string>());
     ASSERT_EQ(values, msg.get<std::vector<serialization::pimpl::data>>());
 
-    // A request with one long value has no more than the value needs
-    auto one = protocol::codec::queue_addall_encode(
-      "queue",
-      { serialization::pimpl::data(std::vector<hazelcast::byte>(5000)) });
-    ASSERT_EQ(2U, one.get_buffer().size());
-    ASSERT_LT(one.get_buffer()[1].capacity(), 5100U);
+    // A request with one long value has no more than the value needs. On a
+    // thread of its own: this one may have kept a longer buffer to reuse.
+    std::thread([]() {
+        auto one = protocol::codec::queue_addall_encode(
+          "queue",
+          { serialization::pimpl::data(std::vector<hazelcast::byte>(5000)) });
+        ASSERT_EQ(2U, one.get_buffer().size());
+        ASSERT_LT(one.get_buffer()[1].capacity(), 5100U);
+    }).join();
 
     // One buffer takes a few short values, among them one without bytes
     std::vector<serialization::pimpl::data> few{
