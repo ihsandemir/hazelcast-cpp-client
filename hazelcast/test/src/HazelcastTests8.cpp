@@ -1669,6 +1669,37 @@ TEST_F(ClientMapNearCacheTest, testManyRequestsOfOneCallWithFewAtATime)
     client.shutdown().get();
 }
 
+TEST_F(ClientMapNearCacheTest, testManyRequestsOfOneCallFailIfClientMayNotWait)
+{
+    auto config = get_config();
+    config.set_property(client_properties::MAX_CONCURRENT_INVOCATIONS, "20");
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(get_test_name()).get();
+    std::unordered_map<int, int> entries;
+    std::unordered_set<int> keys;
+    for (int i = 0; i < 1000; ++i) {
+        entries.emplace(i, 2 * i);
+        keys.insert(i);
+    }
+
+    ASSERT_THROW(map->put_all(entries).get(), exception::hazelcast_overload);
+
+    // The requests that were sent before get their responses
+    auto succeeds = [&]() {
+        try {
+            map->put<int, int>(-1, 1).get();
+            return true;
+        } catch (exception::hazelcast_overload&) {
+            return false;
+        }
+    };
+    ASSERT_TRUE_EVENTUALLY(succeeds());
+    ASSERT_THROW((map->get_all<int, int>(keys).get()),
+                 exception::hazelcast_overload);
+    ASSERT_TRUE_EVENTUALLY(succeeds());
+    client.shutdown().get();
+}
+
 TEST_F(ClientMapNearCacheTest, testRequestsOfGroupKeepTheirOrder)
 {
     auto client = new_client(get_config()).get();

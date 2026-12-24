@@ -4569,6 +4569,35 @@ TEST_F(client_invocation_test, keeps_a_request_given_by_reference_inside)
     client.shutdown().get();
 }
 
+// A retry can come while the request of the attempt before is still in the
+// queue of a connection
+TEST_F(client_invocation_test, a_call_lends_its_queue_entry_once_at_a_time)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    auto request = protocol::codec::client_ping_encode();
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "ping");
+
+    auto* entry = invocation->acquire_write_entry();
+    ASSERT_NE(nullptr, entry);
+    ASSERT_EQ(nullptr, invocation->acquire_write_entry());
+    entry->embedded = true;
+    entry->invocation = invocation;
+    internal::socket::OutboundEntry::release(entry);
+    ASSERT_EQ(entry, invocation->acquire_write_entry());
+
+    // The entry keeps its call
+    entry->invocation = invocation;
+    std::weak_ptr<spi::impl::ClientInvocation> watch = invocation;
+    invocation.reset();
+    ASSERT_FALSE(watch.expired());
+    internal::socket::OutboundEntry::release(entry);
+    ASSERT_TRUE(watch.expired());
+
+    client.shutdown().get();
+}
+
 // Requests are written by whichever thread becomes the writer of the
 // connection: the caller, or the output thread. The member applies the puts to
 // a key in the order they arrive, so each put returns the value of the one
@@ -5165,6 +5194,71 @@ TEST(outbound_queue_test, a_writer_sees_what_the_one_before_it_left)
 
     ASSERT_LE(1, writers);
     ASSERT_EQ(threads * entries_per_thread, taken);
+}
+
+/**
+ * A socket whose threads never run, so that nobody writes what it is given.
+ */
+class unwritten_requests_test : public ::testing::Test
+{
+protected:
+    void enqueue(int count)
+    {
+        for (int i = 0; i < count; ++i) {
+            auto message = std::make_shared<protocol::ClientMessage>(
+              protocol::codec::client_ping_encode());
+            messages_.push_back(message);
+            auto* entry = new internal::socket::OutboundEntry;
+            entry->message = std::move(message);
+            socket_->enqueue_write(nullptr, entry, entry, false);
+        }
+    }
+
+    bool are_released() const
+    {
+        return std::all_of(messages_.begin(),
+                           messages_.end(),
+                           [](const std::weak_ptr<protocol::ClientMessage>& m) {
+                               return m.expired();
+                           });
+    }
+
+    boost::asio::io_context io_;
+    boost::asio::ip::tcp::resolver resolver_{ io_ };
+    internal::socket::write_threads writers_{ { &io_ } };
+    config::socket_options options_;
+    std::chrono::milliseconds timeout_{ 1000 };
+    std::unique_ptr<internal::socket::TcpSocket> socket_{
+        new internal::socket::TcpSocket(io_,
+                                        writers_,
+                                        address("127.0.0.1", 5701),
+                                        options_,
+                                        timeout_,
+                                        resolver_)
+    };
+    std::vector<std::weak_ptr<protocol::ClientMessage>> messages_;
+};
+
+TEST_F(unwritten_requests_test, are_released_when_the_socket_is_closed)
+{
+    enqueue(3);
+    ASSERT_FALSE(are_released());
+
+    socket_->close();
+
+    ASSERT_TRUE(are_released());
+}
+
+TEST_F(unwritten_requests_test, are_released_when_the_socket_ends)
+{
+    socket_->close();
+    // A caller can come later than the close
+    enqueue(3);
+    ASSERT_FALSE(are_released());
+
+    socket_.reset();
+
+    ASSERT_TRUE(are_released());
 }
 
 /**
