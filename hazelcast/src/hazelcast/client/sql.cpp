@@ -1180,7 +1180,9 @@ sql_result::~sql_result()
         auto* service = service_;
         auto connection = connection_;
         auto id = query_id_;
-        boost::asio::post(executor.get_executor(), [service, connection, id]() {
+        // If the pool closes just now, this thread makes the call, which fails
+        // at once then
+        executor.submit([service, connection, id]() {
             service->close_quietly(connection, id);
         });
     } catch (...) {

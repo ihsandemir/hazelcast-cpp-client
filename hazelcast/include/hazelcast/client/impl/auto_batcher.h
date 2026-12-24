@@ -118,8 +118,9 @@ private:
 
     /**
      * Serves the waiting callers from the batch. If there are more of them
-     * than IDs, the next fetch starts on the executor: never from here, since
-     * a supplier which calls its handler right away would nest the calls.
+     * than IDs, the next fetch starts on the executor: not from here, since a
+     * supplier which calls its handler right away would nest the calls. Only a
+     * closed executor runs it here; the fetch then fails and ends that.
      */
     void batch_arrived(id_batch batch);
 

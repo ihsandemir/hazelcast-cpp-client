@@ -1170,13 +1170,9 @@ auto_batcher::batch_arrived(id_batch batch)
             return state->set_value(v, may_block);
         });
     }
-    if (!fetch_again) {
-        return;
-    }
-    if (executor_.closed()) {
-        fetch_failed(boost::copy_exception(boost::broken_promise()));
-    } else {
-        boost::asio::post(executor_.get_executor(), [this]() { fetch(); });
+    if (fetch_again) {
+        // On this thread if the executor is closed; the fetch then fails
+        executor_.submit([this]() { fetch(); });
     }
 }
 
@@ -1200,13 +1196,8 @@ template<typename F>
 void
 auto_batcher::complete(F set)
 {
-    if (set(false)) {
-        return;
-    }
-    if (executor_.closed()) {
-        set(true);
-    } else {
-        boost::asio::post(executor_.get_executor(), [set]() { set(true); });
+    if (!set(false)) {
+        executor_.submit([set]() { set(true); });
     }
 }
 
@@ -1748,12 +1739,9 @@ IMapImpl::invoke_and_clear_near_cache(protocol::ClientMessage& request)
         near_cache->clear();
         return f.get();
     };
-    auto& executor =
-      get_context().get_client_execution_service().get_user_executor();
-    if (executor.closed()) {
-        return call.then(boost::launch::sync, std::move(clear_again));
-    }
-    return call.then(executor, std::move(clear_again));
+    return call.then(
+      get_context().get_client_execution_service().get_user_executor(),
+      std::move(clear_again));
 }
 
 boost::future<bool>

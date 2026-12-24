@@ -2186,13 +2186,10 @@ ClientInvocation::deliver_to_result(
     if (set(false)) {
         return;
     }
-    auto& user_executor = anchor_->execution_service->get_user_executor();
-    if (user_executor.closed()) {
-        set(true);
-    } else {
-        boost::asio::post(user_executor.get_executor(),
-                          [set]() mutable { set(true); });
-    }
+    // On this thread if the pool is closed, which must not be asked first: it
+    // can close in between, and a closed pool drops what is posted to it
+    anchor_->execution_service->get_user_executor().submit(
+      [set]() mutable { set(true); });
 }
 
 void
