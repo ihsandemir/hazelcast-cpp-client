@@ -125,7 +125,7 @@ public:
     void destroy() override
     {
         if (expiration_timer_) {
-            expiration_timer_->cancel();
+            execution_service_->cancel(expiration_timer_);
         }
         near_cache_record_store_->destroy();
     }
