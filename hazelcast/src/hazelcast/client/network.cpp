@@ -166,6 +166,13 @@ ClientConnectionManagerImpl::start()
         });
     }
 
+    std::vector<boost::asio::io_context*> write_contexts;
+    for (int i = io_thread_count; i < 2 * io_thread_count; ++i) {
+        write_contexts.push_back(io_contexts_[i].get());
+    }
+    write_threads_.reset(
+      new internal::socket::write_threads(std::move(write_contexts)));
+
     executor_.reset(
       new hazelcast::util::hz_thread_pool(EXECUTOR_CORE_POOL_SIZE));
     connect_to_members_timer_ =
@@ -1131,7 +1138,7 @@ ClientConnectionManagerImpl::connect(const address& addr)
       client_.get_invocation_service().get_response_handler(),
       connection_timeout_millis_,
       *io_contexts_[idx],
-      *io_contexts_[io_count + idx],
+      *write_threads_,
       *io_resolvers_[idx]);
     connection->connect();
 
@@ -1276,7 +1283,7 @@ Connection::Connection(
   spi::impl::ClientResponseHandler& response_handler,
   std::chrono::milliseconds& connect_timeout_in_millis,
   boost::asio::io_context& io,
-  boost::asio::io_context& output_io,
+  internal::socket::write_threads& writers,
   boost::asio::ip::tcp::resolver& resolver)
   : read_handler(*this,
                  client_context.get_client_config()
@@ -1295,7 +1302,7 @@ Connection::Connection(
 {
     (void)client_connection_manager;
     socket_ = socket_factory.create(
-      address, connect_timeout_in_millis, io, output_io, resolver);
+      address, connect_timeout_in_millis, io, writers, resolver);
 }
 
 Connection::~Connection() = default;
@@ -1906,6 +1913,61 @@ wait_strategy::sleep()
 
 namespace internal {
 namespace socket {
+constexpr std::size_t write_threads::CONNECTIONS_PER_THREAD;
+
+write_threads::write_threads(std::vector<boost::asio::io_context*> contexts)
+  : contexts_(std::move(contexts))
+  , connections_(contexts_.size(), 0)
+{
+}
+
+std::size_t
+write_threads::take()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto chosen =
+      std::find_if(connections_.begin(), connections_.end(), [](std::size_t n) {
+          return n < CONNECTIONS_PER_THREAD;
+      });
+    if (chosen == connections_.end()) {
+        chosen = std::min_element(connections_.begin(), connections_.end());
+    }
+    ++*chosen;
+    return static_cast<std::size_t>(chosen - connections_.begin());
+}
+
+void
+write_threads::give_back(std::size_t index)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    --connections_[index];
+}
+
+write_threads::place::place(write_threads& threads)
+  : threads_(threads)
+  , index_(threads.take())
+{
+}
+
+write_threads::place::~place()
+{
+    give_back();
+}
+
+boost::asio::io_context&
+write_threads::place::context() const
+{
+    return *threads_.contexts_[index_];
+}
+
+void
+write_threads::place::give_back()
+{
+    if (is_taken_.exchange(false)) {
+        threads_.give_back(index_);
+    }
+}
+
 constexpr std::chrono::microseconds pause_meter::PAUSE;
 constexpr std::chrono::microseconds pause_meter::LONGEST_AVERAGE;
 constexpr int pause_meter::WEIGHT;
@@ -2005,7 +2067,7 @@ std::unique_ptr<hazelcast::client::socket>
 SocketFactory::create(const address& address,
                       std::chrono::milliseconds& connect_timeout_in_millis,
                       boost::asio::io_context& io,
-                      boost::asio::io_context& output_io,
+                      write_threads& writers,
                       boost::asio::ip::tcp::resolver& resolver)
 {
 #ifdef HZ_BUILD_WITH_SSL
@@ -2024,7 +2086,7 @@ SocketFactory::create(const address& address,
 
     return std::unique_ptr<hazelcast::client::socket>(
       new internal::socket::TcpSocket(io,
-                                      output_io,
+                                      writers,
                                       address,
                                       client_context_.get_client_config()
                                         .get_network_config()
@@ -2090,7 +2152,7 @@ operator<<(std::ostream& out, const SSLSocket::CipherInfo& info)
 #endif // HZ_BUILD_WITH_SSL
 
 TcpSocket::TcpSocket(boost::asio::io_context& io,
-                     boost::asio::io_context& output_io,
+                     write_threads& writers,
                      const address& address,
                      client::config::socket_options& socket_options,
                      std::chrono::milliseconds& connect_timeout_in_millis,
@@ -2099,7 +2161,7 @@ TcpSocket::TcpSocket(boost::asio::io_context& io,
                                              address,
                                              socket_options,
                                              io,
-                                             output_io,
+                                             writers,
                                              connect_timeout_in_millis)
 {
 }

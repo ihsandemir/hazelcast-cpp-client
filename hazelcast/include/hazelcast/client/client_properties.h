@@ -202,9 +202,10 @@ public:
      * Number of IO threads for the networking layer.
      * Each IO thread runs its own Boost.Asio io_context event loop.
      * Connections are distributed across IO threads in round-robin fashion.
-     * This is the C++ equivalent of Java's IO_INPUT_THREAD_COUNT +
-     * IO_OUTPUT_THREAD_COUNT (unified because Asio's proactor pattern handles
-     * both read and write directions per thread without blocking).
+     * An IO thread reads what its connections receive. With TLS it also writes
+     * what they send. Without TLS other threads do that, which this number does
+     * not include: one for every three connections, but not more than there are
+     * IO threads.
      */
     static const std::string IO_THREAD_COUNT;
     static const std::string IO_THREAD_COUNT_DEFAULT;

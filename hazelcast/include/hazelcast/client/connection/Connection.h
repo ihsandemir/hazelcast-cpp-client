@@ -22,6 +22,7 @@
 #include <boost/asio.hpp>
 #include <boost/unordered/concurrent_flat_map.hpp>
 
+#include "hazelcast/client/internal/socket/write_threads.h"
 #include "hazelcast/client/socket.h"
 #include "hazelcast/client/connection/ReadHandler.h"
 #include "hazelcast/util/SynchronizedMap.h"
@@ -74,7 +75,7 @@ public:
                spi::impl::ClientResponseHandler& response_handler,
                std::chrono::milliseconds& connect_timeout_in_millis,
                boost::asio::io_context& io,
-               boost::asio::io_context& output_io,
+               internal::socket::write_threads& writers,
                boost::asio::ip::tcp::resolver& resolver);
 
     ~Connection() override;

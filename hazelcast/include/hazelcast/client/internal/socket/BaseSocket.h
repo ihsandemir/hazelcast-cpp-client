@@ -34,6 +34,7 @@
 #include "hazelcast/client/exception/protocol_exceptions.h"
 #include "hazelcast/client/internal/socket/outbound_entry.h"
 #include "hazelcast/client/internal/socket/write_pause.h"
+#include "hazelcast/client/internal/socket/write_threads.h"
 #include "hazelcast/client/socket_interceptor.h"
 
 namespace hazelcast {
@@ -51,14 +52,15 @@ public:
                const address& addr,
                client::config::socket_options& socket_options,
                boost::asio::io_context& io,
-               boost::asio::io_context& output_io,
+               write_threads& writers,
                std::chrono::milliseconds& connect_timeout_in_millis)
       : socket_options_(socket_options)
       , remote_endpoint_(addr)
       , io_(io)
       , socket_strand_(io)
-      , write_strand_(output_io)
-      , pause_(output_io)
+      , write_place_(new write_threads::place(writers))
+      , write_strand_(write_place_->context())
+      , pause_(write_place_->context())
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
       , socket_(io)
@@ -161,6 +163,9 @@ public:
         {
             std::lock_guard<std::mutex> guard(close_mutex_);
             socket_.lowest_layer().close(ignored);
+        }
+        if (write_place_) {
+            write_place_->give_back();
         }
 
         // Drain write queue to prevent memory leaks
@@ -478,6 +483,8 @@ protected:
     address remote_endpoint_;
     boost::asio::io_context& io_;
     boost::asio::io_context::strand socket_strand_;
+    // Null for a TLS stream
+    std::unique_ptr<write_threads::place> write_place_;
     boost::asio::io_context::strand write_strand_;
     write_pause pause_;
     std::chrono::milliseconds connect_timeout_;

@@ -49,6 +49,7 @@
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheDataRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
 #include <hazelcast/client/internal/socket/SSLSocket.h>
+#include <hazelcast/client/internal/socket/TcpSocket.h>
 #include <hazelcast/client/multi_map.h>
 #include <hazelcast/client/pipelining.h>
 #include <hazelcast/client/proxy/PNCounterImpl.h>
@@ -7085,6 +7086,145 @@ TEST_F(arrival_observer_test, is_told_about_a_response_that_nobody_reads)
     ASSERT_EQ(1, arrived_);
     ASSERT_EQ(1, unread_);
     ASSERT_EQ(0, decoded_);
+}
+
+class write_threads_test : public ::testing::Test
+{
+protected:
+    using place = internal::socket::write_threads::place;
+
+    static std::vector<boost::asio::io_context*> pointers(
+      std::vector<boost::asio::io_context>& contexts)
+    {
+        std::vector<boost::asio::io_context*> result;
+        for (auto& each : contexts) {
+            result.push_back(&each);
+        }
+        return result;
+    }
+
+    std::unique_ptr<place> open()
+    {
+        return std::unique_ptr<place>(new place(threads_));
+    }
+
+    /// @return the number of the thread
+    std::size_t thread_of(const place& p) const
+    {
+        return static_cast<std::size_t>(&p.context() - contexts_.data());
+    }
+
+    std::vector<std::size_t> open_many(int count)
+    {
+        std::vector<std::size_t> threads;
+        for (int i = 0; i < count; ++i) {
+            places_.push_back(open());
+            threads.push_back(thread_of(*places_.back()));
+        }
+        return threads;
+    }
+
+    std::vector<boost::asio::io_context> contexts_{ 3 };
+    internal::socket::write_threads threads_{ pointers(contexts_) };
+    std::vector<std::unique_ptr<place>> places_;
+};
+
+TEST_F(write_threads_test, gives_each_thread_three_connections_first)
+{
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0, 1, 1, 1, 2, 2, 2 }),
+              open_many(9));
+    // Then all get the same
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 1, 2, 0, 1, 2 }), open_many(6));
+}
+
+TEST_F(write_threads_test, keeps_few_connections_on_one_thread_when_they_reopen)
+{
+    open_many(3);
+    for (int i = 0; i < 100; ++i) {
+        auto& reopened = places_[i % 3];
+        reopened->give_back();
+        reopened = open();
+        ASSERT_EQ(0U, thread_of(*reopened));
+    }
+}
+
+TEST_F(write_threads_test, takes_a_place_back_once)
+{
+    open_many(4);
+    places_[0]->give_back();
+    places_[0]->give_back();
+    ASSERT_EQ(0U, thread_of(*places_[0]));
+    // Also when it is destroyed
+    places_.erase(places_.begin());
+
+    // One place on the first thread, two on the second one
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 1, 1, 2 }), open_many(4));
+}
+
+TEST_F(write_threads_test, fills_the_thread_with_the_fewest_when_all_are_full)
+{
+    open_many(12);
+    // Both are on the last thread, which has two left then
+    places_[7].reset();
+    places_[8].reset();
+    ASSERT_EQ((std::vector<std::size_t>{ 2, 2, 0, 1, 2 }), open_many(5));
+}
+
+TEST_F(write_threads_test, works_with_one_thread)
+{
+    std::vector<boost::asio::io_context> one(1);
+    internal::socket::write_threads threads(pointers(one));
+    std::vector<std::unique_ptr<place>> places;
+    for (int i = 0; i < 10; ++i) {
+        places.push_back(std::unique_ptr<place>(new place(threads)));
+        ASSERT_EQ(&one[0], &places.back()->context());
+    }
+}
+
+TEST_F(write_threads_test, gets_the_place_of_a_socket_back_before_it_connected)
+{
+    open_many(2);
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::resolver resolver(io);
+    config::socket_options options;
+    std::chrono::milliseconds timeout(1000);
+    auto new_socket = [&]() {
+        return std::unique_ptr<internal::socket::TcpSocket>(
+          new internal::socket::TcpSocket(
+            io, threads_, address("127.0.0.1", 1), options, timeout, resolver));
+    };
+
+    auto closed = new_socket();
+    ASSERT_EQ(1U, thread_of(*open()));
+    // As after a connect that failed
+    closed->close();
+    ASSERT_EQ(0U, thread_of(*open()));
+    auto destroyed = new_socket();
+    ASSERT_EQ(1U, thread_of(*open()));
+    destroyed.reset();
+    ASSERT_EQ(0U, thread_of(*open()));
+    closed.reset();
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 1 }), open_many(2));
+}
+
+TEST_F(write_threads_test, counts_right_when_many_open_and_close_at_once)
+{
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; ++t) {
+        workers.emplace_back([this]() {
+            for (int i = 0; i < 20000; ++i) {
+                auto first = open();
+                auto second = open();
+                first->give_back();
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0, 1, 1, 1, 2, 2, 2 }),
+              open_many(9));
 }
 
 #if defined(BOOST_ASIO_HAS_TIMERFD)

@@ -27,6 +27,7 @@
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
 #include <boost/unordered/concurrent_flat_map.hpp>
 
+#include "hazelcast/client/internal/socket/write_threads.h"
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/util/ConcurrentSet.h"
 #include "hazelcast/client/lifecycle_event.h"
@@ -413,6 +414,8 @@ private:
     std::chrono::milliseconds connection_timeout_millis_;
     spi::ClientContext& client_;
     std::vector<std::unique_ptr<boost::asio::io_context>> io_contexts_;
+    /// Of the second half of the contexts
+    std::unique_ptr<internal::socket::write_threads> write_threads_;
     std::vector<std::unique_ptr<boost::asio::ip::tcp::resolver>> io_resolvers_;
     std::unique_ptr<internal::socket::SocketFactory> socket_factory_;
     std::vector<std::thread> io_threads_;
