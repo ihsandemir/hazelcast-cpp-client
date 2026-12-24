@@ -102,7 +102,12 @@ protected:
       boost::uuids::uuid uuid,
       const boost::shared_ptr<spi::impl::invocation_result>& result);
 
-    /// The three below give the four routes one name, for invoke_and_decode
+    void invoke_on_connection(
+      protocol::ClientMessage& request,
+      std::shared_ptr<connection::Connection> connection,
+      const boost::shared_ptr<spi::impl::invocation_result>& result);
+
+    /// The four below give the five routes one name, for invoke_and_decode
     void invoke(protocol::ClientMessage& request,
                 int partition_id,
                 const boost::shared_ptr<spi::impl::invocation_result>& result)
@@ -151,6 +156,13 @@ protected:
                 const boost::shared_ptr<spi::impl::invocation_result>& result)
     {
         invoke_write(request, write, result, key);
+    }
+
+    void invoke(protocol::ClientMessage& request,
+                const std::shared_ptr<connection::Connection>& connection,
+                const boost::shared_ptr<spi::impl::invocation_result>& result)
+    {
+        invoke_on_connection(request, connection, result);
     }
 
     boost::future<protocol::ClientMessage> invoke_on_member(

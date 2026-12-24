@@ -1591,6 +1591,22 @@ SerializingProxy::invoke_on_member(protocol::ClientMessage& request,
 }
 
 void
+SerializingProxy::invoke_on_connection(
+  protocol::ClientMessage& request,
+  std::shared_ptr<connection::Connection> connection,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    try {
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_, request, object_name_, std::move(connection)),
+          result);
+    } catch (exception::iexception&) {
+        util::exception_util::rethrow(std::current_exception());
+    }
+}
+
+void
 SerializingProxy::invoke_on_member(
   protocol::ClientMessage& request,
   boost::uuids::uuid uuid,
