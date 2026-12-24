@@ -1210,14 +1210,14 @@ TEST_F(ClientMapNearCacheTest, testThenRunsOnTheUserExecutorForEveryFuture)
     context.get_client_execution_service().get_user_executor().submit(
       [&id]() { id.set_value(std::this_thread::get_id()); });
     auto user_thread = id.get_future().get();
-    // With the result there, so that no thread that waits runs it
+    // A get() of the continuation could run it on this thread. The wait()
+    // leaves it to the user executor, so any other thread is wrong.
     auto check = [user_thread](const std::string& what, auto future) {
         future.wait();
-        auto ran_on =
-          future
-            .then([](decltype(future)) { return std::this_thread::get_id(); })
-            .get();
-        EXPECT_EQ(user_thread, ran_on) << what;
+        auto ran_on = future.then(
+          [](decltype(future)) { return std::this_thread::get_id(); });
+        ran_on.wait();
+        EXPECT_EQ(user_thread, ran_on.get()) << what;
     };
 
     check("get_map", client.get_map("plain"));

@@ -1081,9 +1081,9 @@ map->get<std::string, std::string>("key").then([](boost::future<boost::optional<
 
 Without a launch policy, the continuation runs
 
-- usually on the thread that calls `get()` of the `boost::future` which `then()` returned, if it does so before the result of the call is there. The continuation then sees the `thread_local` data and the locks of this thread, an interruption of this `boost::thread` can end it, and the shutdown of the client does not wait for it.
-- otherwise on a thread of the user executor of the client. This is so if nobody waits, with `wait()`, `wait_for()` and a `boost::shared_future`, for most continuations behind `unwrap()`, and if the result is already there when you call `then()`.
-- on a new thread, if the client is already shut down when you call `then()`.
+- on the thread that calls `get()` of the `boost::future` which `then()` returned, unless a thread of the user executor was faster. This is so also if the result was already there when you called `then()`. The continuation then sees the `thread_local` data and the locks of this thread, an interruption of this `boost::thread` can end it, and the shutdown of the client does not wait for it.
+- otherwise on a thread of the user executor of the client. This is so if nobody waits, with `wait()`, `wait_for()` and a `boost::shared_future`, and for most continuations behind `unwrap()`.
+- on a new thread instead of one of the user executor, if the client is already shut down when you call `then()`.
 
 Do not rely on one of the first two: which one it is depends on the call and on the time.
 
@@ -1095,12 +1095,12 @@ The above is about the futures that the client returns. The future that `then()`
 
 The user executor has two threads for each processor, or as many as you set with `client_config::set_executor_pool_size()`. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
 
-A continuation can call the client and wait for the result with `get()`. That needs no other thread. The following does, so do not wait for it in a continuation without a thread of its own:
+A continuation can call the client and wait for the result with `get()`, also behind one `then()`. That needs no thread of the user executor. The following can need one, so do not wait for it in a continuation without a thread of its own:
 
 - something that another continuation does, such as a latch that it counts down.
 - the creation of a data structure: the first call of `get_map()`, `get_queue()` and the like for its name. Get your data structures before.
-- `wait()` or `wait_for()` instead of `get()`.
-- a future that you made of one that `then()` returned: with a second `then()`, with `unwrap()` or with `share()`. The `get()` of what the first `then()` returned is fine.
+- a wait other than `get()`: `wait_for()`, `wait_until()`, `boost::wait_for_any()`, and `wait()` for a future that `then()` returned.
+- a future that you made of one that `then()` returned: with a second `then()`, with `unwrap()` or with `share()`.
 - `shutdown().get()`: it waits for all continuations, and so for this one, whatever the number of threads.
 
 A continuation that waits for one of these, or that takes long, should have a thread of its own:

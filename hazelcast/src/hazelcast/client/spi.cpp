@@ -2069,30 +2069,20 @@ ClientExecutionServiceImpl::shutdown_thread_pool(
 }
 
 namespace {
-/// The innermost scope of this thread
-thread_local const default_executor::launch_scope* current_launch_scope =
-  nullptr;
+/// Whether this thread is in the scope of a launch_here
+thread_local bool is_launching_here = false;
 /// Set when the default_executor is asked whether it is closed
 thread_local bool default_executor_was_asked = false;
 } // namespace
 
-default_executor::launch_scope::launch_scope(
-  bool here,
-  util::hz_thread_pool* pool,
-  void (*prepare)(boost::detail::shared_state_base*),
-  boost::detail::shared_state_base* state)
-  : here_(here)
-  , pool_(pool)
-  , prepare_(prepare)
-  , state_(state)
-  , outer_(current_launch_scope)
+default_executor::launch_here::launch_here()
 {
-    current_launch_scope = this;
+    is_launching_here = true;
 }
 
-default_executor::launch_scope::~launch_scope()
+default_executor::launch_here::~launch_here()
 {
-    current_launch_scope = outer_;
+    is_launching_here = false;
 }
 
 const boost::shared_ptr<boost::executors::executor>&
@@ -2121,28 +2111,23 @@ default_executor::closed()
 }
 
 void
+default_executor::run(util::hz_thread_pool* pool, work&& closure)
+{
+    if (!pool || !pool->try_submit_frequent(closure)) {
+        boost::thread(std::move(closure)).detach();
+    }
+}
+
+void
 default_executor::submit(work&& closure)
 {
-    auto* scope = current_launch_scope;
-    if (scope && scope->here_) {
+    if (is_launching_here) {
         // What the continuation launches is not in the scope
-        launch_scope none(false, nullptr);
+        is_launching_here = false;
         closure();
         return;
     }
-    if (scope && scope->prepare_) {
-        auto prepare = scope->prepare_;
-        auto* state = scope->state_;
-        auto run = std::move(closure);
-        closure = work([prepare, state, run]() mutable {
-            prepare(state);
-            run();
-        });
-    }
-    if (scope && scope->pool_ && scope->pool_->try_submit_frequent(closure)) {
-        return;
-    }
-    boost::thread(std::move(closure)).detach();
+    run(nullptr, std::move(closure));
 }
 
 #ifdef __linux__
@@ -2283,6 +2268,12 @@ util::hz_thread_pool&
 ClientInvocation::user_executor() const
 {
     return anchor_->execution_service->get_user_executor();
+}
+
+util::lifetime_guard*
+ClientInvocation::client_guard() const
+{
+    return &anchor_->guard;
 }
 
 boost::future<protocol::ClientMessage>

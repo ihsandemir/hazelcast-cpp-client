@@ -359,9 +359,9 @@ public:
      * pool larger. One that waits for hazelcast_client::shutdown() never ends,
      * whatever the size. The reference manual lists what needs a thread.
      *
-     * A thread that calls get() of the boost::future which then() returned,
-     * before the result of the call is there, usually runs the continuation
-     * itself. The continuation then sees the thread_local data and the locks of
+     * A thread that calls get() of the boost::future which then() returned runs
+     * the continuation itself, unless a thread of the pool was faster. The
+     * continuation then sees the thread_local data and the locks of
      * that thread, an interruption of that boost::thread can end it, and the
      * shutdown of the client does not wait for it. With wait(), wait_for(), a
      * boost::shared_future or unwrap() the pool can run it as well: do not rely

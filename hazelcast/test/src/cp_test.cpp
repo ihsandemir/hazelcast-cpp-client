@@ -799,13 +799,13 @@ TEST_F(count_down_call_test, passes_its_invocation_on_to_the_future)
         ASSERT_TRUE(result->set_value(response(3), false));
     }
 
-    ASSERT_EQ(id.get_future().get(),
-              future
-                .then([](boost::future<void> f) {
-                    f.get();
-                    return std::this_thread::get_id();
-                })
-                .get());
+    auto ran_on = future.then([](boost::future<void> f) {
+        f.get();
+        return std::this_thread::get_id();
+    });
+    // Nobody is in its get(), so it is left to the user executor
+    ran_on.wait();
+    ASSERT_EQ(id.get_future().get(), ran_on.get());
 }
 
 TEST_F(count_down_call_test, delivers_a_failure_again_for_a_continuation)

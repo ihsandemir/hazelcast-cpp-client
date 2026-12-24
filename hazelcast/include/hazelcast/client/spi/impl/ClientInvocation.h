@@ -84,6 +84,8 @@ public:
 
     util::hz_thread_pool& user_executor() const override;
 
+    util::lifetime_guard* client_guard() const override;
+
     static std::shared_ptr<ClientInvocation> create(
       spi::ClientContext& client_context,
       std::shared_ptr<protocol::ClientMessage>&& client_message,
