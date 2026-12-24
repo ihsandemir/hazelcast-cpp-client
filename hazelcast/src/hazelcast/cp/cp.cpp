@@ -1184,7 +1184,8 @@ sessionless_semaphore::do_try_acquire(int32_t permits,
       [=](client::protocol::ClientMessage& response) {
           return to_result(response.get_first_fixed_sized_field<bool>());
       },
-      [=](const boost::exception_ptr& exception) -> T {
+      [=,
+       self = shared_from_this()](const boost::exception_ptr& exception) -> T {
           try {
               boost::rethrow_exception(exception);
           } catch (client::exception::wait_key_cancelled&) {
@@ -1331,7 +1332,8 @@ session_semaphore::acquire_and(int32_t permits,
           return finish(response.get_first_fixed_sized_field<bool>(),
                         session_id);
       },
-      [=](const boost::exception_ptr& exception) {
+      // Holds the semaphore for both handlers: they live equally long
+      [=, self = shared_from_this()](const boost::exception_ptr& exception) {
           using namespace std::chrono;
           auto expired = session_id;
           auto time_left = timeout;
@@ -1402,7 +1404,7 @@ session_semaphore::release(int32_t permits)
       [=](client::protocol::ClientMessage&) {
           session_manager_.release_session(group_id_, session_id, permits);
       },
-      [=](const boost::exception_ptr& exception) {
+      [=, self = shared_from_this()](const boost::exception_ptr& exception) {
           try {
               boost::rethrow_exception(exception);
           } catch (client::exception::session_expired&) {
@@ -1464,7 +1466,7 @@ session_semaphore::drain_permits()
           return finish(response.get_first_fixed_sized_field<int32_t>(),
                         session_id);
       },
-      [=](const boost::exception_ptr& exception) {
+      [=, self = shared_from_this()](const boost::exception_ptr& exception) {
           auto expired = session_id;
           auto last = exception;
           for (;;) {
@@ -1501,7 +1503,7 @@ session_semaphore::do_change_permits(int32_t delta)
       [=](client::protocol::ClientMessage&) {
           session_manager_.release_session(group_id_, session_id);
       },
-      [=](const boost::exception_ptr& exception) {
+      [=, self = shared_from_this()](const boost::exception_ptr& exception) {
           try {
               boost::rethrow_exception(exception);
           } catch (client::exception::session_expired&) {
