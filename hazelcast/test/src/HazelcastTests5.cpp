@@ -6115,6 +6115,52 @@ TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
     ASSERT_EQ(map.size(), map.entry_set().size());
 }
 
+namespace {
+using near_cache_record =
+  internal::nearcache::impl::record::NearCacheDataRecord;
+
+std::unique_ptr<near_cache_record>
+create_near_cache_record(int64_t creation_time)
+{
+    return std::unique_ptr<near_cache_record>(
+      new near_cache_record(std::make_shared<serialization::pimpl::data>(),
+                            creation_time,
+                            near_cache_record::TIME_NOT_SET));
+}
+} // namespace
+
+TEST(near_cache_record_test, writes_the_access_time_once_a_second)
+{
+    auto record = create_near_cache_record(10000);
+    record->set_access_time(10300);
+    ASSERT_EQ(10300, record->get_last_access_time());
+    record->set_access_time(11299);
+    ASSERT_EQ(10300, record->get_last_access_time());
+    record->set_access_time(11300);
+    ASSERT_EQ(11300, record->get_last_access_time());
+
+    // The clock was set back
+    record->set_access_time(9000);
+    ASSERT_EQ(9000, record->get_last_access_time());
+}
+
+TEST(near_cache_record_test, is_not_idle_before_its_time)
+{
+    const int64_t max_idle = 1000;
+    auto record = create_near_cache_record(10000);
+    // Not read yet
+    ASSERT_FALSE(record->is_idle_at(max_idle, 11000));
+    ASSERT_TRUE(record->is_idle_at(max_idle, 11001));
+
+    // The second read is not written
+    record->set_access_time(10000);
+    record->set_access_time(10999);
+    ASSERT_FALSE(record->is_idle_at(max_idle, 11999));
+    ASSERT_TRUE(record->is_idle_at(max_idle, 12000));
+
+    ASSERT_FALSE(record->is_idle_at(0, 100000));
+}
+
 /**
  * Lets the evaluator of a near cache choose among candidates in a given order.
  */
