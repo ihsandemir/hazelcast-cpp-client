@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <boost/thread/latch.hpp>
@@ -24,6 +25,8 @@
 
 #include <hazelcast/util/hz_thread_pool.h>
 #include <hazelcast/util/serial_queue.h>
+
+#include "TestHelperFunctions.h"
 
 namespace hazelcast {
 namespace client {
@@ -128,6 +131,34 @@ TEST(serial_queue_test, a_long_queue_lets_other_work_of_the_pool_run)
     ASSERT_EQ(WORK_COUNT, ran.load());
     ASSERT_GE(ran_before_other.load(), 0);
     ASSERT_LT(ran_before_other.load(), WORK_COUNT);
+}
+
+TEST(serial_queue_test, close_of_the_pool_runs_what_the_queue_was_handed_before)
+{
+    constexpr int WORK_COUNT = 1001;
+    boost::latch go(1);
+    std::vector<int> order;
+    order.reserve(WORK_COUNT);
+    util::hz_thread_pool pool(1);
+    util::serial_queue queue(pool);
+
+    queue.submit([&]() {
+        go.wait();
+        order.push_back(0);
+    });
+    for (int i = 1; i < WORK_COUNT; ++i) {
+        queue.submit([&order, i]() { order.push_back(i); });
+    }
+    std::thread closer([&pool]() { pool.close(); });
+    // So that the queue finds the pool closed when it hands itself over again
+    WAIT_TRUE_EVENTUALLY(pool.closed());
+    go.count_down();
+    closer.join();
+
+    ASSERT_EQ(static_cast<size_t>(WORK_COUNT), order.size());
+    for (int i = 0; i < WORK_COUNT; ++i) {
+        ASSERT_EQ(i, order[i]);
+    }
 }
 
 TEST(serial_queue_test, work_for_a_closed_pool_is_dropped)
