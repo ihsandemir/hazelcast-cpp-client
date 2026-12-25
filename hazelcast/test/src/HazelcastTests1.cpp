@@ -15,8 +15,11 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <deque>
+#include <functional>
 #include <iostream>
 #include <atomic>
 #include <future>
@@ -24,6 +27,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <ostream>
 #include <string>
 #include <thread>
@@ -970,11 +974,12 @@ value_of_large_batch(int i)
     return value;
 }
 
-// Starts so many calls at once that the requests for a member do not fit into
-// one batch, and a batch not into one send. The sizes make a send end within a
-// value now and then: some are around what goes into one TLS record, and some
-// are larger than the send buffer of the socket. Each value has bytes of its
-// own, so one that is lost, sent twice or out of place shows.
+// Starts many calls at once. The sizes make a send end within a value now and
+// then: some are around what goes into one TLS record, and some are larger than
+// the send buffer of the socket. Each value has bytes of its own, so one that
+// is lost, sent twice or out of place shows. How many requests wait for the
+// writer at once is up to the member here; check_requests_that_waited makes it
+// many.
 void
 check_large_batch(hazelcast_client& client)
 {
@@ -1016,6 +1021,361 @@ check_large_value(client_config config)
     ASSERT_TRUE(read);
     ASSERT_TRUE(value == *read);
     client.shutdown().get();
+}
+
+// Stands between a client and a member and passes on what each of them sends.
+// It can stop reading what the client sends, as a member does that is busy, and
+// with TLS it can ask the client for a new handshake. The client talks TLS to
+// the relay then, and the relay talks to the member without it.
+template<typename Stream>
+class relay
+{
+public:
+    /// @param args what the stream to the client takes besides the io context
+    template<typename... Args>
+    explicit relay(int member_port, Args&&... args)
+      : work_(boost::asio::make_work_guard(io_))
+      , acceptor_(io_)
+      , to_client_(io_, std::forward<Args>(args)...)
+      , to_member_(io_)
+      , member_port_(member_port)
+    {
+        const boost::asio::ip::tcp::endpoint local(
+          boost::asio::ip::address_v4::loopback(), 0);
+        acceptor_.open(local.protocol());
+        // little, so that the socket of the client is full soon
+        acceptor_.set_option(
+          boost::asio::socket_base::receive_buffer_size(4096));
+        acceptor_.bind(local);
+        acceptor_.listen();
+        port_ = acceptor_.local_endpoint().port();
+        acceptor_.async_accept(to_client_.lowest_layer(),
+                               [this](const boost::system::error_code& ec) {
+                                   if (!ec) {
+                                       accepted();
+                                   }
+                               });
+        thread_ = std::thread([this]() { io_.run(); });
+    }
+
+    ~relay()
+    {
+        io_.stop();
+        thread_.join();
+    }
+
+    int port() const { return port_; }
+
+    /// Stops reading what the client sends. @return false if it did not
+    bool pause()
+    {
+        return command([this](std::function<void()> done) {
+            paused_ = true;
+            if (reading_client_) {
+                to_client_.lowest_layer().cancel();
+            }
+            done();
+        });
+    }
+
+    bool resume()
+    {
+        return command([this](std::function<void()> done) {
+            paused_ = false;
+            if (!from_client_runs_) {
+                read_client();
+            }
+            done();
+        });
+    }
+
+    /// @return whether the client sent something that the relay did not read
+    bool wait_for_unread_bytes()
+    {
+        return wait_for([this]() {
+            boost::system::error_code ignored;
+            return to_client_.lowest_layer().available(ignored) > 0;
+        });
+    }
+
+#ifdef HZ_BUILD_WITH_SSL
+    /// Asks the client for a new handshake (TLS 1.2).
+    bool renegotiate()
+    {
+        return command([this](std::function<void()> done) {
+            SSL_renegotiate(to_client_.native_handle());
+            to_client_.async_handshake(
+              boost::asio::ssl::stream_base::server,
+              [done](const boost::system::error_code&) { done(); });
+        });
+    }
+
+    /// @return whether the handshake which renegotiate asked for is done
+    bool wait_for_new_handshake()
+    {
+        return wait_for([this]() {
+            return SSL_renegotiate_pending(to_client_.native_handle()) == 0;
+        });
+    }
+#endif // HZ_BUILD_WITH_SSL
+
+private:
+    /// Calls the function it gets when it is done
+    using operation = std::function<void(std::function<void()>)>;
+
+    template<typename F>
+    static void handshake(boost::asio::ip::tcp::socket&, F done)
+    {
+        done(boost::system::error_code());
+    }
+
+#ifdef HZ_BUILD_WITH_SSL
+    template<typename F>
+    static void handshake(
+      boost::asio::ssl::stream<boost::asio::ip::tcp::socket>& stream,
+      F done)
+    {
+        stream.async_handshake(boost::asio::ssl::stream_base::server,
+                               std::move(done));
+    }
+#endif // HZ_BUILD_WITH_SSL
+
+    void accepted()
+    {
+        handshake(to_client_, [this](const boost::system::error_code& ec) {
+            if (ec) {
+                return;
+            }
+            to_member_.async_connect(
+              boost::asio::ip::tcp::endpoint(
+                boost::asio::ip::address_v4::loopback(),
+                static_cast<unsigned short>(member_port_)),
+              [this](const boost::system::error_code& failure) {
+                  if (!failure) {
+                      read_client();
+                      read_member();
+                  }
+              });
+        });
+    }
+
+    void read_client()
+    {
+        from_client_runs_ = !paused_;
+        if (paused_) {
+            return;
+        }
+        reading_client_ = true;
+        to_client_.async_read_some(
+          boost::asio::buffer(from_client_),
+          [this](const boost::system::error_code& ec, std::size_t size) {
+              reading_client_ = false;
+              if (ec) {
+                  from_client_runs_ = false;
+                  if (!paused_) {
+                      close(to_member_);
+                  }
+                  return;
+              }
+              boost::asio::async_write(
+                to_member_,
+                boost::asio::buffer(from_client_, size),
+                [this](const boost::system::error_code& failure, std::size_t) {
+                    from_client_runs_ = false;
+                    if (!failure) {
+                        read_client();
+                    }
+                });
+          });
+    }
+
+    void read_member()
+    {
+        to_member_.async_read_some(
+          boost::asio::buffer(from_member_),
+          [this](const boost::system::error_code& ec, std::size_t size) {
+              if (ec) {
+                  close(to_client_.lowest_layer());
+                  return;
+              }
+              write_to_client([this, size](std::function<void()> done) {
+                  boost::asio::async_write(
+                    to_client_,
+                    boost::asio::buffer(from_member_, size),
+                    [this, done](const boost::system::error_code& failure,
+                                 std::size_t) {
+                        done();
+                        if (!failure) {
+                            read_member();
+                        }
+                    });
+              });
+          });
+    }
+
+    template<typename Socket>
+    static void close(Socket& socket)
+    {
+        boost::system::error_code ignored;
+        socket.close(ignored);
+    }
+
+    // One operation at a time writes to the client or changes what is under
+    // way with it
+    void write_to_client(operation what)
+    {
+        operations_.push_back(std::move(what));
+        if (!operation_runs_) {
+            next_operation();
+        }
+    }
+
+    void next_operation()
+    {
+        operation_runs_ = !operations_.empty();
+        if (!operation_runs_) {
+            return;
+        }
+        auto what = std::move(operations_.front());
+        operations_.pop_front();
+        what([this]() { next_operation(); });
+    }
+
+    // Runs the operation on the thread of the relay. @return false if it is
+    // not done after some time
+    bool command(operation what)
+    {
+        auto finished = std::make_shared<std::promise<void>>();
+        boost::asio::post(io_, [this, what, finished]() {
+            write_to_client([what, finished](std::function<void()> done) {
+                what([finished, done]() {
+                    finished->set_value();
+                    done();
+                });
+            });
+        });
+        return finished->get_future().wait_for(std::chrono::seconds(30)) ==
+               std::future_status::ready;
+    }
+
+    // @return whether the condition, checked on the thread of the relay, came
+    // true in some time
+    bool wait_for(std::function<bool()> condition)
+    {
+        const auto until =
+          std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < until) {
+            auto holds = std::make_shared<std::atomic<bool>>(false);
+            if (!command([condition, holds](std::function<void()> done) {
+                    *holds = condition();
+                    done();
+                })) {
+                return false;
+            }
+            if (*holds) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }
+
+    boost::asio::io_context io_;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type>
+      work_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    Stream to_client_;
+    boost::asio::ip::tcp::socket to_member_;
+    const int member_port_;
+    int port_{ 0 };
+    std::array<char, 16 * 1024> from_client_;
+    std::array<char, 16 * 1024> from_member_;
+    bool paused_{ false };
+    bool reading_client_{ false };
+    // Whether a read from the client or the write of what it brought is under
+    // way
+    bool from_client_runs_{ false };
+    std::deque<operation> operations_;
+    bool operation_runs_{ false };
+    std::thread thread_;
+};
+
+// For a client that has its one connection to the relay, and writes only what
+// the test asks for.
+client_config
+config_with_relay(int port)
+{
+    client_config config;
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(30));
+    config.get_network_config()
+      .add_address(address("127.0.0.1", port))
+      .set_smart_routing(false);
+    // small, so that the socket is full soon when the relay does not read
+    config.get_network_config().get_socket_options().set_buffer_size_in_bytes(
+      16 * 1024);
+    // No heartbeat: it would restart a writer that stopped too early
+    config.set_property(client_properties::PROP_HEARTBEAT_INTERVAL, "600000");
+    config.set_property(client_properties::PROP_HEARTBEAT_TIMEOUT, "600000");
+    return config;
+}
+
+// Starts many calls while the relay does not read. The socket is full after
+// some of them, and the requests of the others wait in the client: several
+// times what one batch takes. Some values are larger than the buffers of the
+// socket, so a send ends within a batch. Then the relay reads, and all requests
+// have to arrive, unchanged and in the order of the calls, without any other
+// call that could start the writer again.
+template<typename Relay>
+void
+check_requests_that_waited(hazelcast_client& client, Relay& between)
+{
+    auto map = client.get_map("waited").get();
+    auto list = client.get_list("waited").get();
+    ASSERT_TRUE(between.pause());
+
+    constexpr int calls = 3000;
+    // Most of them small: the relay takes little at a time
+    const auto value_of = [](int i) {
+        const std::size_t sizes[]{ 1, 3000, 100, 700 };
+        std::vector<byte> value(i % 100 == 0 ? 70000 + i : sizes[i % 4]);
+        for (std::size_t p = 0; p < value.size(); ++p) {
+            value[p] = static_cast<byte>(i * 31 + p * 7 + p / 251);
+        }
+        return value;
+    };
+    std::vector<boost::future<void>> sets;
+    std::vector<boost::future<bool>> adds;
+    sets.reserve(calls);
+    adds.reserve(calls);
+    for (int i = 0; i < calls; ++i) {
+        sets.push_back(map->set(i, value_of(i)));
+        adds.push_back(list->add(i));
+    }
+    ASSERT_NE(boost::future_status::ready,
+              adds.back().wait_for(boost::chrono::milliseconds(100)));
+
+    ASSERT_TRUE(between.resume());
+    for (int i = 0; i < calls; ++i) {
+        ASSERT_EQ(boost::future_status::ready,
+                  sets[i].wait_for(boost::chrono::seconds(120)))
+          << "set " << i;
+        ASSERT_NO_THROW(sets[i].get());
+        ASSERT_EQ(boost::future_status::ready,
+                  adds[i].wait_for(boost::chrono::seconds(120)))
+          << "add " << i;
+        ASSERT_TRUE(adds[i].get());
+    }
+
+    for (int i = 0; i < calls; ++i) {
+        auto value = map->get<int, std::vector<byte>>(i).get();
+        ASSERT_TRUE(value) << "value " << i;
+        ASSERT_TRUE(value_of(i) == *value) << "value " << i;
+    }
+    std::vector<int> in_order(calls);
+    std::iota(in_order.begin(), in_order.end(), 0);
+    ASSERT_EQ(in_order, list->to_array<int>().get());
 }
 } // namespace
 
@@ -1217,7 +1577,7 @@ TEST_F(ssl_test, connect_without_any_certificate_if_no_verify_none)
     start_and_verify_client(std::move(config));
 }
 
-TEST_F(ssl_test, writes_more_at_once_than_one_batch_takes)
+TEST_F(ssl_test, writes_many_values_of_all_sizes_at_once)
 {
     HazelcastServerFactory f(server1_ssl_xml);
     HazelcastServer instance(f);
@@ -1446,6 +1806,95 @@ TEST_F(ssl_socket_connect_test,
     // an attempt that is finished twice throws in the io context
     ASSERT_NO_THROW(failure = run_until_the_connect_failed());
     ASSERT_TRUE(failure);
+}
+
+// A client that talks TLS 1.2 to a relay, which talks to a member without it.
+class tls_relay_test : public ClientTest
+{
+protected:
+    using tls_relay =
+      relay<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>;
+
+    tls_relay_test()
+      : relay_context_(boost::asio::ssl::context::tlsv12_server)
+      , instance_(default_server_factory())
+    {
+        relay_context_.use_certificate_file(certificate,
+                                            boost::asio::ssl::context::pem);
+        relay_context_.use_private_key_file(
+          "hazelcast/test/resources/client1-key.pem",
+          boost::asio::ssl::context::pem);
+    }
+
+    static client_config config_for(const tls_relay& between)
+    {
+        boost::asio::ssl::context context(
+          boost::asio::ssl::context::tlsv12_client);
+        context.set_verify_mode(boost::asio::ssl::verify_peer);
+        context.load_verify_file(certificate);
+        auto config = config_with_relay(between.port());
+        config.get_network_config().get_ssl_config().set_context(
+          std::move(context));
+        return config;
+    }
+
+    static constexpr const char* certificate =
+      "hazelcast/test/resources/client1-cert.pem";
+
+    boost::asio::ssl::context relay_context_;
+    HazelcastServer instance_;
+};
+
+constexpr const char* tls_relay_test::certificate;
+
+TEST_F(tls_relay_test, writes_more_at_once_than_one_batch_takes)
+{
+    tls_relay between(instance_.get_member().port, relay_context_);
+    auto client = new_client(config_for(between)).get();
+
+    check_requests_that_waited(client, between);
+
+    client.shutdown().get();
+}
+
+TEST_F(tls_relay_test, sends_what_the_socket_did_not_take_at_once)
+{
+    tls_relay between(instance_.get_member().port, relay_context_);
+    auto client = new_client(config_for(between)).get();
+    auto map = client.get_map("rest").get();
+
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(between.pause());
+        // All of it is encrypted at once, and it is more than the socket takes
+        // while the relay does not read. Nothing else is written after it.
+        auto set = map->set(i, std::vector<byte>(60000, static_cast<byte>(i)));
+        ASSERT_TRUE(between.wait_for_unread_bytes());
+        ASSERT_NE(boost::future_status::ready,
+                  set.wait_for(boost::chrono::milliseconds(100)));
+
+        ASSERT_TRUE(between.resume());
+        ASSERT_EQ(boost::future_status::ready,
+                  set.wait_for(boost::chrono::seconds(30)))
+          << "value " << i;
+        ASSERT_NO_THROW(set.get());
+    }
+
+    client.shutdown().get();
+}
+
+TEST_F(tls_relay_test, answers_a_new_handshake_while_it_writes_nothing)
+{
+    tls_relay between(instance_.get_member().port, relay_context_);
+    auto client = new_client(config_for(between)).get();
+    auto map = client.get_map("handshake").get();
+    map->set(1, 1).get();
+
+    // Only the reader of the client learns of it
+    ASSERT_TRUE(between.renegotiate());
+    ASSERT_TRUE(between.wait_for_new_handshake());
+
+    ASSERT_EQ(1, (map->get<int, int>(1).get().value_or(0)));
+    client.shutdown().get();
 }
 
 // A stream of the client against a server of asio, without a member. The server
@@ -1984,7 +2433,7 @@ TEST_F(ClientConnectionTest, a_client_without_a_connection_timeout_connects)
     client.shutdown().get();
 }
 
-TEST_F(ClientConnectionTest, writes_more_at_once_than_one_batch_takes)
+TEST_F(ClientConnectionTest, writes_many_values_of_all_sizes_at_once)
 {
     HazelcastServer instance(default_server_factory());
 
@@ -1993,6 +2442,17 @@ TEST_F(ClientConnectionTest, writes_more_at_once_than_one_batch_takes)
     client.shutdown().get();
 
     check_large_value(get_config());
+}
+
+TEST_F(ClientConnectionTest, writes_more_at_once_than_one_batch_takes)
+{
+    HazelcastServer instance(default_server_factory());
+    relay<boost::asio::ip::tcp::socket> between(instance.get_member().port);
+    auto client = new_client(config_with_relay(between.port())).get();
+
+    check_requests_that_waited(client, between);
+
+    client.shutdown().get();
 }
 
 TEST_F(ClientConnectionTest, testTcpSocketTimeoutToOutsideNetwork)
