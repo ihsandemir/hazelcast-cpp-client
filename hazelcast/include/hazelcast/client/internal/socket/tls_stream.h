@@ -172,6 +172,8 @@ private:
     SSL* ssl_;
     /// Encrypted by either side, and not yet in output_
     std::vector<unsigned char> pending_output_;
+    /// Counts the calls of the transport in a build with a thread sanitizer
+    std::size_t transport_calls_{ 0 };
 
     // What is between begin and end is not decrypted yet. The reader fills the
     // rest without the mutex.
