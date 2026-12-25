@@ -347,7 +347,7 @@ protected:
             // Another thread was first
             return true;
         }
-        if (!needs_run_ && this->continuations.empty()) {
+        if (!needs_run_ && !has_code_to_run()) {
             publish(lock, false);
             return true;
         }
@@ -480,6 +480,26 @@ private:
 #else
         (void)word_sleeps;
 #endif
+    }
+
+    /**
+     * Called with the mutex held.
+     * @return whether code of the application would run on the thread that
+     * publishes the outcome. With launch::async it runs on a new thread, which
+     * must not wait for one of the user executor, and with launch::deferred on
+     * the one that reads the continuation. An executor of the application can
+     * block or run the code in its submit().
+     */
+    bool has_code_to_run() const
+    {
+        return !std::all_of(
+          this->continuations.begin(),
+          this->continuations.end(),
+          [](const boost::detail::shared_state_base::continuation_ptr_type&
+               each) {
+              return each->policy_ == boost::launch::async ||
+                     each->policy_ == boost::launch::deferred;
+          });
     }
 
     /// @param lock holds the mutex; released when the function returns
@@ -1473,7 +1493,8 @@ private:
      */
     bool outcome_arrived(part& arrived, bool may_block)
     {
-        if (!arrived.counted_) {
+        const bool is_repeated = arrived.counted_;
+        if (!is_repeated) {
             arrived.counted_ = true;
             if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
                 return true;
@@ -1485,7 +1506,10 @@ private:
         if (!target) {
             return true;
         }
-        target->set_owner(arrived.owner_);
+        if (!is_repeated) {
+            // Later a thread that waits for the target may read the owner
+            target->set_owner(arrived.owner_);
+        }
         for (auto& each : parts_) {
             if (each.exception_) {
                 return target->set_exception(each.exception_, may_block);

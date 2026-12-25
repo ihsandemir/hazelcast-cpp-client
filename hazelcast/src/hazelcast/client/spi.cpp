@@ -931,9 +931,9 @@ ClientInvocationServiceImpl::start()
                   warning,
                   boost::str(
                     boost::format(
-                      "All threads of the user executor have been busy for "
-                      "seconds, and %1% result(s) or continuation(s) wait for "
-                      "one. Do continuations wait for something that needs "
+                      "No thread of the user executor was free for 5 seconds, "
+                      "and %1% result(s) or continuation(s) wait for one. Do "
+                      "continuations wait for something that needs "
                       "another thread of it? Attach them with "
                       "boost::launch::async, or raise the number of threads "
                       "with client_config::set_executor_pool_size().") %

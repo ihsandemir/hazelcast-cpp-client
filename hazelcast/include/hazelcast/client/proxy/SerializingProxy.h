@@ -662,10 +662,6 @@ protected:
           std::move(decoder), request, target...);
     }
 
-    /**
-     * Like invoke_and_get_entry_vector, for a response with one entry per key,
-     * whose value may be null.
-     */
     /// The decoder may run after the proxy is destroyed
     template<typename K, typename V>
     auto object_map_decoder()
@@ -684,6 +680,10 @@ protected:
         };
     }
 
+    /**
+     * Like invoke_and_get_entry_vector, for a response with one entry per key,
+     * whose value may be null.
+     */
     template<typename K, typename V, typename... Target>
     boost::future<std::unordered_map<K, boost::optional<V>>>
     invoke_and_get_object_map(protocol::ClientMessage request,

@@ -1099,7 +1099,7 @@ A continuation can call the client and wait for the result with `get()`, also be
 
 - something that another continuation does, such as a latch that it counts down.
 - the creation of a data structure: the first call of `get_map()`, `get_queue()` and the like for its name. Get your data structures before.
-- a wait other than `get()`: `wait_for()`, `wait_until()`, `boost::wait_for_any()`, and `wait()` for a future that `then()` returned.
+- a wait other than `get()`: `wait_for()`, `wait_until()`, `boost::wait_for_any()`, `has_exception()` in a loop, `get_exception_ptr()`, and `wait()` for a future that `then()` returned.
 - a future that you made of one that `then()` returned: with a second `then()`, with `unwrap()` or with `share()`.
 - `shutdown().get()`: it waits for all continuations, and so for this one, whatever the number of threads.
 
@@ -1111,7 +1111,9 @@ map->get<std::string, std::string>("key").then(boost::launch::async, [](boost::f
 });
 ```
 
-You can also give an executor of your own to `then()`.
+You can also give an executor of your own to `then()`. A thread of the user executor hands the continuation to it. While all of them are busy, the continuation does not start, unless a thread waits in `get()` of its future.
+
+The same holds with `boost::launch::async` for a call that failed: the client may have to turn the failure into a result first.
 
 ## 7.2. C++ Client Operation Modes
 

@@ -7530,7 +7530,8 @@ TEST_F(default_policy_test, launch_async_needs_no_thread_of_the_pool)
     auto before = spi::impl::future_of(result).then(
       boost::launch::async,
       [run](boost::future<int> f) { return run(std::move(f)); });
-    result->set_value(new_response(), true);
+    // The thread that reads the response does not leave it to the pool
+    EXPECT_TRUE(result->set_value(new_response(), false));
     auto timeout = boost::chrono::seconds(120);
     bool ended = after.wait_for(timeout) == boost::future_status::ready &&
                  before.wait_for(timeout) == boost::future_status::ready;
@@ -9174,7 +9175,8 @@ TEST_F(handled_invocation_result_test,
         // Lets the reader fall asleep
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         // It enters the guard for the reader, which may not have woken up yet
-        EXPECT_TRUE(result->set_exception(exception_, false));
+        EXPECT_TRUE(is_accepted_in_time(
+          [&] { return result->set_exception(exception_, false); }));
         owner->guard_.close();
         is_closed = true;
     });
