@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/thread/barrier.hpp>
 #include <boost/asio.hpp>
 #include <boost/smart_ptr/make_shared.hpp>
 
@@ -5992,6 +5993,8 @@ TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
     auto stats = store_->get_near_cache_stats();
     ASSERT_EQ(store_->size(), stats->get_owned_entry_count());
     ASSERT_LT(0, stats->get_evictions());
+    // Each writer can add one entry beside the other one
+    ASSERT_GE(200 + 2, store_->size());
     store_->clear();
     ASSERT_EQ(0, store_->size());
 }
@@ -6251,16 +6254,18 @@ TEST_F(eviction_evaluator_test, evicts_after_the_samples_have_ended)
             // The samples keep what is removed from being freed
             EXPECT_FALSE(samples_exist_);
             evicted_ = chosen->front();
-            return 1;
+            // Another thread was faster at first
+            return --gone_ < 0 ? 1 : 0;
         }
 
         const candidates& from_;
         bool samples_exist_;
         std::shared_ptr<base> evicted_;
+        int gone_;
     };
     add(1000);
     auto oldest = add(500);
-    store from{ candidates_, false, nullptr };
+    store from{ candidates_, false, nullptr, 1 };
     auto evaluator = internal::eviction::EvictionPolicyEvaluatorProvider::
       get_eviction_policy_evaluator<data, data, data, record>(
         config::eviction_config());
@@ -6506,12 +6511,16 @@ TEST_F(sampleable_map_test, is_sampled_while_entries_come_and_go)
 
 TEST(striped_counter_test, sums_what_every_thread_added)
 {
+    const int threads = 40;
+    const int increments = 20000;
     util::striped_counter counter;
     counter.set(5);
+    boost::barrier start(threads);
     std::vector<std::thread> workers;
-    for (int t = 0; t < 40; ++t) {
-        workers.emplace_back([&counter]() {
-            for (int i = 0; i < 1000; ++i) {
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&]() {
+            start.wait();
+            for (int i = 0; i < increments; ++i) {
                 counter.increment();
             }
         });
@@ -6520,7 +6529,7 @@ TEST(striped_counter_test, sums_what_every_thread_added)
         worker.join();
     }
 
-    ASSERT_EQ(40005, counter.sum());
+    ASSERT_EQ(threads * increments + 5, counter.sum());
 
     counter.set(0);
     ASSERT_EQ(0, counter.sum());

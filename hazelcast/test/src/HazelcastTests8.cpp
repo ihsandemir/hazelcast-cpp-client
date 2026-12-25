@@ -67,6 +67,7 @@
 #include <hazelcast/client/topic/reliable_listener.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
+#include <hazelcast/util/finally.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
 
@@ -971,9 +972,17 @@ protected:
                               dropped->wait_for(boost::chrono::seconds(60));
                           });
         ASSERT_OPEN_EVENTUALLY(*started);
+        spi::ClientContext context(client);
+        auto last_call = [&]() {
+            return context.get_call_id_sequence()->get_last_call_id();
+        };
+        auto call = last_call();
         send_calls(*map);
-        // Lets the member answer before the map is destroyed there
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // The member has answered them before the map is destroyed there
+        while (++call <= last_call()) {
+            ASSERT_TRUE_EVENTUALLY(
+              !context.get_invocation_service().get_invocation(call));
+        }
         auto destroyed = map->destroy();
         map.reset();
         dropped->count_down();
@@ -1315,27 +1324,37 @@ TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnPutAllFindsNewValue)
 
     // Puts the value into the near cache again as soon as it is gone
     std::atomic<bool> stop{ false };
+    std::atomic<bool> has_failed{ false };
     std::thread reader([&]() {
-        while (!stop) {
-            map->get<int, int>(key).get();
+        try {
+            while (!stop) {
+                map->get<int, int>(key).get();
+            }
+        } catch (const std::exception&) {
+            has_failed = true;
         }
     });
 
     int old_values = 0;
-    for (int i = 1; i <= 500; ++i) {
-        for (auto& entry : entries) {
-            entry.second = i;
+    {
+        hazelcast::util::finally end_reader([&]() {
+            stop = true;
+            reader.join();
+        });
+        for (int i = 1; i <= 500; ++i) {
+            for (auto& entry : entries) {
+                entry.second = i;
+            }
+            auto written = map->put_all(entries);
+            // The put_all is on its way, but not completed
+            if (map->get<int, int>(key).get() != boost::make_optional(i)) {
+                ++old_values;
+            }
+            written.get();
         }
-        auto written = map->put_all(entries);
-        // The put_all is on its way, but not completed
-        if (map->get<int, int>(key).get() != boost::make_optional(i)) {
-            ++old_values;
-        }
-        written.get();
     }
-    stop = true;
-    reader.join();
 
+    ASSERT_FALSE(has_failed);
     ASSERT_EQ(0, old_values);
 }
 
