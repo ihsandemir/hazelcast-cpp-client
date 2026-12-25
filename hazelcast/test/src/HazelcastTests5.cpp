@@ -6215,6 +6215,21 @@ TEST(near_cache_record_test, is_not_idle_before_its_time)
 }
 
 /**
+ * A near cache has a record for each of its entries, so a field of the record
+ * is memory for every entry: the value, three times and the count of the hits
+ * are all that it has beside the pointer of its interface.
+ */
+TEST(near_cache_record_test, has_no_field_that_nothing_reads)
+{
+    using data = serialization::pimpl::data;
+    namespace record = internal::nearcache::impl::record;
+    const auto fields = sizeof(void*) + sizeof(std::shared_ptr<data>) +
+                        3 * sizeof(int64_t) + sizeof(int64_t);
+    ASSERT_LE(sizeof(record::NearCacheDataRecord), fields);
+    ASSERT_LE(sizeof(record::NearCacheObjectRecord<data>), fields);
+}
+
+/**
  * Lets the evaluator of a near cache choose among candidates in a given order.
  */
 class eviction_evaluator_test : public ::testing::Test
