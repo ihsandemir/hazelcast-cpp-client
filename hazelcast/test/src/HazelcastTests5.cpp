@@ -9644,6 +9644,21 @@ TEST_F(response_collector_test, the_future_alone_keeps_the_parts)
     ASSERT_TRUE(of_an_invocation.expired());
 }
 
+TEST_F(response_collector_test, ignores_the_outcome_if_the_future_is_gone)
+{
+    // The calls of the parts are in flight when the caller drops the future
+    collect(2);
+    ASSERT_TRUE(parts_[0]->set_value(response(0), false));
+    ASSERT_TRUE(parts_[1]->set_value(response(1), false));
+
+    collect(2);
+    ASSERT_TRUE(parts_[2]->set_value(response(0), false));
+    ASSERT_TRUE(parts_[3]->set_exception(
+      boost::copy_exception(std::runtime_error("failed")), false));
+
+    ASSERT_EQ(0, merges_);
+}
+
 TEST_F(response_collector_test, completes_once_when_threads_deliver_together)
 {
     const int rounds = 2000;
@@ -10254,6 +10269,7 @@ TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
 {
     std::atomic<int> sent{ 0 };
     std::atomic<int> not_ended{ 0 };
+    std::atomic<int> wrong_end{ 0 };
     std::vector<std::thread> threads;
     for (int t = 0; t < 8; ++t) {
         threads.emplace_back([&]() {
@@ -10274,13 +10290,27 @@ TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
                         call.get();
                     }
                 }
-            } catch (std::exception&) {
+            } catch (exception::hazelcast_client_not_active&) {
                 // The client is shut down
+            } catch (...) {
+                ++wrong_end;
             }
+            // The calls behind the one that failed first, and those that this
+            // thread had sent before
             for (auto& call : calls) {
-                if (call.valid() && call.wait_for(boost::chrono::seconds(30)) !=
-                                      boost::future_status::ready) {
+                if (!call.valid()) {
+                    continue;
+                }
+                if (call.wait_for(boost::chrono::seconds(30)) !=
+                    boost::future_status::ready) {
                     ++not_ended;
+                    continue;
+                }
+                try {
+                    call.get();
+                } catch (exception::hazelcast_client_not_active&) {
+                } catch (...) {
+                    ++wrong_end;
                 }
             }
         });
@@ -10295,6 +10325,8 @@ TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
     }
     ASSERT_TRUE(are_busy);
     ASSERT_EQ(0, not_ended);
+    // A call that the shutdown ends says so: not a broken promise, for one
+    ASSERT_EQ(0, wrong_end);
 }
 
 TEST_P(map_response_processing_test, a_caller_that_is_alone_writes_its_request)
@@ -10535,6 +10567,48 @@ TEST_F(partition_owner_test, the_owner_follows_each_new_partition_table)
 
     partitions.reset();
     ASSERT_TRUE(partitions.get_partition_owner(0).is_nil());
+}
+
+TEST_F(partition_owner_test, a_thread_reads_the_table_of_each_of_two_clients)
+{
+    // A thread keeps the table that it read last, with the number of the table.
+    // The numbers are counted for the process: counted per client, two clients
+    // get to the same number with different tables, and the thread takes the
+    // table of the one for the table of the other.
+    auto other_client = new_client(get_config()).get();
+    auto& first = spi::ClientContext(*client_).get_partition_service();
+    auto& second = spi::ClientContext(other_client).get_partition_service();
+    client_->get_map(get_test_name()).get()->put<int, int>(1, 1).get();
+
+    // No member has it, so no table of the second client names it
+    auto other_owner = boost::uuids::nil_uuid();
+    *other_owner.begin() = 1;
+    std::vector<int> ids(first.get_partition_count());
+    std::iota(ids.begin(), ids.end(), 0);
+    int32_t version = 0;
+    int wrong = 0;
+    auto read_both = [&]() {
+        first.get_partition_owner(0);
+        wrong += second.get_partition_owner(0) == other_owner;
+    };
+    // A connection id no real connection has, so that the table is applied
+    first.handle_event(-1, ++version, { { other_owner, ids } });
+    read_both();
+    // Whatever the numbers of the two tables are now, one of these steps would
+    // make them equal
+    for (int i = 0; i < 16; ++i) {
+        second.reset();
+        read_both();
+    }
+    for (int i = 0; i < 48; ++i) {
+        first.handle_event(-1, ++version, { { other_owner, ids } });
+        read_both();
+    }
+    other_client.shutdown().get();
+    // As the test before leaves the client of the fixture
+    first.reset();
+
+    ASSERT_EQ(0, wrong);
 }
 
 } // namespace test
