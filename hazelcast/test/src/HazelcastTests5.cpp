@@ -5823,6 +5823,72 @@ TEST(removed_objects_test, are_freed_by_many_calls_after_a_long_section)
     ASSERT_LE(2 * count, freed);
 }
 
+TEST(removed_objects_test, takes_the_objects_of_many_threads_at_once)
+{
+    struct slot : public util::removed_objects::object
+    {
+        explicit slot(std::atomic<int>& freed)
+          : freed_(freed)
+        {
+        }
+        ~slot() override
+        {
+            is_alive_ = false;
+            ++freed_;
+        }
+        std::atomic<bool> is_alive_{ true };
+        std::atomic<int>& freed_;
+    };
+    const int threads = 8;
+    const int count = 20000;
+    std::atomic<int> freed{ 0 };
+    std::atomic<int> dead_read{ 0 };
+    std::atomic<bool> stop{ false };
+    int freed_meanwhile = 0;
+    {
+        // Each thread replaces its slot; the reader goes over them all
+        std::array<std::atomic<slot*>, threads> slots;
+        for (auto& each : slots) {
+            each = new slot(freed);
+        }
+        util::removed_objects removed;
+        std::thread reader([&]() {
+            while (!stop) {
+                util::read_section section;
+                for (auto& each : slots) {
+                    if (!each.load()->is_alive_) {
+                        ++dead_read;
+                    }
+                }
+            }
+        });
+        std::vector<std::thread> removers;
+        for (int t = 0; t < threads; ++t) {
+            removers.emplace_back([&, t]() {
+                for (int i = 0; i < count; ++i) {
+                    auto* next = new slot(freed);
+                    removed.add(std::unique_ptr<util::removed_objects::object>(
+                      slots[t].exchange(next)));
+                }
+            });
+        }
+        for (auto& remover : removers) {
+            remover.join();
+        }
+        stop = true;
+        reader.join();
+        freed_meanwhile = freed;
+        for (auto& each : slots) {
+            delete each.load();
+        }
+    }
+
+    ASSERT_EQ(0, dead_read);
+    // The calls which found another one at work left their objects to it
+    ASSERT_LT(threads * count / 2, freed_meanwhile);
+    ASSERT_EQ(threads * (count + 1), freed);
+}
+
 /**
  * A serialization service, which needs a client. That one never connects.
  */

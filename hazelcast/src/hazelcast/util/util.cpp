@@ -576,6 +576,7 @@ read_section::~read_section()
 
 removed_objects::~removed_objects()
 {
+    free_all(handed_over_.load(std::memory_order_relaxed));
     free_all(added_);
     free_all(waiting_);
     free_all(unused_);
@@ -584,13 +585,39 @@ removed_objects::~removed_objects()
 void
 removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
 {
+    // Handed over without the mutex. Threads that remove at the same time
+    // would sleep for it and be woken up, which takes far longer than what is
+    // done with it.
+    auto* handed_over = removed.release();
+    handed_over->next_removed_ = handed_over_.load(std::memory_order_relaxed);
+    while (!handed_over_.compare_exchange_weak(
+      handed_over->next_removed_, handed_over, std::memory_order_seq_cst)) {
+    }
+
     object* freed = nullptr;
     {
-        std::lock_guard<std::mutex> guard(mutex_);
-        removed->next_removed_ = added_;
-        added_ = removed.release();
+        std::unique_lock<std::mutex> guard(mutex_, std::defer_lock);
+        if (has_many_objects) {
+            guard.lock();
+        } else if (!guard.try_lock()) {
+            // The thread which has the mutex has taken the object, or the next
+            // call takes it
+            return;
+        }
+        // All of them were removed before this point, which is what the
+        // search for open sections needs
+        std::size_t handed_over_count = 0;
+        for (auto* each =
+               handed_over_.exchange(nullptr, std::memory_order_seq_cst);
+             each;) {
+            auto* next = each->next_removed_;
+            each->next_removed_ = added_;
+            added_ = each;
+            each = next;
+            ++handed_over_count;
+        }
+        unchecked_ += handed_over_count;
 
-        ++unchecked_;
         if (has_many_objects) {
             find_unused();
             std::swap(freed, unused_);
@@ -598,7 +625,11 @@ removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
             if (!unused_ && unchecked_ * READERS_PER_REMOVAL >= readers_) {
                 find_unused();
             }
-            for (int i = 0; i < FREED_PER_REMOVAL && unused_; ++i) {
+            // Also for the calls which left their object to this one. It may
+            // have none: the call before took it.
+            std::size_t most =
+              FREED_PER_REMOVAL * (std::max<std::size_t>)(handed_over_count, 1);
+            for (std::size_t i = 0; i < most && unused_; ++i) {
                 auto* taken = unused_;
                 unused_ = taken->next_removed_;
                 taken->next_removed_ = freed;
