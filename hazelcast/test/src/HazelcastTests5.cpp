@@ -5918,6 +5918,31 @@ TEST_P(lookup_key_test, compares_every_byte)
     }
 }
 
+TEST_P(lookup_key_test, a_stored_key_has_bytes_of_its_own)
+{
+    using serialization::pimpl::data;
+    using serialization::pimpl::stored_key;
+    // Around the length of the bytes which the key has in itself
+    for (size_t length : { 1, 11, 12, 13, 100 }) {
+        auto key =
+          std::make_shared<data>(service_.to_data(std::string(length, 'a')));
+        auto same = *key;
+        auto other = service_.to_data(std::string(length, 'b'));
+
+        std::unique_ptr<stored_key> stored(new stored_key(key));
+        ASSERT_EQ(1, key.use_count());
+        std::unique_ptr<stored_key> copy(new stored_key(*stored));
+        key.reset();
+        stored.reset();
+
+        EXPECT_TRUE(copy->equals(key_of(same).bytes()));
+        EXPECT_TRUE(copy->equals(std::make_shared<data>(same)));
+        EXPECT_FALSE(copy->equals(key_of(other).bytes()));
+        EXPECT_EQ(same, *copy->get());
+        EXPECT_EQ(same.hash(), copy->get()->hash());
+    }
+}
+
 class near_cache_store_test
   : public offline_serialization
   , public ::testing::WithParamInterface<config::in_memory_format>
@@ -6003,6 +6028,95 @@ TEST_F(offline_serialization, near_cache_counts_the_hits_of_a_record_for_lfu)
             ASSERT_FALSE(store.get(shared(2)));
         }
     }
+}
+
+/**
+ * A store keeps the bytes of a key, short and long ones in different ways. An
+ * eviction and an expiration make a key of them again.
+ */
+class near_cache_stored_key_test : public offline_serialization
+{
+protected:
+    using data = serialization::pimpl::data;
+    using store_type = internal::nearcache::impl::store::
+      NearCacheDataRecordStore<data, data, data>;
+
+    std::shared_ptr<data> shared(int number)
+    {
+        return std::make_shared<data>(service_.to_data(
+          std::string(number % 2 ? 40 : 1, 'k') + std::to_string(number)));
+    }
+
+    std::unique_ptr<store_type> store_with(int ttl_seconds)
+    {
+        near_cache_config_.set_time_to_live_seconds(ttl_seconds);
+        near_cache_config_.set_eviction_config(
+          config::eviction_config().set_size(SIZE).set_eviction_policy(
+            config::eviction_policy::LRU));
+        std::unique_ptr<store_type> store(
+          new store_type("near-cache", near_cache_config_, service_));
+        store->initialize();
+        return store;
+    }
+
+    static constexpr int SIZE = 100;
+
+    config::near_cache_config near_cache_config_{ "near-cache",
+                                                  config::BINARY };
+};
+
+constexpr int near_cache_stored_key_test::SIZE;
+
+TEST_F(near_cache_stored_key_test, evicts_the_entry_of_the_key)
+{
+    auto store = store_with(0);
+    auto stats = store->get_near_cache_stats();
+
+    for (int i = 0; i < 3 * SIZE; ++i) {
+        store->do_eviction_if_required();
+        store->put(shared(i), shared(-i));
+    }
+
+    ASSERT_EQ(+SIZE, store->size());
+    ASSERT_EQ(2 * SIZE, stats->get_evictions());
+    ASSERT_EQ(+SIZE, stats->get_owned_entry_count());
+    int found = 0;
+    for (int i = 0; i < 3 * SIZE; ++i) {
+        auto value = store->get(shared(i));
+        if (value) {
+            ++found;
+            ASSERT_EQ(*shared(-i), *value);
+        }
+    }
+    ASSERT_EQ(+SIZE, found);
+
+    // Nothing expires
+    store->do_expiration();
+    ASSERT_EQ(+SIZE, store->size());
+    ASSERT_EQ(0, stats->get_expirations());
+
+    for (int i = 0; i < 3 * SIZE; ++i) {
+        store->invalidate(shared(i));
+    }
+    // What was added for each key and its record was taken off again
+    ASSERT_EQ(0, stats->get_owned_entry_memory_cost());
+}
+
+TEST_F(near_cache_stored_key_test, expires_the_entry_of_the_key)
+{
+    auto store = store_with(1);
+    auto stats = store->get_near_cache_stats();
+    for (int i = 0; i < SIZE; ++i) {
+        store->put(shared(i), shared(-i));
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    store->do_expiration();
+
+    ASSERT_EQ(0, store->size());
+    ASSERT_EQ(+SIZE, stats->get_expirations());
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+    ASSERT_EQ(0, stats->get_owned_entry_memory_cost());
 }
 
 TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
@@ -6140,6 +6254,38 @@ TEST(sharded_map_test, iterates_over_every_shard)
     map.clear();
     ASSERT_EQ(0U, map.size());
     ASSERT_TRUE(map.entry_set().empty());
+}
+
+TEST(sharded_map_test, returns_the_entries_with_a_value_that_is_looked_for)
+{
+    util::sharded_map<int, int> map;
+    std::vector<std::shared_ptr<int>> values;
+    for (int i = 0; i < 1000; ++i) {
+        values.push_back(std::make_shared<int>(i % 10));
+        map.put(i, values.back());
+    }
+
+    // A shard that has grown may still have its smaller table
+    auto wanted_before = values[3].use_count();
+    auto other_before = values[4].use_count();
+
+    auto entries = map.entries_with(
+      [](const std::shared_ptr<int>& value) { return *value == 3; });
+
+    ASSERT_EQ(100U, entries.size());
+    std::set<int> keys;
+    for (const auto& entry : entries) {
+        ASSERT_EQ(3, entry.first % 10);
+        ASSERT_EQ(3, *entry.second);
+        keys.insert(entry.first);
+    }
+    ASSERT_EQ(100U, keys.size());
+    // The others were not copied
+    ASSERT_EQ(wanted_before + 1, values[3].use_count());
+    ASSERT_EQ(other_before, values[4].use_count());
+    ASSERT_TRUE(
+      map.entries_with([](const std::shared_ptr<int>&) { return false; })
+        .empty());
 }
 
 TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
@@ -6509,7 +6655,7 @@ protected:
         util::read_section section;
         std::set<int> numbers;
         for (const auto& each : map_.get_random_samples(count)) {
-            EXPECT_EQ(*key_of(**each.second), **each.first);
+            EXPECT_EQ(*key_of(**each.second), *each.first->get());
             EXPECT_TRUE(numbers.insert(**each.second).second);
         }
         return numbers;
@@ -6565,6 +6711,41 @@ TEST_F(sampleable_map_test, new_threads_take_different_samples)
     ASSERT_LT(25U, seen.size());
 }
 
+TEST_F(sampleable_map_test, keeps_the_bytes_of_a_key_and_not_its_data)
+{
+    // Longer than the bytes which an entry has in itself
+    auto long_key_of = [](int number) {
+        std::vector<byte> bytes(60, static_cast<byte>(number % 7));
+        std::memcpy(&bytes[40], &number, sizeof(number));
+        return std::make_shared<data>(std::move(bytes));
+    };
+    const int count = 500;
+    for (int i = 0; i < count; ++i) {
+        auto key = i % 2 ? key_of(i) : long_key_of(i);
+        map_.put(key, std::make_shared<int>(i));
+        ASSERT_EQ(1, key.use_count());
+    }
+
+    // The shards have grown meanwhile, which copies the entries
+    for (int i = 0; i < count; ++i) {
+        auto found = map_.get(i % 2 ? key_of(i) : long_key_of(i));
+        ASSERT_TRUE(found);
+        ASSERT_EQ(i, *found);
+    }
+    ASSERT_FALSE(map_.get(long_key_of(1)));
+    auto entries = map_.entry_set();
+    ASSERT_EQ(static_cast<size_t>(count), entries.size());
+    for (const auto& entry : entries) {
+        auto number = *entry.second;
+        ASSERT_EQ(*(number % 2 ? key_of(number) : long_key_of(number)),
+                  *entry.first);
+    }
+    for (int i = 0; i < count; i += 2) {
+        ASSERT_EQ(i, *map_.remove(long_key_of(i)));
+    }
+    ASSERT_EQ(static_cast<size_t>(count / 2), map_.size());
+}
+
 TEST_F(sampleable_map_test, takes_only_what_is_left)
 {
     ASSERT_TRUE(sample(15).empty());
@@ -6592,7 +6773,7 @@ TEST_F(sampleable_map_test, is_sampled_while_entries_come_and_go)
             while (!stop) {
                 util::read_section section;
                 for (const auto& each : map_.get_random_samples(15)) {
-                    if (!(*key_of(**each.second) == **each.first)) {
+                    if (!(*key_of(**each.second) == *each.first->get())) {
                         ++wrong;
                     }
                 }
