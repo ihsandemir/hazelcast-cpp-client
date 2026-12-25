@@ -102,7 +102,80 @@ lifecycle_event::get_state() const
 namespace spi {
 ProxyManager::ProxyManager(ClientContext& context)
   : client_(context)
+  , cached_futures_(std::make_shared<std::atomic<std::size_t>>(0))
 {
+}
+
+constexpr std::size_t ProxyManager::FUTURE_STRIPES;
+constexpr std::size_t ProxyManager::MAX_CACHED_FUTURES;
+
+ProxyManager::ready_proxy::ready_proxy(
+  std::shared_ptr<ClientProxy> proxy,
+  std::shared_ptr<std::atomic<std::size_t>> cached_futures)
+  : proxy_(std::move(proxy))
+  , cached_futures_(std::move(cached_futures))
+{
+}
+
+ProxyManager::ready_proxy::~ready_proxy()
+{
+    std::unique_ptr<slot_type[]> slots(slots_.load(std::memory_order_relaxed));
+    for (std::size_t i = 0; slots && i < FUTURE_STRIPES; ++i) {
+        if (auto* cached = slots[i].load(std::memory_order_relaxed)) {
+            delete cached;
+            cached_futures_->fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+ProxyManager::ready_proxy::slot_type*
+ProxyManager::ready_proxy::slot_of_this_thread() const
+{
+    static std::atomic<std::size_t> next_stripe{ 0 };
+    thread_local const std::size_t stripe =
+      next_stripe.fetch_add(1) % FUTURE_STRIPES;
+    auto* slots = slots_.load(std::memory_order_acquire);
+    return slots ? slots + stripe : nullptr;
+}
+
+bool
+ProxyManager::ready_proxy::reserve_future()
+{
+    if (cached_futures_->fetch_add(1, std::memory_order_relaxed) <
+        MAX_CACHED_FUTURES) {
+        return true;
+    }
+    cached_futures_->fetch_sub(1, std::memory_order_relaxed);
+    return false;
+}
+
+ProxyManager::ready_proxy::cached_future*
+ProxyManager::ready_proxy::put(std::unique_ptr<cached_future> added)
+{
+    if (!slots_.load(std::memory_order_acquire)) {
+        std::unique_ptr<slot_type[]> slots(new slot_type[FUTURE_STRIPES]);
+        for (std::size_t i = 0; i < FUTURE_STRIPES; ++i) {
+            slots[i].store(nullptr, std::memory_order_relaxed);
+        }
+        slot_type* none = nullptr;
+        if (slots_.compare_exchange_strong(none,
+                                           slots.get(),
+                                           std::memory_order_release,
+                                           std::memory_order_relaxed)) {
+            slots.release();
+        }
+    }
+    cached_future* other = nullptr;
+    if (slot_of_this_thread()->compare_exchange_strong(
+          other,
+          added.get(),
+          std::memory_order_release,
+          std::memory_order_acquire)) {
+        return added.release();
+    }
+    // Another thread of the stripe was first
+    cached_futures_->fetch_sub(1, std::memory_order_relaxed);
+    return other;
 }
 
 void
@@ -158,10 +231,8 @@ ProxyManager::clear()
 size_t
 ProxyManager::proxy_key_hash::operator()(const proxy_key& key) const
 {
-    std::hash<std::string> hash;
-    auto seed = hash(key.service);
-    boost::hash_combine(seed, hash(key.name));
-    return seed;
+    // The objects of one name are few, whatever their services are
+    return std::hash<std::string>()(key.name);
 }
 
 size_t

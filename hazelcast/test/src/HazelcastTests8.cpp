@@ -4124,6 +4124,322 @@ TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
     ASSERT_TRUE(ran);
 }
 
+/// get_map() and the like of an object that the client has already
+class proxy_lookup_test : public ClientTest
+{
+protected:
+    /// The second call notes that the proxy is asked for again, so the calls
+    /// after it get the future of their thread
+    static std::shared_ptr<imap> ask_twice(hazelcast_client& client,
+                                           const std::string& name)
+    {
+        client.get_map(name).get();
+        return client.get_map(name).get();
+    }
+
+    /// Where the value of the future is: the same for two futures of one state
+    template<typename T>
+    static const void* value_place(
+      const boost::shared_future<std::shared_ptr<T>>& future)
+    {
+        return &future.get();
+    }
+};
+
+TEST_F(proxy_lookup_test, a_thread_gets_the_same_future_again)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+
+    auto first = client.get_map(name);
+    auto second = client.get_map(name);
+
+    ASSERT_EQ(map.get(), first.get().get());
+    ASSERT_EQ(value_place(first), value_place(second));
+    map->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, the_pointers_of_a_thread_do_not_count_on_the_proxy)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+    client.get_map(name).get();
+    const auto count = map.use_count();
+
+    std::vector<std::shared_ptr<imap>> more;
+    for (int i = 0; i < 10; ++i) {
+        more.push_back(client.get_map(name).get());
+    }
+
+    // All threads would write to that one count otherwise
+    ASSERT_EQ(count, map.use_count());
+    for (const auto& each : more) {
+        ASSERT_EQ(map.get(), each.get());
+    }
+    // The proxy lives as long as one of them
+    std::weak_ptr<imap> weak = map;
+    map->destroy().get();
+    map.reset();
+    ASSERT_FALSE(weak.expired());
+    ASSERT_EQ(name, more.front()->get_name());
+}
+
+TEST_F(proxy_lookup_test, a_destroyed_proxy_is_not_given_out_again)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto old = ask_twice(client, name);
+    ASSERT_EQ(old.get(), client.get_map(name).get().get());
+
+    old->destroy().get();
+
+    auto fresh = ask_twice(client, name);
+    ASSERT_NE(old.get(), fresh.get());
+    ASSERT_EQ(fresh.get(), client.get_map(name).get().get());
+    fresh->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, a_proxy_is_not_given_out_after_shutdown)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    ask_twice(client, name);
+    auto before = client.get_map(name);
+
+    client.shutdown().get();
+
+    ASSERT_THROW(client.get_map(name).get(),
+                 exception::hazelcast_client_not_active);
+    ASSERT_EQ(name, before.get()->get_name());
+}
+
+TEST_F(proxy_lookup_test, a_future_can_be_read_after_the_client_is_destroyed)
+{
+    HazelcastServer server(default_server_factory());
+    boost::shared_future<std::shared_ptr<imap>> kept;
+    boost::future<std::string> continued;
+    const auto name = random_map_name();
+    {
+        auto client = new_client(get_config()).get();
+        ask_twice(client, name);
+        kept = client.get_map(name);
+        continued = client.get_map(name).then(
+          boost::launch::deferred,
+          [](boost::shared_future<std::shared_ptr<imap>> f) {
+              return f.get()->get_name();
+          });
+        client.shutdown().get();
+    }
+
+    ASSERT_EQ(name, kept.get()->get_name());
+    ASSERT_EQ(name, continued.get());
+    // A continuation without a policy has no user executor to run on
+    ASSERT_EQ(name,
+              kept
+                .then([](boost::shared_future<std::shared_ptr<imap>> f) {
+                    return f.get()->get_name();
+                })
+                .get());
+}
+
+TEST_F(proxy_lookup_test, every_continuation_of_a_shared_future_runs_once)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+    // A continuation may run after a failed assertion has ended the test
+    auto runs = std::make_shared<std::atomic<int>>(0);
+    auto count = [runs, name]() {
+        return [runs, name](boost::shared_future<std::shared_ptr<imap>> f) {
+            ++*runs;
+            return f.get()->get_name() == name;
+        };
+    };
+
+    std::vector<boost::future<bool>> results;
+    for (int i = 0; i < 25; ++i) {
+        results.push_back(client.get_map(name).then(count()));
+        results.push_back(
+          client.get_map(name).then(boost::launch::sync, count()));
+        results.push_back(
+          client.get_map(name).then(boost::launch::async, count()));
+        results.push_back(
+          client.get_map(name).then(boost::launch::deferred, count()));
+    }
+
+    for (auto& each : results) {
+        // A deferred one runs when it is read
+        ASSERT_NE(boost::future_status::timeout,
+                  each.wait_for(boost::chrono::seconds(120)));
+        ASSERT_TRUE(each.get());
+    }
+    ASSERT_EQ(100, runs->load());
+    map->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, a_future_for_another_type_is_not_the_cached_one)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+    auto& manager = spi::ClientContext(client).get_proxy_manager();
+    const std::string service = imap::SERVICE_NAME;
+
+    auto as_map = manager.ready_proxy_future<imap>(service, name);
+    auto as_base = manager.ready_proxy_future<proxy::IMapImpl>(service, name);
+
+    ASSERT_TRUE(as_map.valid());
+    ASSERT_TRUE(as_base.valid());
+    ASSERT_EQ(value_place(as_map),
+              value_place(manager.ready_proxy_future<imap>(service, name)));
+    // The cached future is one of pointers to imap
+    ASSERT_NE(value_place(as_map), value_place(as_base));
+    ASSERT_EQ(static_cast<proxy::IMapImpl*>(map.get()), as_base.get().get());
+    ASSERT_FALSE(
+      manager.ready_proxy_future<imap>(service, random_map_name()).valid());
+    map->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, a_near_cached_map_is_found_without_its_configuration)
+{
+    HazelcastServer server(default_server_factory());
+    const auto name = random_map_name();
+    auto config = get_config();
+    config.add_near_cache_config(config::near_cache_config(name));
+    auto client = new_client(std::move(config)).get();
+    auto map = ask_twice(client, name);
+
+    auto first = client.get_map(name);
+    auto second = client.get_map(name);
+
+    ASSERT_EQ(map.get(), first.get().get());
+    ASSERT_EQ(value_place(first), value_place(second));
+    ASSERT_NE(nullptr, map->get_local_map_stats().get_near_cache_stats());
+    map->put(1, 2).get();
+    auto value = first.get()->get<int, int>(1).get();
+    ASSERT_EQ(2, value.value());
+    map->destroy().get();
+    ASSERT_NE(map.get(), client.get_map(name).get().get());
+}
+
+TEST_F(proxy_lookup_test, all_threads_get_the_proxy_which_one_of_them_creates)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    constexpr int THREADS = 8;
+    boost::barrier start(THREADS);
+    std::vector<std::vector<std::shared_ptr<imap>>> seen(THREADS);
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < THREADS; ++i) {
+        threads.emplace_back([&, i]() {
+            start.wait();
+            for (int n = 0; n < 200; ++n) {
+                seen[i].push_back(client.get_map(name).get());
+            }
+        });
+    }
+    for (auto& each : threads) {
+        each.join();
+    }
+
+    auto map = client.get_map(name).get();
+    for (const auto& of_thread : seen) {
+        for (const auto& each : of_thread) {
+            ASSERT_EQ(map.get(), each.get());
+        }
+    }
+    map->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, threads_ask_while_the_proxy_is_destroyed_and_created)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    ask_twice(client, name);
+    std::atomic<bool> done{ false };
+    std::atomic<int> wrong{ 0 };
+
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&]() {
+            while (!done) {
+                auto future = client.get_map(name);
+                auto map = future.get();
+                if (!map || map->get_name() != name) {
+                    ++wrong;
+                }
+            }
+        });
+    }
+    for (int i = 0; i < 100; ++i) {
+        client.get_map(name).get()->destroy().get();
+    }
+    done = true;
+    for (auto& each : readers) {
+        each.join();
+    }
+
+    ASSERT_EQ(0, wrong.load());
+    client.get_map(name).get()->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, a_client_keeps_a_bounded_number_of_futures)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    constexpr auto STRIPES = spi::ProxyManager::FUTURE_STRIPES;
+    constexpr auto LIMIT = spi::ProxyManager::MAX_CACHED_FUTURES;
+    // One map more than the futures of all stripes are enough for
+    const auto maps = LIMIT / STRIPES + 1;
+    const auto prefix = random_map_name();
+    std::vector<std::shared_ptr<imap>> proxies;
+    for (std::size_t i = 0; i < maps; ++i) {
+        proxies.push_back(ask_twice(client, prefix + std::to_string(i)));
+    }
+    std::mutex mutex;
+    std::unordered_set<const void*> kept;
+    std::size_t not_kept = 0;
+    std::size_t wrong = 0;
+
+    // One after the other: each new thread has the next stripe
+    for (std::size_t t = 0; t < STRIPES; ++t) {
+        std::thread([&]() {
+            for (std::size_t i = 0; i < maps; ++i) {
+                const auto name = prefix + std::to_string(i);
+                auto first = client.get_map(name);
+                auto second = client.get_map(name);
+                std::lock_guard<std::mutex> guard(mutex);
+                if (first.get() != proxies[i] || second.get() != proxies[i]) {
+                    ++wrong;
+                }
+                if (value_place(first) == value_place(second)) {
+                    kept.insert(value_place(first));
+                } else {
+                    ++not_kept;
+                }
+            }
+        }).join();
+    }
+
+    ASSERT_EQ(0U, wrong);
+    ASSERT_EQ(LIMIT, kept.size());
+    ASSERT_EQ(STRIPES * maps - LIMIT, not_kept);
+    for (auto& each : proxies) {
+        each->destroy().get();
+    }
+}
+
 TEST_F(IssueTest, testIssue753)
 {
     HazelcastServer server(default_server_factory());

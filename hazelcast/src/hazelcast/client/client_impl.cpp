@@ -483,27 +483,22 @@ template<>
 boost::shared_future<std::shared_ptr<imap>>
 hazelcast_client_instance_impl::get_distributed_object(const std::string& name)
 {
-    auto nearCacheConfig = client_config_.get_near_cache_config(name);
-    if (nearCacheConfig) {
-        return spi::impl::on_user_executor(
-                 proxy_manager_
-                   .get_or_create_proxy<
-                     map::NearCachedClientMapProxy<serialization::pimpl::data,
-                                                   serialization::pimpl::data>>(
-                     imap::SERVICE_NAME, name)
-                   .then(boost::launch::sync,
-                         [=](boost::shared_future<
-                             std::shared_ptr<map::NearCachedClientMapProxy<
-                               serialization::pimpl::data,
-                               serialization::pimpl::data>>> f) {
-                             return std::static_pointer_cast<imap>(f.get());
-                         }),
-                 execution_service_->share_user_executor())
-          .share();
-    } else {
-        return proxy_manager_.get_or_create_proxy<imap>(imap::SERVICE_NAME,
-                                                        name);
+    // A proxy that exists was made as the configuration said, with or without
+    // a near cache: the configuration is not looked up again
+    auto ready =
+      proxy_manager_.ready_proxy_future<imap>(service_name_of<imap>(), name);
+    if (ready.valid()) {
+        return ready;
     }
+    if (client_config_.get_near_cache_config(name)) {
+        return proxy_manager_.get_or_create_proxy<
+          imap,
+          map::NearCachedClientMapProxy<serialization::pimpl::data,
+                                        serialization::pimpl::data>>(
+          service_name_of<imap>(), name);
+    }
+    return proxy_manager_.get_or_create_proxy<imap>(service_name_of<imap>(),
+                                                    name);
 }
 
 const std::shared_ptr<logger>&
