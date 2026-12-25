@@ -811,6 +811,12 @@ struct constant_value
 {
     const int32_t number;
 };
+
+/// A value with an extended alignment
+struct alignas(32) wide_value
+{
+    int32_t number;
+};
 } // namespace test
 
 namespace serialization {
@@ -847,6 +853,24 @@ struct hz_serializer<test::constant_value> : identified_data_serializer
     static test::constant_value read_data(object_data_input& in)
     {
         return test::constant_value{ in.read<int32_t>() };
+    }
+};
+
+template<>
+struct hz_serializer<test::wide_value> : identified_data_serializer
+{
+    static int32_t get_factory_id() { return 666; }
+    static int32_t get_class_id() { return 103; }
+
+    static void write_data(const test::wide_value& value,
+                           object_data_output& out)
+    {
+        out.write<int32_t>(value.number);
+    }
+
+    static test::wide_value read_data(object_data_input& in)
+    {
+        return test::wide_value{ in.read<int32_t>() };
     }
 };
 } // namespace serialization
@@ -4764,6 +4788,32 @@ TEST_F(call_memory_test, a_thread_gets_the_memory_of_its_call_again)
             // The next call uses them
             map->get<int, int>(1).get();
             ASSERT_EQ_EVENTUALLY(2U, blocks_of_this_thread());
+        } catch (...) {
+            ADD_FAILURE() << "the call failed";
+        }
+    }).join();
+    map->destroy().get();
+}
+
+TEST_F(call_memory_test, a_value_with_an_extended_alignment_has_no_block)
+{
+    static_assert(!util::fits_thread_block<wide_value>::value,
+                  "the value needs more than a block has");
+    static_assert(util::fits_thread_block<std::string>::value, "a string fits");
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto map = client.get_map(random_map_name()).get();
+    map->put<int, wide_value>(1, wide_value{ 7 }).get();
+
+    std::thread([&map] {
+        try {
+            auto value = map->get<int, wide_value>(1).get();
+            ASSERT_TRUE(value.has_value());
+            ASSERT_EQ(7, value->number);
+            ASSERT_EQ(0U, reinterpret_cast<std::uintptr_t>(&*value) % 32);
+            // The invocation; the result came from the allocator
+            ASSERT_EQ_EVENTUALLY(1U, blocks_of_this_thread());
+            ASSERT_TRUE_ALL_THE_TIME(1U == blocks_of_this_thread(), 1);
         } catch (...) {
             ADD_FAILURE() << "the call failed";
         }
