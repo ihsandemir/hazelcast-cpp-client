@@ -735,6 +735,11 @@ void
 PNCounterImpl::update_observed_replica_timestamps(
   impl::vector_clock::timestamp_vector received_logical_timestamps)
 {
+    // As long as nobody updates the counter, every read brings the same clock.
+    // To store it again would only make the other callers wait.
+    if (observed_clock_.get()->entry_set() == received_logical_timestamps) {
+        return;
+    }
     auto received = std::make_shared<impl::vector_clock>(
       std::move(received_logical_timestamps));
     for (;;) {
