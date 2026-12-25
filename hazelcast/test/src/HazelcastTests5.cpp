@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -35,6 +36,7 @@
 #endif
 
 #include <hazelcast/client/client_config.h>
+#include <hazelcast/client/connection/write_group.h>
 #include <hazelcast/client/client_properties.h>
 #include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
 #include <hazelcast/client/entry_event.h>
@@ -3689,6 +3691,45 @@ TEST_P(ClientMapTest, testReadDuringEntryProcessorKeepsNoOldValue)
         ASSERT_EQ(0, stats->get_owned_entry_count()) << "submit " << submit;
     }
     other_client.shutdown().get();
+}
+
+TEST_P(ClientMapTest, testReadDuringExecuteOnEntriesKeepsNoOldValue)
+{
+    auto config = GetParam().factory();
+    auto name = random_map_name();
+    config::near_cache_config near_cache(name);
+    near_cache.set_invalidate_on_change(false);
+    config.add_near_cache_config(near_cache);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(name).get();
+    auto stats = map->get_local_map_stats().get_near_cache_stats();
+
+    for (bool drop_future : { false, true }) {
+        map->put(4, employee("mehmet", 21)).get();
+
+        // The request is kept until another thread has read
+        connection::write_group requests;
+        auto done = map->execute_on_entries<int, int>(EntryMultiplier(4));
+        auto has_value =
+          std::async(std::launch::async, [&]() {
+              return map->get<int, employee>(4).get().has_value();
+          }).get();
+        EXPECT_TRUE(has_value);
+        EXPECT_EQ(1, stats->get_owned_entry_count());
+        if (drop_future) {
+            done = decltype(done)();
+        }
+        requests.write();
+
+        if (drop_future) {
+            ASSERT_EQ_EVENTUALLY(0, stats->get_owned_entry_count());
+        } else {
+            done.get();
+            ASSERT_EQ(0, stats->get_owned_entry_count());
+        }
+    }
+    map->destroy().get();
+    client.shutdown().get();
 }
 
 TEST_P(ClientMapTest, testExecuteOnNonExistentKey)
@@ -7959,8 +8000,12 @@ protected:
         void put(const std::shared_ptr<data>& key,
                  const std::shared_ptr<data>& value) override
         {
+            ++puts_;
             if (fail_) {
                 throw std::logic_error("refused");
+            }
+            if (before_put_) {
+                before_put_();
             }
             entries_[key->to_byte_array()] = value;
         }
@@ -7983,6 +8028,8 @@ protected:
         void destroy() override { entries_.clear(); }
 
         bool fail_{ false };
+        int puts_{ 0 };
+        std::function<void()> before_put_;
         std::map<std::vector<byte>, std::shared_ptr<data>> entries_;
         std::string name_;
     };
@@ -8028,6 +8075,8 @@ TEST_F(near_cache_fill_test, drops_a_value_which_was_invalidated_on_its_way)
     near_cache_->invalidate(std::make_shared<data>(key_));
 
     arrive(read, 2);
+    // Not even for a moment
+    ASSERT_EQ(0, plain_->puts_);
     ASSERT_EQ(nullptr, cached());
 
     // The mark is free again
@@ -8047,10 +8096,30 @@ TEST_F(near_cache_fill_test, drops_a_value_which_was_cleared_on_its_way)
     ASSERT_EQ(nullptr, cached());
     arrive(second, 3);
     ASSERT_EQ(nullptr, cached());
+    ASSERT_EQ(0, plain_->puts_);
 
     fill next(near_cache_, key_, true);
     arrive(next, 4);
     ASSERT_EQ(make_data(4), *cached());
+}
+
+TEST_F(near_cache_fill_test, takes_out_a_value_invalidated_while_it_is_put)
+{
+    const std::function<void()> invalidations[] = {
+        [&]() { near_cache_->invalidate(std::make_shared<data>(key_)); },
+        [&]() { near_cache_->clear(); }
+    };
+    for (auto& invalidate : invalidations) {
+        fill read(near_cache_, key_, true);
+        plain_->before_put_ = invalidate;
+        arrive(read, 2);
+        plain_->before_put_ = nullptr;
+        ASSERT_EQ(nullptr, cached());
+
+        fill next(near_cache_, key_, true);
+        arrive(next, 3);
+        ASSERT_EQ(make_data(3), *cached());
+    }
 }
 
 TEST_F(near_cache_fill_test, does_not_keep_the_value_of_a_second_read)
@@ -8544,6 +8613,20 @@ TEST_F(near_cache_fill_result_test, drops_all_entries_after_an_invalidation)
 
     ASSERT_TRUE(result_->set_value(response(two_entries_), false));
 
+    ASSERT_EQ(0, plain_->puts_);
+    ASSERT_TRUE(plain_->entries_.empty());
+    ASSERT_EQ(2, future.get());
+}
+
+TEST_F(near_cache_fill_result_test, takes_out_all_entries_after_a_clear)
+{
+    auto future = read();
+    // Before the first of them is put, and again before the second
+    plain_->before_put_ = [&]() { near_cache_->clear(); };
+
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+
+    ASSERT_EQ(2, plain_->puts_);
     ASSERT_TRUE(plain_->entries_.empty());
     ASSERT_EQ(2, future.get());
 }
@@ -8555,8 +8638,10 @@ TEST_F(near_cache_fill_result_test, fills_once_when_the_call_is_repeated)
 
     ASSERT_FALSE(result_->set_value(response(two_entries_), false));
     ASSERT_EQ(2U, plain_->entries_.size());
-    // What happens until then must not be undone
+    // What happens until then must not be undone, also if another read has the
+    // mark
     plain_->clear();
+    fill other(near_cache_, key_, true);
     ASSERT_TRUE(result_->set_value(response(two_entries_), true));
 
     ASSERT_TRUE(plain_->entries_.empty());
