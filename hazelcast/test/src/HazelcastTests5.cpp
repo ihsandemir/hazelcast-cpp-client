@@ -6536,9 +6536,6 @@ TEST(striped_counter_test, sums_what_every_thread_added)
 }
 
 /**
- * Completes a result the way the client does, without a member.
- */
-/**
  * Delivers an outcome again and again, as long as it is refused.
  * @return whether it was accepted: a thread waits for it or took it
  */
@@ -6554,6 +6551,73 @@ is_accepted_in_time(F deliver)
     }
     return false;
 }
+
+/**
+ * As is_accepted_in_time. An outcome that no thread took in that time is
+ * delivered as the user executor does it, so that a thread which waits for it
+ * ends: the test then fails, where it would wait for ever.
+ * @param deliver called with may_block
+ */
+template<typename F>
+bool
+is_accepted_or_delivered(F deliver)
+{
+    if (is_accepted_in_time([&] { return deliver(false); })) {
+        return true;
+    }
+    deliver(true);
+    return false;
+}
+
+/**
+ * Stands for the user executor that gets to an outcome late: it calls the
+ * function if the test thread still waits after the limit. A test whose thread
+ * should have taken the outcome itself then fails, where it would wait for
+ * ever.
+ */
+class late_delivery
+{
+public:
+    template<typename F>
+    explicit late_delivery(F deliver)
+      : thread_([this, deliver]() {
+          std::unique_lock<std::mutex> lock(mutex_);
+          if (!ended_.wait_for(lock, std::chrono::seconds(30), [this] {
+                  return has_ended_;
+              })) {
+              was_needed_ = true;
+              lock.unlock();
+              deliver();
+          }
+      })
+    {
+    }
+
+    ~late_delivery() { was_needed(); }
+
+    /// Ends the wait.
+    /// @return whether the function was called
+    bool was_needed()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            has_ended_ = true;
+        }
+        ended_.notify_one();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        return was_needed_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable ended_;
+    bool has_ended_{ false };
+    bool was_needed_{ false };
+    // The last member: the thread uses the others
+    std::thread thread_;
+};
 
 /// Leaves the continuation to a user thread: a get() alone would run it
 template<typename T>
@@ -6583,17 +6647,19 @@ public:
 
     void release()
     {
-        if (!is_released_) {
-            is_released_ = true;
+        if (!is_released_.exchange(true)) {
             go_->count_down();
         }
     }
 
 private:
     std::shared_ptr<boost::latch> go_ = std::make_shared<boost::latch>(1);
-    bool is_released_{ false };
+    std::atomic<bool> is_released_{ false };
 };
 
+/**
+ * Completes a result the way the client does, without a member.
+ */
 class decoded_invocation_result_test : public ::testing::Test
 {
 protected:
@@ -7478,8 +7544,9 @@ TEST_F(default_policy_test, the_thread_that_reads_the_continuation_runs_it)
         return this_thread();
     });
     std::thread responder([&] {
-        EXPECT_TRUE(is_accepted_in_time(
-          [&] { return result->set_value(new_response(), false); }));
+        EXPECT_TRUE(is_accepted_or_delivered([&](bool may_block) {
+            return result->set_value(new_response(), may_block);
+        }));
     });
 
     auto ran_on = future.get();
@@ -7511,6 +7578,8 @@ TEST_F(default_policy_test, a_reader_takes_the_continuation_from_a_busy_pool)
         return this_thread();
     };
     busy_pool busy(pool());
+    // The pool runs them in the end, if this thread does not
+    late_delivery by_pool([&busy] { busy.release(); });
 
     // The result is there when then() is called
     auto late = make_ready().then(decltype(count)(count));
@@ -7524,6 +7593,7 @@ TEST_F(default_policy_test, a_reader_takes_the_continuation_from_a_busy_pool)
     ASSERT_EQ(this_thread(), late.get());
     ASSERT_EQ(this_thread(), early.get());
     ASSERT_EQ(2, calls);
+    ASSERT_FALSE(by_pool.was_needed());
 
     // The pool has nothing left to run
     busy.release();
@@ -7916,8 +7986,9 @@ TEST_F(caller_changer_test, fills_the_container_for_a_thread_which_only_waits)
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    EXPECT_TRUE(is_accepted_in_time(
-      [this] { return result_->set_value(response_, false); }));
+    EXPECT_TRUE(is_accepted_or_delivered([this](bool may_block) {
+        return result_->set_value(response_, may_block);
+    }));
 
     waiter.join();
     ASSERT_EQ(1U, size);
@@ -7956,8 +8027,9 @@ TEST_F(caller_changer_test, a_shared_future_is_ready_after_the_decoding)
     // Lets them fall asleep
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    EXPECT_TRUE(is_accepted_in_time(
-      [this] { return result_->set_value(response_, false); }));
+    EXPECT_TRUE(is_accepted_or_delivered([this](bool may_block) {
+        return result_->set_value(response_, may_block);
+    }));
 
     for (auto& each : threads) {
         each.join();
@@ -7974,8 +8046,9 @@ TEST_F(caller_changer_test, leaves_the_decoding_to_a_thread_in_get)
         size = future_.get();
         done = true;
     });
-    EXPECT_TRUE(is_accepted_in_time(
-      [this] { return result_->set_value(response_, false); }));
+    EXPECT_TRUE(is_accepted_or_delivered([this](bool may_block) {
+        return result_->set_value(response_, may_block);
+    }));
 
     reader.join();
     ASSERT_TRUE(done);
@@ -7988,8 +8061,10 @@ TEST_F(caller_changer_test, a_thread_that_comes_later_takes_the_decoding)
     // The user executor is asked, but it can be busy for long
     ASSERT_FALSE(result_->set_value(response_, false));
     ASSERT_FALSE(future_.is_ready());
+    late_delivery by_pool([this] { result_->set_value(response_, true); });
 
     ASSERT_EQ(1U, future_.get());
+    ASSERT_FALSE(by_pool.was_needed());
     ASSERT_EQ(1U, filled_.size());
 
     // Now it gets to the outcome
@@ -8000,9 +8075,11 @@ TEST_F(caller_changer_test, a_thread_that_comes_later_takes_the_decoding)
 TEST_F(caller_changer_test, a_wait_that_comes_later_takes_the_decoding)
 {
     ASSERT_FALSE(result_->set_value(response_, false));
+    late_delivery by_pool([this] { result_->set_value(response_, true); });
 
     auto shared = future_.share();
     shared.wait();
+    ASSERT_FALSE(by_pool.was_needed());
     ASSERT_EQ(1U, filled_.size());
 
     ASSERT_TRUE(result_->set_value(response_, true));
@@ -8346,13 +8423,15 @@ TEST_F(near_cache_clear_test, clears_on_the_thread_that_reads)
 {
     // So the call needs no user thread: this one may be the only one
     std::thread responder([this]() {
-        EXPECT_TRUE(is_accepted_in_time(
-          [this] { return result_->set_value(response_, false); }));
+        EXPECT_TRUE(is_accepted_or_delivered([this](bool may_block) {
+            return result_->set_value(response_, may_block);
+        }));
     });
 
-    ASSERT_EQ(0, future_.get());
+    const int left = future_.get();
 
     responder.join();
+    ASSERT_EQ(0, left);
     ASSERT_EQ(0U, plain_->entries_.size());
 }
 
@@ -9298,8 +9377,9 @@ TEST_F(handled_invocation_result_test, leaves_an_exception_to_a_sleeping_reader)
     bool fail = false;
     auto deliver_to_sleeper =
       [this](const boost::shared_ptr<spi::impl::invocation_result>& result) {
-          EXPECT_TRUE(is_accepted_in_time(
-            [&] { return result->set_exception(exception_, false); }));
+          EXPECT_TRUE(is_accepted_or_delivered([&](bool may_block) {
+              return result->set_exception(exception_, may_block);
+          }));
       };
     auto on_exception = [&](const boost::exception_ptr&) {
         handled_on = std::this_thread::get_id();
@@ -9331,7 +9411,9 @@ TEST_F(handled_invocation_result_test,
     });
 
     ASSERT_FALSE(result->set_exception(exception_, false));
+    late_delivery by_pool([&] { result->set_exception(exception_, true); });
     ASSERT_EQ(2, future_.get());
+    ASSERT_FALSE(by_pool.was_needed());
     ASSERT_EQ(std::this_thread::get_id(), handled_on);
 
     // Now the user executor gets to it
@@ -9350,7 +9432,9 @@ TEST_F(handled_invocation_result_test,
     });
 
     ASSERT_FALSE(result->set_exception(exception_, false));
+    late_delivery by_pool([&] { result->set_exception(exception_, true); });
     ASSERT_EQ(3, next.get());
+    ASSERT_FALSE(by_pool.was_needed());
     ASSERT_EQ(std::this_thread::get_id(), ran_on);
 
     ASSERT_TRUE(result->set_exception(exception_, true));
@@ -9413,8 +9497,9 @@ TEST_F(handled_invocation_result_test,
         // Lets the reader fall asleep
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         // It enters the guard for the reader, which may not have woken up yet
-        EXPECT_TRUE(is_accepted_in_time(
-          [&] { return result->set_exception(exception_, false); }));
+        EXPECT_TRUE(is_accepted_or_delivered([&](bool may_block) {
+            return result->set_exception(exception_, may_block);
+        }));
         owner->guard_.close();
         is_closed = true;
     });
@@ -9677,11 +9762,13 @@ TEST_F(response_collector_test, completes_once_when_threads_deliver_together)
             });
         }
         go = true;
-        auto ids = future.get();
+        const bool completed = future.wait_for(boost::chrono::seconds(60)) ==
+                               boost::future_status::ready;
         for (auto& thread : threads) {
             thread.join();
         }
-        ASSERT_EQ((std::vector<int64_t>{ 0, 1, 2, 3 }), ids);
+        ASSERT_TRUE(completed);
+        ASSERT_EQ((std::vector<int64_t>{ 0, 1, 2, 3 }), future.get());
     }
     ASSERT_EQ(rounds, merges_);
 }
@@ -9919,9 +10006,24 @@ protected:
 
         std::size_t by_reader = 0;
         for (auto& thread : threads) {
-            by_reader += thread.get() == reader_id;
+            by_reader += thread_in_time(std::move(thread)) == reader_id;
+            if (HasFailure()) {
+                break;
+            }
         }
         return by_reader;
+    }
+
+    /// A response that nobody delivers fails the test and does not hold it up
+    /// @return the id of no thread if none came
+    static std::thread::id thread_in_time(boost::future<std::thread::id> thread)
+    {
+        if (thread.wait_for(boost::chrono::seconds(60)) !=
+            boost::future_status::ready) {
+            ADD_FAILURE() << "A response was not delivered";
+            return {};
+        }
+        return thread.get();
     }
 
     /**
@@ -10204,9 +10306,10 @@ TEST_P(map_response_processing_test, a_costly_result_keeps_no_other_waiting)
 {
     detect_for_long();
     auto reader = run_on_reader([]() { return std::this_thread::get_id(); });
-    ASSERT_EQ(!has_threads(), reader == thread_of_response(true).get());
+    ASSERT_EQ(!has_threads(),
+              reader == thread_in_time(thread_of_response(true)));
     if (is_dynamic()) {
-        ASSERT_EQ(reader, thread_of_response(false).get());
+        ASSERT_EQ(reader, thread_in_time(thread_of_response(false)));
     }
 }
 

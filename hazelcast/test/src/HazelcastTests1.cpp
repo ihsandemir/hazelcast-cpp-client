@@ -3529,11 +3529,21 @@ TEST(HzThreadPoolTest, frequent_work_that_waits_for_other_work_gets_all_threads)
         auto done = std::make_shared<boost::latch>(NUM_THREADS);
         for (int i = 0; i < NUM_THREADS; ++i) {
             pool.submit_frequent([all_run, done]() {
-                all_run->count_down_and_wait();
+                // Not count_down_and_wait(): the test may have opened the latch
+                all_run->try_count_down();
+                all_run->wait();
                 done->count_down();
             });
         }
-        ASSERT_OPEN_EVENTUALLY(*done);
+        const bool all_ran = done->wait_for(boost::chrono::seconds(120)) ==
+                             boost::cv_status::no_timeout;
+        if (!all_ran) {
+            // The destructor of the pool waits for the threads that wait here
+            for (int i = 0; i < NUM_THREADS; ++i) {
+                all_run->try_count_down();
+            }
+        }
+        ASSERT_TRUE(all_ran);
     }
 }
 
