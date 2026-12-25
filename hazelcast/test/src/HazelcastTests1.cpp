@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <ctime>
 #include <deque>
@@ -30,6 +31,7 @@
 #include <mutex>
 #include <numeric>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -2019,32 +2021,114 @@ protected:
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
 
+    // Ends a loop that would wait for ever
+    void check_time() const
+    {
+        if (std::chrono::steady_clock::now() > end_) {
+            throw std::runtime_error("the test takes too long");
+        }
+    }
+
+    // Closes the socket of the client, for which the thread of the server may
+    // wait. Declared after the future of that thread, it ends the thread when
+    // the test leaves early.
+    struct closes_client
+    {
+        tls_stream_test& test;
+
+        ~closes_client()
+        {
+            boost::system::error_code ignored;
+            test.client_->lowest_layer().close(ignored);
+        }
+    };
+
+    struct input
+    {
+        std::vector<unsigned char> bytes;
+        boost::system::error_code of_socket;
+        // that it has to wait for more is none
+        boost::system::error_code of_stream;
+
+        bool failed() const { return of_socket || of_stream; }
+    };
+
+    // Reads once from the socket, at most so many bytes, and decrypts all of
+    // it
+    input receive(std::size_t most = INT_MAX)
+    {
+        input in;
+        in.of_socket = boost::asio::error::would_block;
+        std::size_t received = 0;
+        while (in.of_socket == boost::asio::error::would_block) {
+            check_time();
+            wait_a_little();
+            received = client_->lowest_layer().read_some(
+              boost::asio::buffer(client_->input_space(), most), in.of_socket);
+        }
+        if (in.of_socket) {
+            return in;
+        }
+        client_->put_input(received);
+        // smaller than a record, so that a part of one stays for the next turn
+        std::vector<unsigned char> some(10000);
+        while (!in.of_stream) {
+            const auto size =
+              client_->decrypt(some.data(), some.size(), in.of_stream);
+            in.bytes.insert(in.bytes.end(), some.begin(), some.begin() + size);
+        }
+        if (in.of_stream == boost::asio::error::would_block) {
+            in.of_stream.clear();
+        }
+        return in;
+    }
+
     // Reads once from the socket, and decrypts all of it
     std::vector<unsigned char> read_some()
     {
-        boost::system::error_code failure = boost::asio::error::would_block;
-        std::size_t received = 0;
-        while (failure == boost::asio::error::would_block) {
-            wait_a_little();
-            received = client_->lowest_layer().read_some(client_->input_space(),
-                                                         failure);
+        auto in = receive();
+        if (in.failed()) {
+            throw boost::system::system_error(in.of_socket ? in.of_socket
+                                                           : in.of_stream);
         }
-        if (failure) {
-            throw boost::system::system_error(failure);
+        return std::move(in.bytes);
+    }
+
+    // Writes all of it as the writer of a socket does.
+    // @return how often it had to wait
+    std::size_t write_all(std::vector<boost::asio::const_buffer> rest)
+    {
+        std::size_t next = 0;
+        std::size_t waits = 0;
+        while (next < rest.size() || !client_->all_sent()) {
+            check_time();
+            boost::system::error_code ec;
+            auto written = client_->write_some(
+              rest.data() + next, rest.data() + rest.size(), ec);
+            while (next < rest.size() && written >= rest[next].size()) {
+                written -= rest[next++].size();
+            }
+            if (next < rest.size()) {
+                rest[next] += written;
+            }
+            if (ec == boost::asio::error::would_block) {
+                ++waits;
+                wait_a_little();
+            } else if (ec) {
+                throw boost::system::system_error(ec);
+            }
         }
-        client_->put_input(received);
-        std::vector<unsigned char> all;
-        // smaller than a record, so that a part of one stays for the next turn
-        std::vector<unsigned char> some(10000);
-        boost::system::error_code ec;
-        while (!ec) {
-            const auto size = client_->decrypt(some.data(), some.size(), ec);
-            all.insert(all.end(), some.begin(), some.begin() + size);
+        return waits;
+    }
+
+    // Bytes that differ from place to place
+    static std::vector<unsigned char> some_bytes(std::size_t size)
+    {
+        std::vector<unsigned char> bytes(size);
+        for (std::size_t p = 0; p < size; ++p) {
+            bytes[p] = static_cast<unsigned char>(p * 7 + p / 251);
         }
-        if (ec != boost::asio::error::would_block) {
-            throw boost::system::system_error(ec);
-        }
-        return all;
+        return bytes;
     }
 
     static constexpr const char* certificate =
@@ -2057,6 +2141,9 @@ protected:
     server_stream server_;
     boost::asio::io_context::strand strand_;
     std::unique_ptr<internal::socket::tls_stream> client_;
+    const std::chrono::steady_clock::time_point end_{
+        std::chrono::steady_clock::now() + std::chrono::seconds(120)
+    };
 };
 
 constexpr const char* tls_stream_test::certificate;
@@ -2099,23 +2186,7 @@ TEST_P(tls_stream_test, reads_and_writes_at_the_same_time)
             rest.emplace_back(from, size);
             from += size;
         }
-        std::size_t next = 0;
-        while (next < rest.size() || !client_->all_sent()) {
-            boost::system::error_code ec;
-            auto written = client_->write_some(
-              rest.data() + next, rest.data() + rest.size(), ec);
-            while (next < rest.size() && written >= rest[next].size()) {
-                written -= rest[next++].size();
-            }
-            if (next < rest.size()) {
-                rest[next] += written;
-            }
-            if (ec == boost::asio::error::would_block) {
-                wait_a_little();
-            } else if (ec) {
-                throw boost::system::system_error(ec);
-            }
-        }
+        write_all(std::move(rest));
     });
 
     std::vector<unsigned char> received;
@@ -2126,12 +2197,20 @@ TEST_P(tls_stream_test, reads_and_writes_at_the_same_time)
         }
     } catch (const std::exception& e) {
         ADD_FAILURE() << "the reader failed: " << e.what();
+    }
+    if (HasFailure()) {
         // ends the other two
         boost::system::error_code ignored;
         client_->lowest_layer().shutdown(
           boost::asio::ip::tcp::socket::shutdown_both, ignored);
     }
-    ASSERT_NO_THROW(writer.get());
+    EXPECT_NO_THROW(writer.get());
+    if (HasFailure()) {
+        // ends the server, which waits for what the writer did not send
+        boost::system::error_code ignored;
+        client_->lowest_layer().shutdown(
+          boost::asio::ip::tcp::socket::shutdown_both, ignored);
+    }
     ASSERT_NO_THROW(echo.get());
     ASSERT_TRUE(sent == received);
 }
@@ -2155,6 +2234,7 @@ TEST_P(tls_stream_test, takes_part_in_a_new_handshake)
         boost::asio::read(server_, boost::asio::buffer(received));
         return received;
     });
+    closes_client at_the_end{ *this };
     std::vector<unsigned char> received;
     while (received.empty()) {
         received = read_some();
@@ -2216,10 +2296,7 @@ TEST_P(tls_stream_test, writes_all_if_the_context_allows_partial_writes)
     ASSERT_FALSE(connected.first) << connected.first.message();
     ASSERT_FALSE(connected.second) << connected.second.message();
 
-    std::vector<unsigned char> sent(100000);
-    for (std::size_t p = 0; p < sent.size(); ++p) {
-        sent[p] = static_cast<unsigned char>(p * 7 + p / 251);
-    }
+    const auto sent = some_bytes(100000);
     auto at_server = std::async(std::launch::async, [&]() {
         std::vector<unsigned char> received(sent.size());
         boost::system::error_code ec;
@@ -2227,30 +2304,13 @@ TEST_P(tls_stream_test, writes_all_if_the_context_allows_partial_writes)
           boost::asio::read(server_, boost::asio::buffer(received), ec));
         return received;
     });
+    closes_client at_the_end{ *this };
 
     // some small ones that share a record, and large ones
-    std::vector<boost::asio::const_buffer> rest{ { sent.data(), 10 },
-                                                 { sent.data() + 10, 3000 },
-                                                 { sent.data() + 3010, 40000 },
-                                                 { sent.data() + 43010,
-                                                   sent.size() - 43010 } };
-    std::size_t next = 0;
-    while (next < rest.size() || !client_->all_sent()) {
-        boost::system::error_code ec;
-        auto written = client_->write_some(
-          rest.data() + next, rest.data() + rest.size(), ec);
-        while (next < rest.size() && written >= rest[next].size()) {
-            written -= rest[next++].size();
-        }
-        if (next < rest.size()) {
-            rest[next] += written;
-        }
-        if (ec == boost::asio::error::would_block) {
-            wait_a_little();
-        } else {
-            ASSERT_FALSE(ec) << ec.message();
-        }
-    }
+    write_all({ { sent.data(), 10 },
+                { sent.data() + 10, 3000 },
+                { sent.data() + 3010, 40000 },
+                { sent.data() + 43010, sent.size() - 43010 } });
     // ends the read of the server if it did not get all
     boost::system::error_code ignored;
     client_->lowest_layer().shutdown(
