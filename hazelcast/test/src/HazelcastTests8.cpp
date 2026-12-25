@@ -3646,10 +3646,20 @@ struct last_copy
 
     void drop()
     {
-        // What the test thread still holds must not outlive the client
-        released.wait();
+        // What the test thread still holds must not outlive the client. With a
+        // limit: the test thread itself gets here if the client did not leave
+        // the call to one of its threads, and then nobody would open the latch.
+        released.wait_for(boost::chrono::seconds(60));
         waited_for = client->get_lifecycle_service().running_in_this_thread();
-        client.reset();
+        if (waited_for) {
+            client.reset();
+        } else {
+            // The test fails. If this is a thread of the client all the same,
+            // the shutdown would wait for it, so another thread drops the copy.
+            std::thread([](std::unique_ptr<hazelcast_client>) {},
+                        std::move(client))
+              .detach();
+        }
         dropped.count_down();
     }
 
@@ -3660,6 +3670,8 @@ struct last_copy
     boost::latch dropped{ 1 };
     // if the shutdown of the client waits for the thread that called drop()
     std::atomic<bool> waited_for{ false };
+    // if drop() was called by a thread that delivers responses
+    std::atomic<bool> on_response_thread{ false };
 };
 
 static void
@@ -3709,27 +3721,40 @@ TEST_F(IssueTest, last_copy_can_be_dropped_on_a_thread_of_the_client)
               boost::asio::post(connection->get_socket().get_executor(),
                                 [copy]() { copy->drop(); });
           } },
+        // A response handler runs on the thread that delivers the response. A
+        // continuation would not do: it runs on the user executor.
         { "response thread",
           [](copy_ptr copy) {
               spi::ClientContext context(*copy->client);
-              auto connection =
-                context.get_connection_manager().get_active_connections().at(0);
               auto request = protocol::codec::client_ping_encode();
-              spi::impl::ClientInvocation::create(
-                context, request, "", connection)
-                ->invoke_urgent()
-                .then(boost::launch::sync,
-                      [copy](boost::future<protocol::ClientMessage>) {
-                          copy->drop();
-                      });
+              spi::impl::ClientInvocation::invoke(
+                spi::impl::ClientInvocation::create(context, request, ""),
+                spi::impl::make_handled_result<void>(
+                  [copy](protocol::ClientMessage&) {
+                      copy->on_response_thread =
+                        spi::ClientContext(*copy->client)
+                          .get_invocation_service()
+                          .running_in_this_thread();
+                      copy->drop();
+                  },
+                  [](const boost::exception_ptr&) {}));
           } }
     };
 
     for (auto& thread : threads) {
         SCOPED_TRACE(thread.first);
-        auto copy = std::make_shared<last_copy>(client_config());
+        const bool is_for_response_thread = thread.first == "response thread";
+        client_config config;
+        if (is_for_response_thread) {
+            // Otherwise the thread that reads the connection delivers the
+            // response of a client that nothing else uses
+            config.set_property(client_properties::RESPONSE_THREAD_DYNAMIC,
+                                "false");
+        }
+        auto copy = std::make_shared<last_copy>(std::move(config));
         thread.second(copy);
         ASSERT_NO_FATAL_FAILURE(assert_client_goes_away(copy));
+        ASSERT_EQ(is_for_response_thread, copy->on_response_thread);
     }
 }
 
