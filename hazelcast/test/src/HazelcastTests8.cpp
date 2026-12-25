@@ -5001,6 +5001,87 @@ TEST(ClientMessageTest, a_response_entry_has_the_fields_of_the_header)
     ASSERT_EQ(msg, entry.message);
 }
 
+namespace {
+/// Whether the bytes of the first buffer are a part of the message object
+bool
+has_its_bytes_inside(const protocol::ClientMessage& msg)
+{
+    const auto bytes =
+      reinterpret_cast<std::uintptr_t>(msg.get_buffer()[0].data());
+    const auto object = reinterpret_cast<std::uintptr_t>(&msg);
+    return bytes >= object && bytes < object + sizeof(msg);
+}
+} // namespace
+
+// A request with a key and no value needs no block beside its invocation
+TEST(ClientMessageTest, a_short_message_is_kept_in_the_message_itself)
+{
+    protocol::ClientMessage msg;
+    std::memset(msg.wr_ptr(100), 1, 100);
+    std::memset(msg.wr_ptr(20), 2, 20);
+
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_EQ(120U, msg.get_buffer()[0].size());
+    ASSERT_TRUE(has_its_bytes_inside(msg));
+
+    // A copy and a message it is moved to have the bytes at their own place
+    protocol::ClientMessage copy(msg);
+    protocol::ClientMessage moved(std::move(msg));
+    for (const auto* each : { &copy, &moved }) {
+        ASSERT_TRUE(has_its_bytes_inside(*each));
+        ASSERT_EQ(1U, each->get_buffer().size());
+        ASSERT_EQ(120U, each->get_buffer()[0].size());
+        ASSERT_EQ(1, each->get_buffer()[0][0]);
+        ASSERT_EQ(1, each->get_buffer()[0][99]);
+        ASSERT_EQ(2, each->get_buffer()[0][100]);
+        ASSERT_EQ(2, each->get_buffer()[0][119]);
+    }
+}
+
+TEST(ClientMessageTest, a_message_that_outgrows_itself_stays_in_one_buffer)
+{
+    protocol::ClientMessage msg;
+    std::memset(msg.wr_ptr(100), 1, 100);
+    ASSERT_TRUE(has_its_bytes_inside(msg));
+
+    std::memset(msg.wr_ptr(500), 2, 500);
+
+    ASSERT_FALSE(has_its_bytes_inside(msg));
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_EQ(600U, msg.get_buffer()[0].size());
+    ASSERT_EQ(1, msg.get_buffer()[0][0]);
+    ASSERT_EQ(1, msg.get_buffer()[0][99]);
+    ASSERT_EQ(2, msg.get_buffer()[0][100]);
+    ASSERT_EQ(2, msg.get_buffer()[0][599]);
+
+    // The block has room for what a request usually has
+    const auto* block = msg.get_buffer()[0].data();
+    std::memset(msg.wr_ptr(400), 3, 400);
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_EQ(block, msg.get_buffer()[0].data());
+    ASSERT_EQ(2, msg.get_buffer()[0][599]);
+    ASSERT_EQ(3, msg.get_buffer()[0][999]);
+}
+
+// The value goes to the buffer which the thread keeps for long values
+TEST(ClientMessageTest, a_long_value_after_a_short_message_has_its_own_buffer)
+{
+    protocol::ClientMessage msg;
+    std::memset(msg.wr_ptr(100), 1, 100);
+
+    std::memset(msg.wr_ptr(3000), 2, 3000);
+
+    ASSERT_EQ(2U, msg.get_buffer().size());
+    ASSERT_EQ(100U, msg.get_buffer()[0].size());
+    ASSERT_LE(msg.get_buffer()[0].capacity(),
+              protocol::ClientMessage::INLINE_DATA_SIZE);
+    ASSERT_EQ(1, msg.get_buffer()[0][0]);
+    ASSERT_EQ(1, msg.get_buffer()[0][99]);
+    ASSERT_EQ(3000U, msg.get_buffer()[1].size());
+    ASSERT_EQ(2, msg.get_buffer()[1][0]);
+    ASSERT_EQ(2, msg.get_buffer()[1][2999]);
+}
+
 TEST(ClientMessageTest, a_cleared_message_has_room_for_one_as_long)
 {
     protocol::ClientMessage msg;

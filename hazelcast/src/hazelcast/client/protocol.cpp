@@ -40,6 +40,7 @@ const std::string ClientTypes::CPP = "CPP";
 
 constexpr size_t ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
 constexpr size_t ClientMessage::LARGEST_REUSED_LENGTH;
+constexpr size_t ClientMessage::INLINE_DATA_SIZE;
 constexpr size_t ClientMessage::REQUEST_HEADER_LEN;
 
 const ClientMessage::frame_header_type ClientMessage::NULL_FRAME{
@@ -105,19 +106,30 @@ ClientMessage::leave_last_buffer_to_thread()
     auto& last = data_buffer_.back();
     if (last.capacity() > spare.buffer.capacity() &&
         last.capacity() <= LARGEST_SPARE_BUFFER) {
+        // Not swap(): of two empty buffers, that one leaves the block where
+        // it is when the other one has its bytes inside
         last.clear();
-        last.swap(spare.buffer);
+        spare.buffer = std::move(last);
     }
 }
 
 void
 ClientMessage::add_buffer(size_t bytes_to_reserve)
 {
+    if (data_buffer_.size() == 1 &&
+        data_buffer_[0].capacity() <= INLINE_DATA_SIZE &&
+        data_buffer_[0].size() + bytes_to_reserve <= EXPECTED_DATA_BLOCK_SIZE) {
+        data_buffer_[0].reserve(EXPECTED_DATA_BLOCK_SIZE);
+        return;
+    }
     data_buffer_.emplace_back();
+    if (bytes_to_reserve <= data_buffer_.back().capacity()) {
+        return;
+    }
     if (bytes_to_reserve > EXPECTED_DATA_BLOCK_SIZE &&
         !spare_buffer_destroyed &&
         spare.buffer.capacity() >= bytes_to_reserve) {
-        data_buffer_.back().swap(spare.buffer);
+        data_buffer_.back() = std::move(spare.buffer);
     } else {
         data_buffer_.back().reserve(
           (std::max)(EXPECTED_DATA_BLOCK_SIZE, bytes_to_reserve));

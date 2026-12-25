@@ -4658,6 +4658,31 @@ TEST_F(client_invocation_test, keeps_a_request_given_by_reference_inside)
     client.shutdown().get();
 }
 
+// The thread which runs a continuation frees what the calling thread
+// allocated, so a call without a value takes one block for both
+TEST_F(client_invocation_test, keeps_the_bytes_of_a_short_request_inside)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+
+    auto request = protocol::codec::client_ping_encode();
+    const auto length = request.get_buffer()[0].size();
+    ASSERT_LE(length, protocol::ClientMessage::INLINE_DATA_SIZE);
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "ping");
+    auto message = invocation->get_client_message();
+
+    ASSERT_EQ(1U, message->get_buffer().size());
+    ASSERT_EQ(length, message->get_buffer()[0].size());
+    const auto first_byte = reinterpret_cast<std::uintptr_t>(invocation.get());
+    const auto bytes_at =
+      reinterpret_cast<std::uintptr_t>(message->get_buffer()[0].data());
+    ASSERT_GE(bytes_at, first_byte);
+    ASSERT_LT(bytes_at, first_byte + sizeof(spi::impl::ClientInvocation));
+
+    client.shutdown().get();
+}
+
 // A retry can come while the request of the attempt before is still in the
 // queue of a connection
 TEST_F(client_invocation_test, a_call_lends_its_queue_entry_once_at_a_time)
