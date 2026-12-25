@@ -2277,6 +2277,7 @@ tls_stream::tls_stream(boost::asio::io_context& io,
   , ssl_(SSL_new(context.native_handle()))
   , input_(INPUT_SIZE)
   , record_(RECORD_SIZE)
+  , reader_wait_(io)
 {
     BIO* bio = ssl_ ? transport::create(*this) : nullptr;
     if (!bio) {

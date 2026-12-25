@@ -17,6 +17,7 @@
 
 #ifdef HZ_BUILD_WITH_SSL
 
+#include <chrono>
 #include <cstddef>
 #include <mutex>
 #include <utility>
@@ -128,6 +129,21 @@ public:
     /// Called by the writer.
     bool all_sent() const { return sent_ == output_.size(); }
 
+    /**
+     * Called by the writer when write_some would block although all is sent.
+     * Then OpenSSL has to read before it writes more: the peer started a new
+     * handshake (TLS 1.2). The socket takes bytes meanwhile, so waiting for it
+     * would not wait at all. The reader feeds OpenSSL and has no word for the
+     * writer, which therefore tries again after a short time.
+     * @param try_again called when that time is over
+     */
+    template<typename F>
+    void async_wait_for_reader(F try_again)
+    {
+        reader_wait_.expires_after(std::chrono::milliseconds(1));
+        reader_wait_.async_wait(std::move(try_again));
+    }
+
 private:
     template<typename F>
     void read_for_handshake(boost::asio::io_context::strand& strand, F done)
@@ -185,6 +201,7 @@ private:
     std::vector<unsigned char> record_;
     std::vector<unsigned char> output_;
     std::size_t sent_{ 0 };
+    boost::asio::steady_timer reader_wait_;
 };
 } // namespace socket
 } // namespace internal

@@ -18,6 +18,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -1808,6 +1809,15 @@ TEST_F(ssl_socket_connect_test,
     ASSERT_TRUE(failure);
 }
 
+namespace {
+// Processor time that the threads of the process took, in seconds
+double
+processor_time()
+{
+    return static_cast<double>(std::clock()) / CLOCKS_PER_SEC;
+}
+} // namespace
+
 // A client that talks TLS 1.2 to a relay, which talks to a member without it.
 class tls_relay_test : public ClientTest
 {
@@ -1894,6 +1904,50 @@ TEST_F(tls_relay_test, answers_a_new_handshake_while_it_writes_nothing)
     ASSERT_TRUE(between.wait_for_new_handshake());
 
     ASSERT_EQ(1, (map->get<int, int>(1).get().value_or(0)));
+    client.shutdown().get();
+}
+
+TEST_F(tls_relay_test, a_write_waits_for_a_new_handshake_without_work)
+{
+    tls_relay between(instance_.get_member().port, relay_context_);
+    auto client = new_client(config_for(between)).get();
+    auto map = client.get_map("handshake").get();
+    map->set(1, 1).get();
+
+    // The relay asks for a handshake, and does not read what the client says
+    ASSERT_TRUE(between.pause());
+    ASSERT_TRUE(between.renegotiate());
+    ASSERT_TRUE(between.wait_for_unread_bytes());
+
+    // What a thread takes that does not wait
+    auto before = processor_time();
+    const auto until =
+      std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < until) {
+    }
+    const auto busy = processor_time() - before;
+
+    // OpenSSL writes nothing before the handshake is done, and the socket
+    // takes bytes all the time
+    before = processor_time();
+    auto set = map->set(2, 2);
+    ASSERT_NE(boost::future_status::ready,
+              set.wait_for(boost::chrono::seconds(1)));
+    const auto waiting = processor_time() - before;
+
+    ASSERT_TRUE(between.resume());
+    ASSERT_EQ(boost::future_status::ready,
+              set.wait_for(boost::chrono::seconds(30)));
+    ASSERT_NO_THROW(set.get());
+    ASSERT_TRUE(between.wait_for_new_handshake());
+    ASSERT_EQ(2, (map->get<int, int>(2).get().value_or(0)));
+#if !defined(WIN32) && !defined(_WIN32) && !defined(WIN64) && !defined(_WIN64)
+    // There std::clock is not the time of the processor
+    ASSERT_LT(waiting, busy / 2);
+#else
+    (void)busy;
+    (void)waiting;
+#endif
     client.shutdown().get();
 }
 
