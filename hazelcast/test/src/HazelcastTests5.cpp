@@ -5874,6 +5874,39 @@ TEST_P(near_cache_store_test, finds_what_get_finds)
     ASSERT_EQ(2, stats->get_misses());
 }
 
+TEST_F(offline_serialization, near_cache_counts_the_hits_of_a_record_for_lfu)
+{
+    using data = serialization::pimpl::data;
+    auto shared = [&](int value) {
+        return std::make_shared<data>(service_.to_data(value));
+    };
+    for (auto policy : { config::LRU, config::LFU }) {
+        config::near_cache_config near_cache("near-cache", config::BINARY);
+        near_cache.set_eviction_config(
+          config::eviction_config().set_size(2).set_eviction_policy(policy));
+        internal::nearcache::impl::store::
+          NearCacheDataRecordStore<data, data, data>
+            store("near-cache", near_cache, service_);
+        store.initialize();
+        store.put(shared(1), shared(10));
+        store.put(shared(2), shared(20));
+        for (int key : { 1, 1, 1, 2 }) {
+            store.get(shared(key));
+        }
+
+        auto hits = store.get_record(shared(1))->get_access_hit();
+        ASSERT_EQ(policy == config::LFU ? 3 : 0, hits);
+        // An application sees the same with each policy
+        ASSERT_EQ(4, store.get_near_cache_stats()->get_hits());
+
+        if (policy == config::LFU) {
+            store.do_eviction();
+            ASSERT_TRUE(store.get(shared(1)));
+            ASSERT_FALSE(store.get(shared(2)));
+        }
+    }
+}
+
 TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
 {
     const int keys = 400;

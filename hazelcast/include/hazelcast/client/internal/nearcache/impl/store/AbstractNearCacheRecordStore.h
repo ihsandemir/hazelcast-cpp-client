@@ -422,7 +422,11 @@ protected:
     void on_record_access(const std::shared_ptr<R>& record, int64_t now)
     {
         record->set_access_time(now);
-        record->increment_access_hit();
+        // Only this policy reads the count. All threads that read a popular
+        // key would write to its record.
+        if (eviction_policy_ == client::config::LFU) {
+            record->increment_access_hit();
+        }
     }
 
     void on_put(const std::shared_ptr<KS>& /* key */,
