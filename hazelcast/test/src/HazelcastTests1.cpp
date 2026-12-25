@@ -57,6 +57,7 @@
 #include <hazelcast/client/membership_listener.h>
 #include <hazelcast/client/impl/auto_batcher.h>
 #include <hazelcast/client/impl/id_batch.h>
+#include <hazelcast/client/impl/vector_clock.h>
 #include <hazelcast/client/multi_map.h>
 #include <hazelcast/client/proxy/PNCounterImpl.h>
 #include <hazelcast/client/reliable_topic.h>
@@ -2760,6 +2761,39 @@ TEST_F(PnCounterFunctionalityTest, testParallelism)
     int64_t finalExpectedValue = 3 * (int64_t)loopsPerThread * parallelism;
     ASSERT_EQ_EVENTUALLY(finalExpectedValue, counter1->get().get());
     ASSERT_EQ_EVENTUALLY(finalExpectedValue, counter2->get().get());
+}
+
+// What a PN counter compares the clock of a response with: it keeps the later
+// one, and sends it with the next call.
+TEST(vector_clock_test, is_after_a_clock_that_it_has_seen_and_passed)
+{
+    using clock = impl::vector_clock;
+    using stamps = clock::timestamp_vector;
+    const auto a = boost::uuids::random_generator()();
+    const auto b = boost::uuids::random_generator()();
+
+    ASSERT_FALSE(clock().is_after(clock()));
+    ASSERT_TRUE(clock(stamps{ { a, 1 } }).is_after(clock()));
+    ASSERT_FALSE(clock().is_after(clock(stamps{ { a, 1 } })));
+    // The same clock
+    ASSERT_FALSE(clock(stamps{ { a, 1 } }).is_after(clock(stamps{ { a, 1 } })));
+    ASSERT_TRUE(clock(stamps{ { a, 2 } }).is_after(clock(stamps{ { a, 1 } })));
+    ASSERT_FALSE(clock(stamps{ { a, 1 } }).is_after(clock(stamps{ { a, 2 } })));
+    // One more replica
+    ASSERT_TRUE(
+      clock(stamps{ { a, 1 }, { b, 1 } }).is_after(clock(stamps{ { a, 1 } })));
+    ASSERT_FALSE(
+      clock(stamps{ { a, 1 } }).is_after(clock(stamps{ { a, 1 }, { b, 1 } })));
+    // In whatever order the replicas are listed
+    ASSERT_TRUE(clock(stamps{ { b, 1 }, { a, 2 } })
+                  .is_after(clock(stamps{ { a, 1 }, { b, 1 } })));
+    // Ahead for one replica, but it has not seen the other one
+    ASSERT_FALSE(
+      clock(stamps{ { a, 2 } }).is_after(clock(stamps{ { a, 1 }, { b, 1 } })));
+    // Neither is after the other: each has seen what the other has not
+    ASSERT_FALSE(clock(stamps{ { a, 2 }, { b, 1 } })
+                   .is_after(clock(stamps{ { a, 1 }, { b, 2 } })));
+    ASSERT_FALSE(clock(stamps{ { a, 1 } }).is_after(clock(stamps{ { b, 1 } })));
 }
 
 class ClientPNCounterNoDataMemberTest : public ClientTest
