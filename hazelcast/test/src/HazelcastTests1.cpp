@@ -4604,8 +4604,9 @@ TEST(HzThreadPoolTest, dropped_frequent_work_can_use_the_pool)
     }
 }
 
-// With one ID per batch some callers lose the race for it and must retry. The
-// race is not forced, but 100 rounds make it near certain.
+// With one ID per batch some callers find the only ID of a batch taken. They
+// must get one from a later batch. The race is not forced, but 100 rounds make
+// it near certain.
 TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
 {
     constexpr int ROUNDS = 100;
