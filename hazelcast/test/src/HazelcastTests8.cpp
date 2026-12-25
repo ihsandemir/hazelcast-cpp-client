@@ -4406,13 +4406,19 @@ struct BufferedMessageHandler
 class ClientMessageBuilderTest : public ::testing::Test
 {
 protected:
-    /// Reads a whole message with this correlation id through the builder
-    std::shared_ptr<protocol::ClientMessage> read(int64_t correlation_id)
+    /// Longer than a message whose buffer is kept for the next one
+    static constexpr size_t LONG_MESSAGE = 16 * 1024;
+
+    /// Reads a whole message with this correlation id through the builder,
+    /// with this many bytes after its header
+    std::shared_ptr<protocol::ClientMessage> read(int64_t correlation_id,
+                                                  size_t more_bytes = 0)
     {
         protocol::ClientMessage message(
-          protocol::ClientMessage::REQUEST_HEADER_LEN, true);
+          protocol::ClientMessage::REQUEST_HEADER_LEN + more_bytes, true);
         message.set_correlation_id(correlation_id);
         auto bytes = message.get_buffer()[0];
+        bytes.resize(bytes.size() + more_bytes);
         util::ByteBuffer buffer(reinterpret_cast<char*>(bytes.data()),
                                 bytes.size());
         handler_.msg.reset();
@@ -4450,6 +4456,60 @@ TEST_F(ClientMessageBuilderTest, a_held_message_is_not_read_into)
     ASSERT_NE(first.get(), second.get());
     ASSERT_EQ(1, first->get_correlation_id());
     ASSERT_EQ(2, second->get_correlation_id());
+}
+
+// A message keeps its bytes until another one is read into it. A long one is
+// not read into again, so it must go when its last holder lets go of it.
+TEST_F(ClientMessageBuilderTest, released_long_messages_are_freed_at_a_read)
+{
+    ASSERT_GT(LONG_MESSAGE + 0,
+              protocol::ClientMessage::LARGEST_REUSED_LENGTH + 0);
+    std::vector<std::shared_ptr<protocol::ClientMessage>> held;
+    std::vector<std::weak_ptr<protocol::ClientMessage>> released;
+    for (int i = 0; i < 100; ++i) {
+        held.push_back(read(i, LONG_MESSAGE));
+        released.emplace_back(held.back());
+    }
+    held.clear();
+
+    read(100);
+
+    for (const auto& message : released) {
+        ASSERT_TRUE(message.expired());
+    }
+}
+
+TEST_F(ClientMessageBuilderTest, a_held_long_message_stays_and_keeps_no_other)
+{
+    auto held = read(1, LONG_MESSAGE);
+    auto other = read(2, LONG_MESSAGE);
+    std::weak_ptr<protocol::ClientMessage> released = other;
+    other.reset();
+
+    read(3);
+
+    ASSERT_TRUE(released.expired());
+    ASSERT_EQ(1, held->get_correlation_id());
+    ASSERT_EQ(protocol::ClientMessage::REQUEST_HEADER_LEN + LONG_MESSAGE,
+              held->size());
+}
+
+// Each read looks at a few held messages only, and at other ones each time
+TEST_F(ClientMessageBuilderTest, many_held_long_messages_delay_a_free_briefly)
+{
+    std::vector<std::shared_ptr<protocol::ClientMessage>> held;
+    for (int i = 0; i < 6; ++i) {
+        held.push_back(read(i, LONG_MESSAGE));
+    }
+    std::weak_ptr<protocol::ClientMessage> released = read(6, LONG_MESSAGE);
+
+    read(7);
+    read(8);
+
+    ASSERT_TRUE(released.expired());
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_EQ(i, held[i]->get_correlation_id());
+    }
 }
 
 TEST(ClientMessageTest, testOperationNameGetSet)
