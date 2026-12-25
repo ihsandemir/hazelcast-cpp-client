@@ -18,6 +18,7 @@
 #include <chrono>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <boost/thread/latch.hpp>
@@ -76,6 +77,56 @@ TEST(serial_queue_test,
     ASSERT_EQ(static_cast<size_t>(WORK_COUNT), order.size());
     for (int i = 0; i < WORK_COUNT; ++i) {
         ASSERT_EQ(i, order[i]);
+    }
+}
+
+TEST(serial_queue_test,
+     work_from_several_threads_all_runs_and_keeps_each_thread_s_order)
+{
+    constexpr int THREAD_COUNT = 4;
+    constexpr int WORK_COUNT = 2500;
+    // Of each closure that ran: its thread, and its number among the ones of
+    // that thread
+    std::vector<std::pair<int, int>> order;
+    order.reserve(THREAD_COUNT * WORK_COUNT);
+    std::atomic<int> inside{ 0 };
+    std::atomic<bool> overlapped{ false };
+    boost::latch go(1);
+    boost::latch done(1);
+    util::hz_thread_pool pool(4);
+    util::serial_queue queue(pool);
+
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < THREAD_COUNT; ++thread) {
+        threads.emplace_back([&, thread]() {
+            go.wait();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                queue.submit([&, thread, i]() {
+                    if (inside.fetch_add(1) != 0) {
+                        overlapped = true;
+                    }
+                    // Without a lock: the queue alone keeps the threads apart
+                    order.emplace_back(thread, i);
+                    inside.fetch_sub(1);
+                });
+            }
+        });
+    }
+    go.count_down();
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    queue.submit([&done]() { done.count_down(); });
+    bool finished = opens_eventually(done);
+    pool.close();
+
+    ASSERT_TRUE(finished);
+    ASSERT_FALSE(overlapped);
+    ASSERT_EQ(static_cast<size_t>(THREAD_COUNT * WORK_COUNT), order.size());
+    std::vector<int> next(THREAD_COUNT, 0);
+    for (const auto& ran : order) {
+        ASSERT_EQ(next[ran.first], ran.second) << "thread " << ran.first;
+        ++next[ran.first];
     }
 }
 
@@ -154,11 +205,51 @@ TEST(serial_queue_test, close_of_the_pool_runs_what_the_queue_was_handed_before)
     std::thread closer([&pool]() { pool.close(); });
     // So that the queue finds the pool closed when it hands itself over again
     WAIT_TRUE_EVENTUALLY(pool.closed());
+    bool was_closed = pool.closed();
     go.count_down();
     closer.join();
 
+    ASSERT_TRUE(was_closed);
     ASSERT_EQ(static_cast<size_t>(WORK_COUNT), order.size());
     for (int i = 0; i < WORK_COUNT; ++i) {
+        ASSERT_EQ(i, order[i]);
+    }
+}
+
+TEST(serial_queue_test, work_handed_over_during_the_drain_of_a_closed_pool_runs)
+{
+    constexpr int WORK_COUNT = 1001;
+    boost::latch go(1);
+    std::vector<int> order;
+    order.reserve(WORK_COUNT + 1);
+    util::hz_thread_pool pool(1);
+    util::serial_queue queue(pool);
+
+    queue.submit([&]() {
+        go.wait();
+        order.push_back(0);
+    });
+    for (int i = 1; i < WORK_COUNT; ++i) {
+        queue.submit([&, i]() {
+            order.push_back(i);
+            if (i == 500) {
+                // The pool is closed by now, and its thread still runs the
+                // queue
+                queue.submit([&]() { order.push_back(WORK_COUNT); });
+            }
+        });
+    }
+    std::thread closer([&pool]() { pool.close(); });
+    // So that the closure hands the late one over to a closed pool
+    WAIT_TRUE_EVENTUALLY(pool.closed());
+    bool was_closed = pool.closed();
+    go.count_down();
+    closer.join();
+
+    ASSERT_TRUE(was_closed);
+    // The late one ran too, after all the others
+    ASSERT_EQ(static_cast<size_t>(WORK_COUNT + 1), order.size());
+    for (int i = 0; i <= WORK_COUNT; ++i) {
         ASSERT_EQ(i, order[i]);
     }
 }

@@ -534,7 +534,7 @@ ClientConnectionManagerImpl::submit_connect_to_cluster_task()
         return;
     }
 
-    boost::asio::post(executor_->get_executor(), [=]() {
+    boost::executors::work task([=]() {
         try {
             do_connect_to_cluster();
 
@@ -558,6 +558,7 @@ ClientConnectionManagerImpl::submit_connect_to_cluster_task()
                          e.what()));
         }
     });
+    executor_->try_submit(task);
 }
 
 void
@@ -590,8 +591,8 @@ ClientConnectionManagerImpl::connect_to_all_members()
             // submit a task for this address only if there is no other pending
             // connection attempt for it
             member member_to_connect = m;
-            boost::asio::post(
-              executor_->get_executor(), [member_to_connect, this]() {
+            boost::executors::work task(
+              [member_to_connect, this]() {
                   try {
                       if (!client_.get_lifecycle_service().is_running()) {
                           return;
@@ -610,6 +611,7 @@ ClientConnectionManagerImpl::connect_to_all_members()
                                .str());
                   }
               });
+            executor_->try_submit(task);
         }
     }
 }
@@ -862,10 +864,10 @@ ClientConnectionManagerImpl::initialize_client_on_cluster(
 
                 auto self = shared_from_this();
 
-                boost::asio::post(
-                  executor_->get_executor(), [self, target_cluster_id]() {
-                      self->initialize_client_on_cluster(target_cluster_id);
-                  });
+                boost::executors::work task([self, target_cluster_id]() {
+                    self->initialize_client_on_cluster(target_cluster_id);
+                });
+                executor_->try_submit(task);
             }
         }
     }
@@ -940,10 +942,10 @@ ClientConnectionManagerImpl::on_authenticated(
                 // regardless the cluster id is changed or not.
                 client_state_ = client_state::CONNECTED_TO_CLUSTER;
                 auto self = shared_from_this();
-                boost::asio::post(
-                  executor_->get_executor(), [self, new_cluster_id]() {
-                      self->initialize_client_on_cluster(new_cluster_id);
-                  });
+                boost::executors::work task([self, new_cluster_id]() {
+                    self->initialize_client_on_cluster(new_cluster_id);
+                });
+                executor_->try_submit(task);
             } else {
                 established_initial_cluster_connection = true;
                 client_state_ = client_state::INITIALIZED_ON_CLUSTER;

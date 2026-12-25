@@ -4283,31 +4283,6 @@ TEST(HzThreadPoolTest, try_submit_runs_the_work_on_a_thread_of_the_pool)
     ASSERT_TRUE(ran_in_pool);
 }
 
-TEST(HzThreadPoolTest, submit_after_waits_for_the_delay)
-{
-    util::hz_thread_pool pool(1);
-    boost::latch done(1);
-    auto start = std::chrono::steady_clock::now();
-
-    pool.submit_after(std::chrono::milliseconds(50),
-                      [&done]() { done.count_down(); });
-
-    ASSERT_OPEN_EVENTUALLY(done);
-    ASSERT_GE(std::chrono::steady_clock::now() - start,
-              std::chrono::milliseconds(50));
-}
-
-TEST(HzThreadPoolTest, close_waits_for_delayed_work)
-{
-    util::hz_thread_pool pool(1);
-    std::atomic<bool> ran{ false };
-    pool.submit_after(std::chrono::milliseconds(200), [&ran]() { ran = true; });
-
-    pool.close();
-
-    ASSERT_TRUE(ran);
-}
-
 // The race is not forced: many rounds make it likely, not certain.
 TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
 {
@@ -4321,8 +4296,6 @@ TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
             started.count_down();
             for (int i = 0; i < WORK_COUNT; ++i) {
                 pool.submit([&ran]() { ++ran; });
-                pool.submit_after(std::chrono::milliseconds(0),
-                                  [&ran]() { ++ran; });
             }
         });
 
@@ -4330,7 +4303,7 @@ TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
         pool.close();
         submitter.join();
 
-        ASSERT_EQ(2 * WORK_COUNT, ran.load()) << "round " << round;
+        ASSERT_EQ(WORK_COUNT, ran.load()) << "round " << round;
     }
 }
 
@@ -4359,17 +4332,6 @@ TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_closes)
     }
 
     ASSERT_TRUE(finished);
-}
-
-TEST(HzThreadPoolTest, destroying_the_pool_does_not_wait_for_delayed_work)
-{
-    std::atomic<bool> ran{ false };
-    {
-        util::hz_thread_pool pool(1);
-        pool.submit_after(std::chrono::seconds(30), [&ran]() { ran = true; });
-    }
-
-    ASSERT_FALSE(ran);
 }
 
 // The race is not forced: many rounds make it likely, not certain. It fails on
@@ -4402,7 +4364,8 @@ TEST(HzThreadPoolTest, running_work_can_use_the_executor_during_destruction)
         }
         // lets the destructor go on, so it must wait for this work
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        boost::asio::post(pool.get_executor(), []() {});
+        boost::executors::work work([]() {});
+        pool.try_submit(work);
     });
     started.wait();
 }
@@ -4498,29 +4461,6 @@ TEST(HzThreadPoolTest,
 
     ASSERT_EQ(1000U, order.size());
     ASSERT_TRUE(std::is_sorted(order.begin(), order.end()));
-}
-
-TEST(HzThreadPoolTest, delayed_work_runs_beside_a_stream_of_frequent_work)
-{
-    std::atomic<bool> ran{ false };
-    std::atomic<bool> ran_beside{ false };
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    boost::latch done(1);
-    util::hz_thread_pool pool(1);
-    // Each run submits the next one, so there is always some
-    std::function<void()> next = [&]() {
-        if (ran || std::chrono::steady_clock::now() > deadline) {
-            ran_beside = ran.load();
-            done.count_down();
-            return;
-        }
-        pool.submit_frequent([&next]() { next(); });
-    };
-    pool.submit_after(std::chrono::milliseconds(1), [&ran]() { ran = true; });
-    pool.submit_frequent([&next]() { next(); });
-
-    ASSERT_OPEN_EVENTUALLY(done);
-    ASSERT_TRUE(ran_beside);
 }
 
 TEST(HzThreadPoolTest, tells_that_all_threads_are_busy_while_work_waits)
