@@ -74,6 +74,7 @@
 #include "hazelcast/util/Preconditions.h"
 #include "hazelcast/util/Clearable.h"
 #include "hazelcast/util/hz_thread_pool.h"
+#include "hazelcast/util/timer_thread.h"
 #include "hazelcast/util/Destroyable.h"
 #include "hazelcast/util/Closeable.h"
 #include "hazelcast/util/SyncHttpClient.h"
@@ -2141,6 +2142,61 @@ bool
 hz_thread_pool::running_in_this_thread() const
 {
     return pool_->get_executor().running_in_this_thread();
+}
+
+timer_thread::timer_thread()
+  : guard_(boost::asio::make_work_guard(context_))
+  , thread_([this]() { context_.run(); })
+{
+}
+
+timer_thread::~timer_thread()
+{
+    close();
+}
+
+void
+timer_thread::close()
+{
+    {
+        std::lock_guard<std::shared_timed_mutex> guard(close_mutex_);
+        closed_ = true;
+    }
+    std::lock_guard<std::mutex> guard(join_mutex_);
+    // run() returns when the last timer has handed its work over
+    guard_.reset();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void
+timer_thread::submit_after(hz_thread_pool& pool,
+                           const std::chrono::milliseconds& delay,
+                           boost::executors::work&& closure)
+{
+    {
+        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+        if (!closed_) {
+            auto timer =
+              std::make_shared<boost::asio::steady_timer>(context_, delay);
+            // the handler owns the timer: destroying a timer cancels it
+            timer->async_wait(
+              [timer, &pool, closure](boost::system::error_code ec) mutable {
+                  if (!ec) {
+                      pool.submit(std::move(closure));
+                  }
+              });
+            return;
+        }
+    }
+    closure();
+}
+
+boost::asio::io_context&
+timer_thread::context()
+{
+    return context_;
 }
 } // namespace util
 } // namespace hazelcast
