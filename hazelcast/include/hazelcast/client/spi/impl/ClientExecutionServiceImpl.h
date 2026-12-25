@@ -44,6 +44,14 @@ public:
 
     ~ClientExecutionServiceImpl();
 
+    /**
+     * The number of threads of the user executor
+     * @param configured the number the application set, or none if it is not
+     * positive
+     * @param core_count the cores that the process may use, 0 if not known
+     */
+    static int32_t find_user_pool_size(int32_t configured, int core_count);
+
     void start();
 
     void shutdown();

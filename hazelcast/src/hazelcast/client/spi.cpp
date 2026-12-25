@@ -2036,13 +2036,20 @@ ClientExecutionServiceImpl::~ClientExecutionServiceImpl()
     shutdown_thread_pool(user_executor_.get());
 }
 
-namespace {
-/// The user executor gets at least this many threads if the application sets no
-/// number. In a container with one core 2 is what two threads for each core
-/// give; a higher number makes it less likely that continuations which wait
-/// for each other block all of them.
-constexpr int32_t MIN_DEFAULT_USER_THREADS = 2;
-} // namespace
+int32_t
+ClientExecutionServiceImpl::find_user_pool_size(int32_t configured,
+                                                int core_count)
+{
+    if (configured > 0) {
+        return configured;
+    }
+    // Two for each core that this process may use, as many as asio takes for
+    // the cores of the host. With fewer than four cores that is too few:
+    // continuations that wait for each other block all threads the sooner the
+    // fewer there are, and a thread that waits costs no processor time.
+    constexpr int32_t min_default_user_threads = 8;
+    return (std::max)(2 * core_count, min_default_user_threads);
+}
 
 void
 ClientExecutionServiceImpl::start()
@@ -2057,12 +2064,8 @@ ClientExecutionServiceImpl::start()
     internal_executor_.reset(
       new hazelcast::util::hz_thread_pool(internalPoolSize));
 
-    // Two for each core that this process may use, as many as asio takes for
-    // the cores of the host. The count is 0 if it is not known.
     const auto user_pool_size =
-      user_pool_size_ > 0 ? user_pool_size_
-                          : std::max(2 * util::get_available_core_count(),
-                                     MIN_DEFAULT_USER_THREADS);
+      find_user_pool_size(user_pool_size_, util::get_available_core_count());
     user_executor_.reset(new hazelcast::util::hz_thread_pool(user_pool_size));
 
     int schemaReplicationPoolSize = client_properties_.get_integer(
