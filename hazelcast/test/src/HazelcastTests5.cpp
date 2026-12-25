@@ -8348,6 +8348,25 @@ TEST_F(near_cache_clear_test, clears_when_no_outcome_comes)
     ASSERT_THROW(future_.get(), boost::broken_promise);
 }
 
+TEST_F(near_cache_write_test, many_keys_are_costly_to_remove)
+{
+    write keys(near_cache_, key_);
+    ASSERT_FALSE(keys.before(next_)->is_costly_to_set());
+
+    // As a put_all: the write of all partitions takes the keys of the others
+    write others(near_cache_);
+    for (int i = 2; i < 20; ++i) {
+        others.add(make_data(static_cast<byte>(i)));
+        cache(static_cast<byte>(i));
+    }
+    cache(1);
+    keys.add(others);
+    ASSERT_TRUE(keys.before(next_)->is_costly_to_set());
+
+    keys.invalidate();
+    ASSERT_TRUE(plain_->entries_.empty());
+}
+
 TEST_F(near_cache_write_test, does_nothing_without_a_near_cache)
 {
     write keys(nullptr, key_);

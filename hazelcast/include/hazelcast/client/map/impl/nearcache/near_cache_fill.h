@@ -218,7 +218,7 @@ private:
 
 /**
  * Passes the outcome of an invocation on. The entries of the response go into
- * the near cache first, on the thread which received it.
+ * the near cache first, on the thread which delivers it.
  */
 class near_cache_fill_result final : public spi::impl::invocation_result
 {
