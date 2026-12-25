@@ -670,10 +670,21 @@ HazelcastServer* RingbufferTest::instance = nullptr;
 hazelcast_client* RingbufferTest::client = nullptr;
 hazelcast_client* RingbufferTest::client2 = nullptr;
 
+// The race for the capacity is not forced, and a proxy has it only once. If
+// two threads set the capacity at the same time they corrupt memory, which
+// shows as a report of AddressSanitizer, as a crash or as a call that does not
+// end, and only in one of some hundred rounds. So the test takes the rounds of
+// four seconds. On 4 cores that found a proxy without its mutex in 15 of 20
+// runs with AddressSanitizer, which the Debug jobs have, and in none of 20
+// without it; 20 rounds found it in none of 50 runs.
 TEST_F(RingbufferTest, first_calls_of_several_threads)
 {
+    const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(4);
     // The first read_many() of a proxy asks for the capacity
-    for (int round = 0; round < 20; ++round) {
+    for (int round = 0;
+         round < 1000 && std::chrono::steady_clock::now() < deadline;
+         ++round) {
         auto rb =
           client->get_ringbuffer(get_test_name() + std::to_string(round)).get();
         rb->add(1).get();

@@ -4787,6 +4787,11 @@ TEST(ClientMessageTest, test_decode_sql_page_with_null)
     ASSERT_EQ(boost::none, page->rows()[1].get_object<std::string>(0));
 }
 
+// The race for the index is not forced. If two threads build it at the same
+// time they corrupt memory. AddressSanitizer, which the Debug jobs have,
+// reports that in every run (50 rounds: 30 of 30 on 4 cores). Without it a run
+// crashes in one of some hundred rounds (50 rounds: 7 of 40 runs, 2000 rounds:
+// 40 of 40).
 TEST(SqlRowMetadataTest, columns_are_found_by_name_by_many_threads)
 {
     std::vector<sql::sql_column_metadata> columns;
@@ -4795,7 +4800,12 @@ TEST(SqlRowMetadataTest, columns_are_found_by_name_by_many_threads)
                             sql::sql_column_type::integer,
                             true });
     }
-    for (int round = 0; round < 50; ++round) {
+    // Fewer rounds on a slow machine, where the threads take long to start
+    const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (int round = 0;
+         round < 2000 && std::chrono::steady_clock::now() < deadline;
+         ++round) {
         // The first search makes the index
         const sql::sql_row_metadata metadata(columns);
         std::vector<std::thread> threads;

@@ -1191,7 +1191,9 @@ TEST_F(SqlTest, results_and_pages_can_outlive_the_client)
             e.code());
       });
 
-    // the destructor closes the result
+    // the destructor closes the result. If it did so for a client that is
+    // destroyed, it would use freed memory: no assertion sees that, only the
+    // AddressSanitizer of the Debug jobs reports it.
     open_result.reset();
 }
 
@@ -1225,6 +1227,8 @@ TEST_F(SqlTest, futures_that_are_not_read_can_outlive_the_client)
     // the client is destroyed at this point; what the futures hold uses it as
     // little as they do
 
+    // A result that closed itself here would use freed memory: no assertion
+    // sees that, only the AddressSanitizer of the Debug jobs reports it.
     dropped_result = {};
     EXPECT_THROW(result.get(), exception::hazelcast_client_not_active);
     EXPECT_THROW(page.get(), exception::hazelcast_client_not_active);

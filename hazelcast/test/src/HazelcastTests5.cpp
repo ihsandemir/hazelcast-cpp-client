@@ -5250,6 +5250,9 @@ TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
 // A writer leaves plain memory to the next one, as a socket does with its
 // batch. Only ThreadSanitizer reports it if push or stop_writer has too weak a
 // memory order: the counters of this test must not order the threads either.
+// So only a run with ThreadSanitizer can fail for that: the assertions hold
+// with the race as well, and no job of the pull request workflow builds with
+// -fsanitize=thread.
 TEST(outbound_queue_test, a_writer_sees_what_the_one_before_it_left)
 {
     constexpr int threads = 4;
@@ -7651,7 +7654,9 @@ TEST_F(default_policy_test, then_can_come_while_the_outcome_arrives)
 {
     // The invocation becomes the owner right before it delivers, if the result
     // is needed without the future. ThreadSanitizer reports it if then() looks
-    // at the owner before the outcome is there.
+    // at the owner before the outcome is there. Only a run with ThreadSanitizer
+    // can fail for that: the assertions hold with the race as well, and no job
+    // of the pull request workflow builds with -fsanitize=thread.
     constexpr int ROUNDS = 20000;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     std::atomic<int> calls{ 0 };
