@@ -1215,6 +1215,15 @@ TEST_F(ClientMapNearCacheTest, testThenRunsOnTheUserExecutorForEveryFuture)
         check(name + " get_all again", map->get_all<int, int>({ 1 }));
         check(name + " get_all of nothing", map->get_all<int, int>({}));
         check(name + " remove", map->remove<int, int>(1));
+        check(name + " remove_all",
+              map->remove_all(query::equal_predicate(
+                client, query::query_constants::KEY_ATTRIBUTE_NAME, 1)));
+        // An int is no entry processor, but nothing is sent without a key
+        check(name + " execute_on_keys of nothing",
+              map->execute_on_keys<int, int>(std::unordered_set<int>{}, 5));
+        check(name + " lock", map->lock(1));
+        check(name + " unlock", map->unlock(1));
+        check(name + " force_unlock", map->force_unlock(1));
         check(name + " evict_all", map->evict_all());
         check(name + " flush", map->flush());
         check(name + " clear", map->clear());
@@ -1252,8 +1261,35 @@ TEST_F(ClientMapNearCacheTest, testThenRunsOnTheUserExecutorForEveryFuture)
     check("new_id that fetches", ids->new_id());
     check("new_id", ids->new_id());
     check("pn_counter reset", client.get_pn_counter("counter").get()->reset());
+    auto transaction = client.new_transaction_context();
+    check("begin_transaction", transaction.begin_transaction());
+    check("rollback_transaction", transaction.rollback_transaction());
+
+    // After the shutdown there is no user executor: a new thread runs it
+    auto near_cached = client.get_map(get_test_name()).get();
+    near_cached->put(1, 1).get();
+    near_cached->get<int, int>(1).get();
+    auto hit = near_cached->get<int, int>(1);
+    auto call = client.get_map("plain").get()->put(1, 2);
+    call.wait();
     check("destroy", client.get_map("plain").get()->destroy());
+    near_cached.reset();
     client.shutdown().get();
+    auto thread_after_shutdown = [](const std::string& what, auto future) {
+        auto ran_on = future.then(
+          [](decltype(future)) { return std::this_thread::get_id(); });
+        if (ran_on.wait_for(boost::chrono::seconds(60)) !=
+            boost::future_status::ready) {
+            ADD_FAILURE() << what << ": the continuation did not run";
+            return std::this_thread::get_id();
+        }
+        return ran_on.get();
+    };
+    for (auto id :
+         { thread_after_shutdown("a hit of the near cache", std::move(hit)),
+           thread_after_shutdown("a call", std::move(call)) }) {
+        EXPECT_NE(std::this_thread::get_id(), id);
+    }
 }
 
 TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteIsNoHit)
