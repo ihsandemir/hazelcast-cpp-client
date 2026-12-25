@@ -1405,6 +1405,16 @@ cpu_relax()
 constexpr int SPINS_PER_GAP = 10;
 } // namespace
 
+bool
+ClientResponseHandler::come_close_together(std::chrono::nanoseconds elapsed,
+                                           int64_t taken,
+                                           std::chrono::microseconds spin)
+{
+    // Divided as nanoseconds: in whole microseconds a wait of less than ten
+    // would leave no gap at all
+    return elapsed < taken * (std::chrono::nanoseconds(spin) / SPINS_PER_GAP);
+}
+
 void
 ClientResponseHandler::run(int thread_index)
 {
@@ -1449,7 +1459,7 @@ ClientResponseHandler::run(int thread_index)
         auto now = std::chrono::steady_clock::now();
         auto elapsed = now - window_start;
         if (elapsed >= window) {
-            close_together = elapsed < taken * (spin_ / SPINS_PER_GAP);
+            close_together = come_close_together(elapsed, taken, spin_);
             taken = 0;
             window_start = now;
         }

@@ -425,6 +425,26 @@ TEST(ResponseThreadSpinTest, is_chosen_unless_it_is_configured)
     ASSERT_EQ(us(100), spin(-1, 0));
 }
 
+TEST(ResponseThreadSpinTest, is_used_if_the_responses_come_close_together)
+{
+    using us = std::chrono::microseconds;
+    using ns = std::chrono::nanoseconds;
+    auto close = &spi::impl::ClientResponseHandler::come_close_together;
+    const ns window = std::chrono::milliseconds(4);
+
+    // 10 us and 8 us apart, with a wait of 100 us
+    ASSERT_FALSE(close(window, 400, us(100)));
+    ASSERT_TRUE(close(window, 500, us(100)));
+    // Never without a wait
+    ASSERT_FALSE(close(window, 1000 * 1000, us(0)));
+    // A wait of less than ten microseconds is a wait as well: 80 ns apart
+    for (int micros = 1; micros < 10; ++micros) {
+        ASSERT_TRUE(close(window, 50 * 1000, us(micros))) << micros;
+    }
+    // 800 ns apart, with a tenth of the wait at 500 ns
+    ASSERT_FALSE(close(window, 5000, us(5)));
+}
+
 TEST(ClientUtilTest, testStringUtilTimeToString)
 {
     std::string timeString = hazelcast::util::StringUtil::time_to_string(
