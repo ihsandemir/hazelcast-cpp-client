@@ -6663,6 +6663,28 @@ TEST_F(decoded_invocation_result_test,
     ASSERT_EQ(0, calls);
 }
 
+TEST(lifetime_guard_test, close_waits_for_a_thread_that_is_inside)
+{
+    util::lifetime_guard guard;
+    ASSERT_TRUE(guard.enter());
+    std::atomic<bool> has_returned{ false };
+    std::thread owner([&] {
+        guard.close();
+        has_returned = true;
+    });
+    // Nobody enters any more as soon as the owner has said that it closes
+    ASSERT_TRUE_EVENTUALLY(guard.is_closed());
+    ASSERT_FALSE(guard.enter());
+
+    // Time for a close that does not wait to return
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool returned_too_early = has_returned;
+    guard.leave();
+    owner.join();
+
+    ASSERT_FALSE(returned_too_early);
+}
+
 TEST_F(decoded_invocation_result_test, completes_a_future_without_continuation)
 {
     auto result =
@@ -10382,6 +10404,95 @@ TEST_F(ClientTest, a_negative_response_thread_spin_is_rejected)
     config.set_property(client_properties::RESPONSE_THREAD_SPIN_MICROS, "-2");
     ASSERT_THROW(new_client(std::move(config)).get(),
                  exception::illegal_argument);
+}
+
+TEST_F(ClientTest, the_client_is_not_destroyed_while_a_thread_reads_a_value)
+{
+    HazelcastServer member{ default_server_factory() };
+    const int rounds = 6;
+    const std::size_t readers_of_round = 4;
+    std::unordered_set<int> keys;
+    std::unordered_map<int, user_deserialized> values;
+    for (int key = 0; key < 40; ++key) {
+        keys.insert(key);
+        values.emplace(key, user_deserialized{});
+    }
+    // Set when the destructor of the client has returned
+    std::atomic<bool> is_destroyed{ false };
+    std::atomic<int> reads{ 0 };
+    std::atomic<int> reads_without_client{ 0 };
+    // A value takes so long that the client is destroyed in the middle of the
+    // values of a call. The value is read with the serialization service of
+    // the client: without the wait of the destructor this is a use of freed
+    // memory, which AddressSanitizer reports.
+    user_deserialized::on_read = [&]() {
+        ++reads;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (is_destroyed) {
+            ++reads_without_client;
+        }
+    };
+    std::shared_ptr<void> reset_at_exit(
+      nullptr, [](void*) { user_deserialized::on_read = nullptr; });
+    std::atomic<int> complete{ 0 };
+    std::atomic<int> refused{ 0 };
+    std::atomic<int> wrong{ 0 };
+
+    for (int round = 0; round < rounds; ++round) {
+        is_destroyed = false;
+        reads = 0;
+        std::unique_ptr<hazelcast_client> client(
+          new hazelcast_client(new_client(get_config()).get()));
+        auto map = client->get_map(get_test_name()).get();
+        map->put_all(values).get();
+        std::vector<boost::future<std::unordered_map<int, user_deserialized>>>
+          calls;
+        bool arrived = true;
+        for (std::size_t i = 0; i < readers_of_round; ++i) {
+            calls.push_back(map->get_all<int, user_deserialized>(keys));
+        }
+        for (auto& call : calls) {
+            arrived = arrived && call.wait_for(boost::chrono::seconds(60)) ==
+                                   boost::future_status::ready;
+        }
+        ASSERT_TRUE(arrived);
+        map.reset();
+        if (round % 2 == 0) {
+            // The destructor has nothing left to do but to wait for the readers
+            client->shutdown().get();
+        }
+
+        std::vector<std::thread> readers;
+        for (auto& call : calls) {
+            readers.emplace_back([&]() {
+                try {
+                    ++(call.get().size() == keys.size() ? complete : wrong);
+                } catch (exception::hazelcast_client_not_active&) {
+                    // It came after the client had begun to go
+                    ++refused;
+                } catch (...) {
+                    ++wrong;
+                }
+            });
+        }
+        // Until a reader is in the middle of its values
+        for (int i = 0; i < 60 * 1000 && reads == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool was_reading = reads > 0;
+        client.reset();
+        is_destroyed = true;
+        for (auto& reader : readers) {
+            reader.join();
+        }
+        ASSERT_TRUE(was_reading);
+    }
+
+    ASSERT_EQ(0, reads_without_client);
+    ASSERT_EQ(0, wrong);
+    // The readers which the destructor had to wait for
+    ASSERT_LT(0, complete);
+    ASSERT_EQ(rounds * static_cast<int>(readers_of_round), complete + refused);
 }
 
 class partition_owner_test : public ClientTest
