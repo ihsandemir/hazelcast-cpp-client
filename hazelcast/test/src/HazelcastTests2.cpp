@@ -1053,15 +1053,21 @@ TEST(pipelining_test, waits_until_one_of_the_calls_completes)
         added = true;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    ASSERT_FALSE(added);
+    const bool added_too_early = added;
 
     // Not the oldest one
     promises[1].set_value(1);
+    for (int i = 0; i < 60 * 1000 && !added; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool added_in_time = added;
+    // An add() that waits for the oldest call ends now, and the test fails
+    promises[0].set_value(0);
     caller.join();
-    ASSERT_TRUE(added);
+    ASSERT_FALSE(added_too_early);
+    ASSERT_TRUE(added_in_time);
 
     promises[2].set_value(2);
-    promises[0].set_value(0);
     ASSERT_EQ((std::vector<boost::optional<int>>{ 0, 1, 2 }), calls->results());
 }
 

@@ -719,6 +719,17 @@ TEST_F(RingbufferTest, add_with_overflow_policy)
     ASSERT_EQ(0, client_ringbuffer_->add(1, overflow_policy::OVERWRITE).get());
     ASSERT_EQ(1, client_ringbuffer_->add(2, overflow_policy::FAIL).get());
     ASSERT_EQ(2, client_ringbuffer_->read_one<int>(1).get().value());
+
+    // The policies differ only when the ringbuffer is full, and it is full
+    // only if its items expire: the member has a time to live for this name
+    auto full = client->get_ringbuffer("RingbufferTestFull").get();
+    for (int64_t i = 0; i < CAPACITY; ++i) {
+        ASSERT_EQ(i, full->add(0, overflow_policy::FAIL).get());
+    }
+    ASSERT_EQ(-1, full->add(11, overflow_policy::FAIL).get());
+    ASSERT_EQ(CAPACITY, full->add(12, overflow_policy::OVERWRITE).get());
+    ASSERT_EQ(12, full->read_one<int>(CAPACITY).get().value());
+    full->destroy().get();
 }
 
 TEST_F(RingbufferTest, testAPI)
@@ -4105,19 +4116,49 @@ TEST(AutoBatcherTest, waiting_callers_should_share_a_fetch_and_its_failure)
 TEST(AutoBatcherTest, new_id_should_fail_after_the_executor_was_closed)
 {
     util::hz_thread_pool pool(1);
+    boost::promise<impl::id_batch> batch;
     impl::auto_batcher batcher(
       3,
       std::chrono::milliseconds(600000),
       unowned(pool),
-      supply_from_futures([](int32_t) {
-          return boost::make_exceptional_future<impl::id_batch>(
-            std::runtime_error("expected"));
-      }));
+      supply_from_futures([&batch](int32_t) { return batch.get_future(); }));
+    // With a continuation the thread on which the fetch fails may not complete
+    // the id: the batcher gives that to the executor, which is closed by then
+    auto failed =
+      batcher.new_id().then(boost::launch::sync, [](boost::future<int64_t> id) {
+          try {
+              id.get();
+          } catch (std::runtime_error&) {
+              return true;
+          }
+          return false;
+      });
     pool.close();
-    auto id = batcher.new_id();
+    batch.set_exception(std::runtime_error("expected"));
+
+    ASSERT_EQ(boost::future_status::ready,
+              failed.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(failed.get());
+}
+
+TEST(AutoBatcherTest,
+     a_caller_that_waits_gets_a_broken_promise_if_the_batcher_goes)
+{
+    util::hz_thread_pool pool(1);
+    std::unique_ptr<impl::auto_batcher> batcher(
+      new impl::auto_batcher(3,
+                             std::chrono::milliseconds(600000),
+                             unowned(pool),
+                             [](int32_t, auto, auto) {
+                                 // The batch never comes
+                             }));
+    auto id = batcher->new_id();
+
+    batcher.reset();
+
     ASSERT_EQ(boost::future_status::ready,
               id.wait_for(boost::chrono::seconds(60)));
-    ASSERT_THROW(id.get(), std::runtime_error);
+    ASSERT_THROW(id.get(), boost::broken_promise);
 }
 
 TEST(AutoBatcherTest, supplier_that_throws_should_fail_the_id)

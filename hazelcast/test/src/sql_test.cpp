@@ -994,7 +994,9 @@ TEST_F(SqlTest, iterator_is_up_to_date_when_the_page_is_ready)
     }
     ASSERT_EQ(100, rows);
     // the member closed the cursor, so this makes no request
-    ASSERT_NO_THROW(result->close().get());
+    auto closed = result->close();
+    ASSERT_TRUE(closed.is_ready());
+    ASSERT_NO_THROW(closed.get());
 }
 
 TEST_F(SqlTest, future_has_the_error_when_it_is_ready)
