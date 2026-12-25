@@ -8934,6 +8934,18 @@ TEST_F(write_threads_test, gives_each_thread_three_connections_first)
     ASSERT_EQ((std::vector<std::size_t>{ 0, 1, 2, 0, 1, 2 }), open_many(6));
 }
 
+TEST_F(write_threads_test, gives_each_thread_as_many_first_as_it_is_told)
+{
+    internal::socket::write_threads two_each(pointers(contexts_), 2);
+    std::vector<std::unique_ptr<place>> places;
+    std::vector<std::size_t> threads;
+    for (int i = 0; i < 8; ++i) {
+        places.emplace_back(new place(two_each));
+        threads.push_back(thread_of(*places.back()));
+    }
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 1, 1, 2, 2, 0, 1 }), threads);
+}
+
 TEST_F(write_threads_test, keeps_few_connections_on_one_thread_when_they_reopen)
 {
     open_many(3);
