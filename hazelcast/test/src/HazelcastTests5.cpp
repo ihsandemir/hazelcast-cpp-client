@@ -6915,6 +6915,93 @@ TEST_F(decoded_invocation_result_test,
     ASSERT_EQ(7, value);
 }
 
+TEST_F(decoded_invocation_result_test, wakes_a_thread_in_wait_for_any)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
+    boost::promise<int> never;
+    auto other = never.get_future();
+    // The index of the future that it found ready
+    std::atomic<int> found{ -1 };
+    std::thread waiter(
+      [&] { found = static_cast<int>(boost::wait_for_any(future, other)); });
+    // Boost waits on a condition variable of its own, which it gives to each
+    // of the futures
+    bool is_waiting = false;
+    for (int i = 0; i < 30 * 1000 && !is_waiting; ++i) {
+        {
+            boost::lock_guard<boost::mutex> lock(result->mutex);
+            is_waiting = !result->external_waiters.empty();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_TRUE(result->set_value(response_, false));
+    for (int i = 0; i < 30 * 1000 && found < 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const int found_by_itself = found;
+    // Wakes it in any case
+    never.set_value(0);
+    waiter.join();
+
+    ASSERT_TRUE(is_waiting);
+    ASSERT_EQ(0, found_by_itself);
+}
+
+TEST_F(decoded_invocation_result_test,
+       keeps_the_outcome_if_abandoned_while_a_thread_decodes)
+{
+    // The invocation goes away when it has delivered, and abandons the result
+    boost::shared_ptr<spi::impl::invocation_result> result;
+    auto decode = [&result](protocol::ClientMessage&) {
+        result->abandon();
+        return 7;
+    };
+    auto decoded = spi::impl::make_decoded_result<int>(
+      spi::impl::caller_changer<decltype(decode)>{ decode }, guard_);
+    result = decoded;
+    auto future = spi::impl::future_of(std::move(decoded));
+
+    ASSERT_TRUE(result->set_value(response_, true));
+
+    ASSERT_EQ(7, future.get());
+}
+
+TEST_F(decoded_invocation_result_test,
+       keeps_the_outcome_if_abandoned_before_the_reader_wakes_up)
+{
+    for (int round = 0; round < 100; ++round) {
+        auto fill = [](protocol::ClientMessage&) { return 7; };
+        auto decoded = spi::impl::make_decoded_result<int>(
+          spi::impl::caller_changer<decltype(fill)>{ fill }, guard_);
+        boost::shared_ptr<spi::impl::invocation_result> result = decoded;
+        auto future = spi::impl::future_of(std::move(decoded));
+        // 7, or 0 for a broken promise
+        std::atomic<int> value{ -1 };
+        std::thread reader([&] {
+            try {
+                value = future.get();
+            } catch (boost::broken_promise&) {
+                value = 0;
+            }
+        });
+
+        // Lets the reader fall asleep in most rounds: then the outcome is
+        // promised to it, and it has not woken up when the result is abandoned
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool accepted = is_accepted_or_delivered([&](bool may_block) {
+            return result->set_value(response_, may_block);
+        });
+        result->abandon();
+        reader.join();
+
+        ASSERT_TRUE(accepted);
+        ASSERT_EQ(7, value);
+    }
+}
+
 TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
 {
     auto result = make_result(
@@ -8447,6 +8534,23 @@ TEST_F(near_cache_clear_test, clears_where_a_failure_arrives)
 
     ASSERT_EQ(0U, plain_->entries_.size());
     ASSERT_THROW(future_.get(), std::runtime_error);
+}
+
+TEST_F(near_cache_clear_test, clears_once_if_a_failure_is_delivered_again)
+{
+    auto next = future_.then(boost::launch::sync, [](boost::future<int> f) {
+        return f.has_exception();
+    });
+    auto failure = boost::copy_exception(std::runtime_error("failed"));
+
+    ASSERT_FALSE(result_->set_exception(failure, false));
+    ASSERT_EQ(0U, plain_->entries_.size());
+
+    // The call is repeated by another thread. What was read since then is new.
+    cache(1);
+    ASSERT_TRUE(result_->set_exception(failure, true));
+    ASSERT_EQ(1U, plain_->entries_.size());
+    ASSERT_TRUE(next.get());
 }
 
 TEST_F(near_cache_clear_test, clears_when_no_outcome_comes)
