@@ -671,18 +671,17 @@ protected:
     auto object_map_decoder()
     {
         auto& serialization_service = serialization_service_;
-        return
-          [&serialization_service](protocol::ClientMessage& response) {
-              std::unordered_map<K, boost::optional<V>> result;
-              response.for_each_entry([&](boost::span<const byte> key,
-                                          boost::span<const byte> value) {
+        return [&serialization_service](protocol::ClientMessage& response) {
+            std::unordered_map<K, boost::optional<V>> result;
+            response.for_each_entry(
+              [&](boost::span<const byte> key, boost::span<const byte> value) {
                   auto k = serialization_service.template to_object<K>(key);
                   result.emplace(
                     std::move(k.value()),
                     serialization_service.template to_object<V>(value));
               });
-              return result;
-          };
+            return result;
+        };
     }
 
     template<typename K, typename V, typename... Target>

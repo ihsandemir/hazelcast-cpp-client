@@ -6793,8 +6793,7 @@ protected:
       boost::shared_ptr<spi::impl::decoded_invocation_result<int, decoder_t>>;
 
     continuation_reader_test()
-      : result_(
-          make_result([](protocol::ClientMessage&) { return 7; }, guard_))
+      : result_(make_result([](protocol::ClientMessage&) { return 7; }, guard_))
     {
     }
 
