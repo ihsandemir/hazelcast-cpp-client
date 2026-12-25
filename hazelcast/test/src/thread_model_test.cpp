@@ -15,6 +15,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -25,6 +26,7 @@
 
 #include <hazelcast/util/hz_thread_pool.h>
 #include <hazelcast/util/serial_queue.h>
+#include <hazelcast/util/timer_thread.h>
 
 #include "TestHelperFunctions.h"
 
@@ -173,6 +175,114 @@ TEST(serial_queue_test, work_for_a_closed_pool_is_dropped)
 
     ASSERT_FALSE(ran);
     ASSERT_EQ(1, guard.use_count());
+}
+
+// A pool is declared before the timers that hand work to it: it must live
+// longer. No test waits for a short time, since the host may be busy.
+
+TEST(timer_thread_test, hands_work_over_after_the_delay_and_runs_none_itself)
+{
+    const std::chrono::seconds delay(2);
+    boost::latch done(1);
+    std::chrono::steady_clock::time_point ran_at;
+    std::thread::id ran_on;
+    bool ran_in_pool = false;
+    util::hz_thread_pool pool(1);
+    util::timer_thread timers;
+    auto start = std::chrono::steady_clock::now();
+
+    timers.submit_after(pool, delay, [&]() {
+        ran_at = std::chrono::steady_clock::now();
+        ran_on = std::this_thread::get_id();
+        ran_in_pool = pool.running_in_this_thread();
+        done.count_down();
+    });
+    bool finished = opens_eventually(done);
+    timers.close();
+    pool.close();
+
+    ASSERT_TRUE(finished);
+    ASSERT_GE(ran_at - start, delay);
+    ASSERT_TRUE(ran_in_pool);
+    ASSERT_NE(std::this_thread::get_id(), ran_on);
+}
+
+TEST(timer_thread_test, a_long_task_does_not_delay_another_timer)
+{
+    boost::latch second_ran(1);
+    std::atomic<bool> first_saw_second{ false };
+    util::hz_thread_pool pool(2);
+    util::timer_thread timers;
+
+    // A timer thread that ran this itself would never get to the second timer
+    timers.submit_after(pool, std::chrono::milliseconds(0), [&]() {
+        first_saw_second = opens_eventually(second_ran);
+    });
+    timers.submit_after(pool, std::chrono::milliseconds(50), [&second_ran]() {
+        second_ran.count_down();
+    });
+    timers.close();
+    pool.close();
+
+    ASSERT_TRUE(first_saw_second);
+}
+
+TEST(timer_thread_test, close_waits_for_delayed_work)
+{
+    std::atomic<bool> ran{ false };
+    util::hz_thread_pool pool(1);
+    util::timer_thread timers;
+    timers.submit_after(
+      pool, std::chrono::milliseconds(200), [&ran]() { ran = true; });
+
+    timers.close();
+    pool.close();
+
+    ASSERT_TRUE(ran);
+}
+
+TEST(timer_thread_test, work_scheduled_after_close_runs_on_the_caller)
+{
+    bool ran = false;
+    std::thread::id ran_on;
+    util::hz_thread_pool pool(1);
+    util::timer_thread timers;
+    timers.close();
+
+    timers.submit_after(pool, std::chrono::seconds(10), [&]() {
+        ran = true;
+        ran_on = std::this_thread::get_id();
+    });
+
+    ASSERT_TRUE(ran);
+    ASSERT_EQ(std::this_thread::get_id(), ran_on);
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST(timer_thread_test, work_scheduled_while_closing_is_not_lost)
+{
+    constexpr int ROUNDS = 500;
+    constexpr int WORK_COUNT = 200;
+    for (int round = 0; round < ROUNDS; ++round) {
+        std::atomic<int> ran{ 0 };
+        boost::latch started(1);
+        util::hz_thread_pool pool(1);
+        util::timer_thread timers;
+        std::thread submitter([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                timers.submit_after(
+                  pool, std::chrono::milliseconds(0), [&ran]() { ++ran; });
+            }
+        });
+
+        started.wait();
+        timers.close();
+        submitter.join();
+        pool.close();
+
+        ASSERT_EQ(WORK_COUNT, ran.load()) << "round " << round;
+    }
 }
 
 } // namespace test

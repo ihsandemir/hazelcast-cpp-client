@@ -2154,6 +2154,8 @@ ClientExecutionServiceImpl::start()
           client_properties::INTERNAL_EXECUTOR_POOL_SIZE_DEFAULT);
     }
 
+    timers_.reset(new hazelcast::util::timer_thread());
+
     internal_executor_.reset(
       new hazelcast::util::hz_thread_pool(internalPoolSize));
 
@@ -2175,6 +2177,15 @@ ClientExecutionServiceImpl::start()
 void
 ClientExecutionServiceImpl::shutdown()
 {
+    if (timers_) {
+        {
+            // A task that runs now arms its timer before this, or not at all
+            std::lock_guard<std::mutex> guard(timers_mutex_);
+            timers_closed_ = true;
+        }
+        // Before the pools: they get the delayed work that is still waiting
+        timers_->close();
+    }
     shutdown_thread_pool(internal_executor_.get());
     shutdown_thread_pool(user_executor_.get());
     shutdown_thread_pool(schema_replication_executor_.get());
@@ -2202,7 +2213,9 @@ ClientExecutionServiceImpl::running_in_this_thread() const
             return true;
         }
     }
-    return false;
+    // The shutdown waits for the timer thread too
+    return timers_ &&
+           timers_->context().get_executor().running_in_this_thread();
 }
 
 void

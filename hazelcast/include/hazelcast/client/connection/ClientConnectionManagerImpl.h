@@ -459,8 +459,8 @@ private:
     const config::client_connection_strategy_config::reconnect_mode
       reconnect_mode_;
     const bool smart_routing_enabled_;
-    boost::optional<boost::asio::steady_timer> connect_to_members_timer_;
-    // its handler arms it again on executor_ while shutdown() cancels it
+    std::shared_ptr<boost::asio::steady_timer> connect_to_members_timer_;
+    // start() may still set it while shutdown() cancels it
     std::mutex connect_to_members_timer_mutex_;
     boost::uuids::uuid client_uuid_;
     boost::chrono::milliseconds authentication_timeout_;
