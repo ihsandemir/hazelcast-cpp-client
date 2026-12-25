@@ -47,6 +47,8 @@
 
 #ifdef HZ_BUILD_WITH_SSL
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/x509.h>
 #endif
 
 #include <hazelcast/client/client_config.h>
@@ -2131,6 +2133,20 @@ protected:
         return bytes;
     }
 
+    static std::string name_of_tls_errors()
+    {
+        // By name: on Windows the library and the test each have a category
+        // object
+        return boost::asio::error::get_ssl_category().name();
+    }
+
+    static bool is_end_of_file(const boost::system::error_code& ec)
+    {
+        return ec.value() == boost::asio::error::eof &&
+               ec.category().name() ==
+                 std::string(boost::asio::error::get_misc_category().name());
+    }
+
     static constexpr const char* certificate =
       "hazelcast/test/resources/client1-cert.pem";
 
@@ -2318,6 +2334,195 @@ TEST_P(tls_stream_test, writes_all_if_the_context_allows_partial_writes)
     const auto received = at_server.get();
     ASSERT_EQ(sent.size(), received.size());
     ASSERT_TRUE(sent == received);
+}
+
+TEST_P(tls_stream_test, writes_all_through_a_socket_that_is_full_often)
+{
+    client_context_.load_verify_file(certificate);
+    // the peer has little room for what it did not read yet
+    acceptor_.set_option(boost::asio::socket_base::receive_buffer_size(4096));
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+    client_->lowest_layer().set_option(
+      boost::asio::socket_base::send_buffer_size(4096));
+
+    const auto sent = some_bytes(2000000);
+    auto at_server = std::async(std::launch::async, [&]() {
+        std::vector<unsigned char> received(sent.size());
+        boost::system::error_code ec;
+        received.resize(
+          boost::asio::read(server_, boost::asio::buffer(received), ec));
+        return received;
+    });
+    closes_client at_the_end{ *this };
+
+    const auto waits = write_all({ { sent.data(), 500000 },
+                                   { sent.data() + 500000, 100 },
+                                   { sent.data() + 500100, 1499900 } });
+    // ends the read of the server if it did not get all
+    boost::system::error_code ignored;
+    client_->lowest_layer().shutdown(
+      boost::asio::ip::tcp::socket::shutdown_send, ignored);
+    const auto received = at_server.get();
+    ASSERT_EQ(sent.size(), received.size());
+    ASSERT_TRUE(sent == received);
+#ifdef __linux__
+    // Elsewhere a socket may take more than its buffer has room for
+    ASSERT_GT(waits, 10U);
+#else
+    (void)waits;
+#endif
+}
+
+TEST_P(tls_stream_test, gives_all_of_a_record_to_a_reader_with_less_room)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    // One record. The reader has room for 10,000 bytes at a time, and no more
+    // bytes come from the socket for the rest that OpenSSL holds decrypted.
+    const auto sent = some_bytes(16000);
+    boost::asio::write(server_, boost::asio::buffer(sent));
+
+    std::vector<unsigned char> received;
+    while (received.size() < sent.size()) {
+        const auto some = read_some();
+        received.insert(received.end(), some.begin(), some.end());
+    }
+    ASSERT_TRUE(sent == received);
+}
+
+TEST_P(tls_stream_test, takes_no_old_error_of_openssl_for_its_own)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    const auto sent = some_bytes(1000);
+    boost::asio::write(server_, boost::asio::buffer(sent));
+    // An error which another call of OpenSSL left to this thread
+    const unsigned char no_certificate = 0;
+    const unsigned char* at = &no_certificate;
+    ASSERT_EQ(nullptr, d2i_X509(nullptr, &at, 1));
+    ASSERT_NE(0UL, ERR_peek_error());
+
+    // A part of a record: the stream has to wait for the rest, and that is no
+    // error
+    auto in = receive(100);
+    ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+    ASSERT_FALSE(in.of_stream) << in.of_stream.message();
+    ASSERT_TRUE(in.bytes.empty());
+    auto received = in.bytes;
+    while (received.size() < sent.size()) {
+        in = receive();
+        ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+        ASSERT_FALSE(in.of_stream) << in.of_stream.message();
+        received.insert(received.end(), in.bytes.begin(), in.bytes.end());
+    }
+    ASSERT_TRUE(sent == received);
+}
+
+TEST_P(tls_stream_test, tells_the_end_that_the_peer_announced)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    const auto sent = some_bytes(1000);
+    auto at_server = std::async(std::launch::async, [&]() {
+        boost::system::error_code ec;
+        boost::asio::write(server_, boost::asio::buffer(sent), ec);
+        // Says that no more data comes, and waits for the client to say so
+        server_.shutdown(ec);
+    });
+    closes_client at_the_end{ *this };
+
+    std::vector<unsigned char> received;
+    input in;
+    while (!in.failed()) {
+        in = receive();
+        received.insert(received.end(), in.bytes.begin(), in.bytes.end());
+    }
+    ASSERT_TRUE(sent == received);
+    // What the peer said, and not that the connection ended
+    ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+    ASSERT_TRUE(is_end_of_file(in.of_stream)) << in.of_stream.message();
+}
+
+TEST_P(tls_stream_test, gives_nothing_of_a_record_that_ends_early)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    // The start of a record with 1000 bytes of data, and then the end of the
+    // connection
+    const unsigned char header[]{ 23, 3, 3, 0x03, 0xe8 };
+    const std::vector<unsigned char> part(500, 1);
+    boost::asio::write(server_.next_layer(), boost::asio::buffer(header));
+    boost::asio::write(server_.next_layer(), boost::asio::buffer(part));
+    server_.next_layer().close();
+
+    input in;
+    while (!in.failed()) {
+        in = receive();
+        ASSERT_TRUE(in.bytes.empty());
+    }
+    ASSERT_FALSE(in.of_stream) << in.of_stream.message();
+    ASSERT_TRUE(is_end_of_file(in.of_socket)) << in.of_socket.message();
+}
+
+TEST_P(tls_stream_test, fails_for_bytes_that_the_peer_did_not_encrypt)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    // A record of data, as far as its first bytes say
+    const unsigned char header[]{ 23, 3, 3, 0, 0x40 };
+    const std::vector<unsigned char> body(0x40, 0x5a);
+    boost::asio::write(server_.next_layer(), boost::asio::buffer(header));
+    boost::asio::write(server_.next_layer(), boost::asio::buffer(body));
+
+    input in;
+    while (!in.failed()) {
+        in = receive();
+        ASSERT_TRUE(in.bytes.empty());
+    }
+    ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+    ASSERT_EQ(name_of_tls_errors(), in.of_stream.category().name());
+}
+
+TEST_P(tls_stream_test, fails_without_the_certificate_that_the_peer_wants)
+{
+    client_context_.load_verify_file(certificate);
+    SSL_set_verify(server_.native_handle(),
+                   SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                   nullptr);
+    auto connected = connect();
+
+    ASSERT_EQ(name_of_tls_errors(), connected.second.category().name());
+    if (!is_tls_1_3()) {
+        ASSERT_EQ(name_of_tls_errors(), connected.first.category().name());
+        return;
+    }
+    // With TLS 1.3 the client is done before the server looks for the
+    // certificate, and its reader learns of it
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    input in;
+    while (!in.failed()) {
+        in = receive();
+        ASSERT_TRUE(in.bytes.empty());
+    }
+    ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+    ASSERT_EQ(name_of_tls_errors(), in.of_stream.category().name());
 }
 
 INSTANTIATE_TEST_SUITE_P(
