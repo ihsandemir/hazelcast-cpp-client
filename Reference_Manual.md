@@ -107,6 +107,7 @@
             * [7.8.2.5. Near Cache Invalidation](#7825-near-cache-invalidation)
          * [7.8.3. Pipelining](#783-pipelining)
          * [7.8.4. Memory Allocator](#784-memory-allocator)
+         * [7.8.5. Threads of the Client](#785-threads-of-the-client)
       * [7.9. Monitoring and Logging](#79-monitoring-and-logging)
          * [7.9.1. Enabling Client Statistics](#791-enabling-client-statistics)
          * [7.9.2. Logging Configuration](#792-logging-configuration)
@@ -1066,6 +1067,8 @@ client.shutdown().get();
 ```
 
 If you do not call the shutdown method, the client is shut down when the last copy of the `hazelcast_client` object is destroyed. The destructor blocks until the shutdown is complete. If the last copy is destroyed on a thread of the client itself, such as in a listener or in a continuation of a call, the destructor returns at once and the client is shut down on another thread. Your application cannot wait for that. If it is about to exit, call `client.shutdown().get()` on one of its own threads instead, while it still has a copy.
+
+A future can live longer than the client. The thread that first asks for the value of a call, with `get()` for example, reads it from the response of the member. Once the last copy of the `hazelcast_client` object is destroyed, a value that no thread has asked for can no longer be read: `get()` of its future throws `hazelcast_client_not_active`. Read the results that you need before you destroy the client. For the same reason `has_value()` can be true for a future whose `get()` throws: the response has arrived, but the value is read from it only then, which fails for example in the deserializer of your class.
 
 ### 7.1.1. Continuations
 
@@ -2822,6 +2825,26 @@ LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 ./your_application
 ```
 
 The allocator replaces `malloc` for the whole process, so measure your application with it before you use it in production.
+
+### 7.8.5. Threads of the Client
+
+The client reads from its connections, writes to them and processes the responses on threads of its own. The following properties set how many they are. Set them with `client_config::set_property()` before you create the client. The defaults differ from the ones of earlier versions, see below.
+
+- `hazelcast.client.io.thread.count`: Number of the IO threads, which read what the connections receive. Each connection has one of them. The default is `-1`, and `0` means the same: 3 threads, or 1 thread if smart routing is off or if the client may use at most 8 CPU cores, where more threads only compete with the threads of your application. Earlier versions started 3 threads in every case. Other threads write what the connections send. This number does not include them: there is one for every three connections, or for every two with TLS, but not more than there are IO threads.
+- `hazelcast.client.response.thread.count`: Number of the threads which process the responses. The default is `4`; it was `2` in earlier versions. With `0`, the IO thread which reads a response also processes it.
+- `hazelcast.client.response.thread.dynamic`: If `true`, which is the default, an IO thread processes the responses itself as long as it has time for that, because a thread switch costs more than it saves. It leaves responses to the response threads only if several threads have used the client at the same time in the last 100 milliseconds, and then only those of a connection which keeps it busy, the ones after the first 16 which it reads at once, and the values of a `get_all` which go into a near cache. If `false`, the response threads process every response. The property has no effect when `hazelcast.client.response.thread.count` is `0`.
+- `hazelcast.client.response.thread.spin.micros`: Microseconds that a response thread waits awake for more responses before it sleeps. A thread that is awake takes the next response at once, and nobody has to wake it. A thread waits awake only while its responses come, on average, less than a tenth of this time apart, so a client with little to do sleeps at once. With `0`, a response thread never waits awake. The default is `-1`: 100 microseconds, or 0 if the client may use at most 4 CPU cores, where a thread that waits awake takes a core from the threads of your application.
+
+On Linux, the client counts the cores that it may use from the CPU affinity and the CPU quota (cgroup) of the process when it starts, so a container with a limit of two cores counts as two cores. When it starts, the client logs how many IO threads it has and from which numbers it chose that.
+
+Continuations that you attach to a future never run on the IO threads or the response threads, see [Continuations](#711-continuations).
+
+**TLS and large values:** With TLS, the thread that writes for a connection also encrypts, and the IO thread that reads also decrypts. With large values and many calling threads, one IO thread can then be what limits the client. In our measurements on 8 CPU cores with TLS, 128 threads and values of 10 KB, three IO threads gave 41 to 62% more throughput than the one thread of the default. If your application sends or reads large values over TLS and may use at most 8 cores, measure it with `hazelcast.client.io.thread.count` set to 3:
+
+```c++
+hazelcast::client::client_config config;
+config.set_property(hazelcast::client::client_properties::IO_THREAD_COUNT, "3");
+```
 
 ## 7.9. Monitoring and Logging
 
