@@ -2083,7 +2083,8 @@ hz_thread_pool::busy_check::is_due(const frequent_work_state& state,
 void
 hz_thread_pool::run_frequent()
 {
-    // Other work of the pool, such as a timer, gets its turn after this many
+    // Other work of the pool, such as delayed work that the timer thread
+    // handed over, gets its turn after this many
     constexpr int MAX_IN_A_ROW = 64;
 
     std::unique_lock<std::mutex> lock(frequent_mutex_);

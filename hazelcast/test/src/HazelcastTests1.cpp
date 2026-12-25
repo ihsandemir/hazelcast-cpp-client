@@ -4353,7 +4353,10 @@ TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_is_destroyed)
     }
 }
 
-TEST(HzThreadPoolTest, running_work_can_use_the_executor_during_destruction)
+// Forced, where the test above leaves it to chance: the work goes on when the
+// destructor has begun.
+TEST(HzThreadPoolTest,
+     running_work_can_use_the_pool_after_its_destruction_began)
 {
     boost::latch started(1);
     util::hz_thread_pool pool(1);

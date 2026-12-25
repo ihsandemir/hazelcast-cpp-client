@@ -4061,6 +4061,7 @@ listener_service_impl::start()
       new hazelcast::util::hz_thread_pool(number_of_event_threads_));
     registration_executor_.reset(new hazelcast::util::hz_thread_pool(1));
 
+    event_queues_.reserve(number_of_event_threads_);
     for (int i = 0; i < number_of_event_threads_; ++i) {
         event_queues_.emplace_back(new util::serial_queue(*event_executor_));
     }
