@@ -3756,6 +3756,8 @@ struct last_copy
     std::atomic<bool> waited_for{ false };
     // if drop() was called by a thread that delivers responses
     std::atomic<bool> on_response_thread{ false };
+    // if drop() was called by the thread that waits for the timers
+    std::atomic<bool> on_timer_thread{ false };
 };
 
 static void
@@ -3822,6 +3824,32 @@ TEST_F(IssueTest, last_copy_can_be_dropped_on_a_thread_of_the_client)
                       copy->drop();
                   },
                   [](const boost::exception_ptr&) {}));
+          } },
+        // The timer thread runs no task, but it destroys the handler of a
+        // cancelled timer, and with it the last copy of the task.
+        { "timer thread",
+          [](copy_ptr copy) {
+              spi::ClientContext context(*copy->client);
+              auto& service = context.get_client_execution_service();
+              // Set before the cancel, read when the task is destroyed
+              auto timer_executor =
+                std::make_shared<boost::asio::any_io_executor>();
+              std::shared_ptr<void> held_by_task(
+                nullptr, [copy, timer_executor](void*) {
+                    auto timer_thread =
+                      timer_executor
+                        ->target<boost::asio::io_context::executor_type>();
+                    copy->on_timer_thread =
+                      timer_thread && timer_thread->running_in_this_thread();
+                    copy->drop();
+                });
+              auto timer =
+                service.schedule_with_repetition([held_by_task]() {},
+                                                 std::chrono::hours(1),
+                                                 std::chrono::hours(1));
+              *timer_executor = timer->get_executor();
+              held_by_task.reset();
+              service.cancel(timer);
           } }
     };
 
@@ -3839,6 +3867,7 @@ TEST_F(IssueTest, last_copy_can_be_dropped_on_a_thread_of_the_client)
         thread.second(copy);
         ASSERT_NO_FATAL_FAILURE(assert_client_goes_away(copy));
         ASSERT_EQ(is_for_response_thread, copy->on_response_thread);
+        ASSERT_EQ(thread.first == "timer thread", copy->on_timer_thread);
     }
 }
 
@@ -4170,6 +4199,74 @@ TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
       [&ran]() { ran = true; }, std::chrono::milliseconds(1));
 
     ASSERT_TRUE(ran);
+}
+
+TEST_F(IssueTest, repeating_task_runs_on_the_internal_executor_until_cancelled)
+{
+    HazelcastServer server(default_server_factory());
+    client_config config;
+    // One thread, so that the test knows the thread of the internal executor
+    // and when it has finished a run
+    config.set_property(client_properties::INTERNAL_EXECUTOR_POOL_SIZE, "1");
+    auto hz = new_client(std::move(config)).get();
+    auto& service = spi::ClientContext(hz).get_client_execution_service();
+
+    struct task_state
+    {
+        std::thread::id internal_thread;
+        boost::latch thread_known{ 1 };
+        std::atomic<int> runs{ 0 };
+        std::atomic<int> runs_on_other_threads{ 0 };
+        boost::latch in_third_run{ 1 };
+        boost::latch cancelled{ 1 };
+        boost::latch third_run_ended{ 1 };
+    };
+    auto state = std::make_shared<task_state>();
+    service.execute([state]() {
+        state->internal_thread = std::this_thread::get_id();
+        state->thread_known.count_down();
+    });
+    ASSERT_OPEN_EVENTUALLY(state->thread_known);
+
+    auto timer = service.schedule_with_repetition(
+      [state]() {
+          if (std::this_thread::get_id() != state->internal_thread) {
+              ++state->runs_on_other_threads;
+          }
+          if (++state->runs == 3) {
+              state->in_third_run.count_down();
+              // so that cancel() returns while this run is under way
+              state->cancelled.wait_for(boost::chrono::seconds(120));
+          }
+      },
+      std::chrono::milliseconds(1),
+      std::chrono::milliseconds(1));
+    ASSERT_OPEN_EVENTUALLY(state->in_third_run);
+    service.cancel(timer);
+    state->cancelled.count_down();
+    // The thread gets to this after the run has ended and the task has decided
+    // whether it arms its timer again. The shutdown must not decide that.
+    service.execute([state]() { state->third_run_ended.count_down(); });
+    ASSERT_OPEN_EVENTUALLY(state->third_run_ended);
+    // Waits for a timer that is armed, and for its task
+    hz.shutdown().get();
+
+    ASSERT_EQ(3, state->runs.load());
+    ASSERT_EQ(0, state->runs_on_other_threads.load());
+}
+
+TEST_F(IssueTest, shutdown_waits_for_delayed_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto ran = std::make_shared<std::atomic<bool>>(false);
+    // Long enough to be still waiting when the execution service shuts down
+    spi::ClientContext(hz).get_client_execution_service().schedule(
+      [ran]() { *ran = true; }, std::chrono::seconds(2));
+
+    hz.shutdown().get();
+
+    ASSERT_TRUE(*ran);
 }
 
 /// get_map() and the like of an object that the client has already
