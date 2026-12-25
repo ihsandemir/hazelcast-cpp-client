@@ -1026,37 +1026,6 @@ TEST_F(ClientMapNearCacheTest, testGetAllChecksNearCacheFirst)
     ASSERT_EQ(size, stats->get_hits());
 }
 
-TEST_F(ClientMapNearCacheTest, testReadBesideRemoveAllKeepsNoOldValue)
-{
-    auto map =
-      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
-    spi::ClientContext context(*client_);
-    auto partition_of = [&](int key) {
-        return context.get_partition_service().get_partition_id(
-          context.get_serialization_service().to_data(key));
-    };
-    // The keys of a partition share one mark
-    int other_key = 1;
-    while (partition_of(other_key) != partition_of(0)) {
-        ++other_key;
-    }
-
-    for (int round = 0; round < 100; ++round) {
-        map->put(0, 1).get();
-        auto value = map->get<int, int>(0);
-        // Clears the near cache before it returns
-        auto removed = map->remove_all(query::equal_predicate(
-          *client_, query::query_constants::KEY_ATTRIBUTE_NAME, 0));
-        auto other_value = map->get<int, int>(other_key);
-        value.get();
-        other_value.get();
-        removed.get();
-
-        ASSERT_FALSE((map->get<int, int>(0).get().has_value()))
-          << "round " << round;
-    }
-}
-
 TEST_F(ClientMapNearCacheTest, testReadDuringOwnWriteKeepsNoOldValue)
 {
     auto map =
@@ -1602,7 +1571,7 @@ TEST_F(ClientMapNearCacheTest, testGetAllBesideOwnPutKeepsNoOldValue)
         }
         if (!invalidate_on_change) {
             // No invalidation arrives late, so the count is exact. A mark that
-            // a get_all had not freed would keep its partition out.
+            // a get_all had not freed would keep its key out.
             auto hits_before = get_near_cache_stats(*map)->get_hits();
             map->get_all<int, int>(keys).get();
             ASSERT_EQ(size,

@@ -533,7 +533,8 @@ private:
                                                    serialization::pimpl::data,
                                                    serialization::pimpl::data>(
                   name_, *nearCacheConfig),
-              get_context().get_partition_service().get_partition_count());
+              near_cache_fill::near_cache_type::marks_for(
+                get_context().get_partition_service().get_partition_count()));
             if (nearCacheConfig->is_invalidate_on_change()) {
                 register_invalidation_listener();
             }

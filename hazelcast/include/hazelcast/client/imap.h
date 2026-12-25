@@ -759,7 +759,8 @@ public:
             if (has_near_cache) {
                 result = boost::make_shared<
                   map::impl::nearcache::near_cache_fill_result>(
-                  start_near_cache_fill(entry.second.front()),
+                  map::impl::nearcache::near_cache_fill_entries(
+                    get_near_cache(), entry.second),
                   std::move(result));
             }
             proxy::IMapImpl::get_all_data(entry.first, entry.second, result);

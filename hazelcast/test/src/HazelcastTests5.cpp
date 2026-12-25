@@ -8569,6 +8569,8 @@ class near_cache_fill_result_test : public near_cache_fill_test
 protected:
     using entries_t = std::vector<std::pair<data, data>>;
 
+    using fill_entries = map::impl::nearcache::near_cache_fill_entries;
+
     /// @return the future of the number of entries in the response
     boost::future<int> read()
     {
@@ -8589,7 +8591,7 @@ protected:
           nullptr);
         result_ =
           boost::make_shared<map::impl::nearcache::near_cache_fill_result>(
-            fill(near_cache_, key_, true),
+            fill_entries(near_cache_, { make_data(1), make_data(2) }),
             spi::impl::response_collector::part_result(collector, 0));
         return future;
     }
@@ -8651,6 +8653,68 @@ TEST_F(near_cache_fill_result_test, takes_out_all_entries_after_a_clear)
     ASSERT_EQ(2, plain_->puts_);
     ASSERT_TRUE(plain_->entries_.empty());
     ASSERT_EQ(2, future.get());
+}
+
+TEST_F(near_cache_fill_result_test, only_keys_of_a_partition_share_a_mark)
+{
+    for (int partitions : { 1, 271, 5003, 16384, 20011 }) {
+        int marks = fill::near_cache_type::marks_for(partitions);
+        ASSERT_LE(16 * 1024, marks);
+        ASSERT_EQ(0, marks % partitions);
+        // At most twice what is needed
+        ASSERT_GE(std::max(2 * 16 * 1024, partitions), marks);
+    }
+}
+
+TEST_F(near_cache_fill_result_test, drops_only_what_was_invalidated)
+{
+    near_cache_ = std::make_shared<fill::near_cache_type>(plain_, 16 * 1024);
+    auto* marker = near_cache_->get_key_state_marker();
+    ASSERT_NE(marker->slot_of(make_data(1)), marker->slot_of(make_data(2)));
+
+    // On the way of the entries, and while the first one is put
+    for (bool is_late : { false, true }) {
+        plain_->entries_.clear();
+        auto future = read();
+        auto invalidate = [&]() {
+            near_cache_->invalidate(std::make_shared<data>(make_data(1)));
+        };
+        if (is_late) {
+            plain_->before_put_ = [&]() {
+                if (plain_->entries_.empty()) {
+                    invalidate();
+                }
+            };
+        } else {
+            invalidate();
+        }
+        ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+        plain_->before_put_ = nullptr;
+
+        ASSERT_EQ(1U, plain_->entries_.size());
+        ASSERT_EQ(nullptr, cached());
+        ASSERT_EQ(2, future.get());
+        // Both marks are free
+        ASSERT_TRUE(marker->try_mark(make_data(1)));
+        ASSERT_TRUE(marker->try_mark(make_data(2)));
+        marker->force_unmark(make_data(1));
+        marker->force_unmark(make_data(2));
+    }
+}
+
+TEST_F(near_cache_fill_result_test, leaves_a_key_to_the_read_with_its_mark)
+{
+    near_cache_ = std::make_shared<fill::near_cache_type>(plain_, 16 * 1024);
+    fill other(near_cache_, key_, true);
+
+    auto future = read();
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+    ASSERT_EQ(1U, plain_->entries_.size());
+    ASSERT_EQ(nullptr, cached());
+    ASSERT_EQ(2, future.get());
+
+    arrive(other, 3);
+    ASSERT_EQ(make_data(3), *cached());
 }
 
 TEST_F(near_cache_fill_result_test, fills_once_when_the_call_is_repeated)
