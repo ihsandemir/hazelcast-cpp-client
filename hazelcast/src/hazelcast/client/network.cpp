@@ -2392,6 +2392,8 @@ tls_stream::encrypt(const boost::asio::const_buffer* first,
                 ec = error_of(result);
                 break;
             }
+            // A part only, if the context allows partial writes
+            size = static_cast<std::size_t>(result);
         }
         encrypted += size;
         offset += size;

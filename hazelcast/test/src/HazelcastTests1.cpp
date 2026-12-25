@@ -1701,6 +1701,62 @@ TEST_P(tls_stream_test, tells_the_peer_why_it_refuses_the_certificate)
     }
 }
 
+TEST_P(tls_stream_test, writes_all_if_the_context_allows_partial_writes)
+{
+    // What a user may set on the context: then OpenSSL takes one record of
+    // what it is given, and says how much that was
+    SSL_CTX_set_mode(client_context_.native_handle(),
+                     SSL_MODE_ENABLE_PARTIAL_WRITE);
+    SSL_CTX_set_max_send_fragment(client_context_.native_handle(), 1024);
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    std::vector<unsigned char> sent(100000);
+    for (std::size_t p = 0; p < sent.size(); ++p) {
+        sent[p] = static_cast<unsigned char>(p * 7 + p / 251);
+    }
+    auto at_server = std::async(std::launch::async, [&]() {
+        std::vector<unsigned char> received(sent.size());
+        boost::system::error_code ec;
+        received.resize(
+          boost::asio::read(server_, boost::asio::buffer(received), ec));
+        return received;
+    });
+
+    // some small ones that share a record, and large ones
+    std::vector<boost::asio::const_buffer> rest{ { sent.data(), 10 },
+                                                 { sent.data() + 10, 3000 },
+                                                 { sent.data() + 3010, 40000 },
+                                                 { sent.data() + 43010,
+                                                   sent.size() - 43010 } };
+    std::size_t next = 0;
+    while (next < rest.size() || !client_->all_sent()) {
+        boost::system::error_code ec;
+        auto written = client_->write_some(
+          rest.data() + next, rest.data() + rest.size(), ec);
+        while (next < rest.size() && written >= rest[next].size()) {
+            written -= rest[next++].size();
+        }
+        if (next < rest.size()) {
+            rest[next] += written;
+        }
+        if (ec == boost::asio::error::would_block) {
+            wait_a_little();
+        } else {
+            ASSERT_FALSE(ec) << ec.message();
+        }
+    }
+    // ends the read of the server if it did not get all
+    boost::system::error_code ignored;
+    client_->lowest_layer().shutdown(
+      boost::asio::ip::tcp::socket::shutdown_send, ignored);
+    const auto received = at_server.get();
+    ASSERT_EQ(sent.size(), received.size());
+    ASSERT_TRUE(sent == received);
+}
+
 INSTANTIATE_TEST_SUITE_P(
   tls_versions,
   tls_stream_test,
