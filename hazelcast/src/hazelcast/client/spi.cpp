@@ -1492,13 +1492,15 @@ constexpr int SPINS_PER_GAP = 10;
 } // namespace
 
 bool
-ClientResponseHandler::come_close_together(std::chrono::nanoseconds elapsed,
-                                           int64_t taken,
-                                           std::chrono::microseconds spin)
+ClientResponseHandler::waits_awake(std::chrono::microseconds spin,
+                                   std::chrono::nanoseconds elapsed,
+                                   int64_t taken,
+                                   int64_t pushed_off)
 {
     // Divided as nanoseconds: in whole microseconds a wait of less than ten
     // would leave no gap at all
-    return elapsed < taken * (std::chrono::nanoseconds(spin) / SPINS_PER_GAP);
+    return pushed_off == 0 &&
+           elapsed < taken * (std::chrono::nanoseconds(spin) / SPINS_PER_GAP);
 }
 
 void
@@ -1507,18 +1509,20 @@ ClientResponseHandler::run(int thread_index)
     handler_of_this_thread = this;
     auto& q = *queues_[thread_index];
     std::vector<ResponseEntry> batch;
-    // Whether the responses of this thread came close together lately, found
-    // from the number of them over a few milliseconds
+    // Whether the responses of this thread came close together lately and it
+    // kept its processor, found over a few milliseconds
     const std::chrono::nanoseconds window = std::chrono::milliseconds(4);
     bool close_together = false;
     int64_t taken = 0;
+    auto pushed_off_before = util::times_pushed_off_its_processor();
     auto window_start = std::chrono::steady_clock::now();
     while (true) {
         // Waits awake first, but only while the responses come close
         // together. A sleeping thread costs its waker a system call and the
         // response the time to wake it, which is then more than the wait
         // costs. When the responses come far apart the wait would only use
-        // CPU time.
+        // CPU time, and when all processors are in use it would take that
+        // time from the callers.
         if (close_together) {
             auto spin_until = std::chrono::steady_clock::now() + spin_;
             while (!q.pending.load(std::memory_order_acquire) &&
@@ -1545,7 +1549,10 @@ ClientResponseHandler::run(int thread_index)
         auto now = std::chrono::steady_clock::now();
         auto elapsed = now - window_start;
         if (elapsed >= window) {
-            close_together = come_close_together(elapsed, taken, spin_);
+            auto pushed_off = util::times_pushed_off_its_processor();
+            close_together = waits_awake(
+              spin_, elapsed, taken, pushed_off - pushed_off_before);
+            pushed_off_before = pushed_off;
             taken = 0;
             window_start = now;
         }
