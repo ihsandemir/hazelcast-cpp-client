@@ -586,16 +586,15 @@ PNCounterImpl::get_crdt_operation_target(
         return replicaAddress;
     }
 
-    {
-        std::lock_guard<std::mutex> guard(target_selection_mutex_);
-        replicaAddress = current_target_replica_address_.load();
-        if (!replicaAddress || excluded_addresses.find(*replicaAddress) !=
-                                 excluded_addresses.end()) {
-            current_target_replica_address_ =
-              choose_target_replica(excluded_addresses);
-        }
+    std::lock_guard<std::mutex> guard(target_selection_mutex_);
+    replicaAddress = current_target_replica_address_.load();
+    if (!replicaAddress ||
+        excluded_addresses.find(*replicaAddress) != excluded_addresses.end()) {
+        replicaAddress = choose_target_replica(excluded_addresses);
+        current_target_replica_address_ = replicaAddress;
     }
-    return current_target_replica_address_;
+    // Not what another call has chosen meanwhile, that can be excluded here
+    return replicaAddress;
 }
 
 boost::shared_ptr<member>
