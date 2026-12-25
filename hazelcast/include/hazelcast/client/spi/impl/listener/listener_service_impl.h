@@ -18,8 +18,6 @@
 
 #include <memory>
 #include <vector>
-#include <boost/asio/thread_pool.hpp>
-#include <boost/asio/strand.hpp>
 
 #include "hazelcast/client/connection/ConnectionListener.h"
 #include "hazelcast/client/spi/impl/listener/arrived_event.h"
@@ -29,7 +27,8 @@
 namespace hazelcast {
 namespace util {
 class hz_thread_pool;
-}
+class serial_queue;
+} // namespace util
 namespace client {
 namespace impl {
 class BaseEventHandler;
@@ -109,8 +108,9 @@ private:
 
     void process_event(const arrived_event& event);
 
-    template<typename Executor>
-    void post_events(const Executor& executor,
+    /// @param queue of the events; null if any thread of the pool may handle
+    /// them, beside other events
+    void post_events(util::serial_queue* queue,
                      std::vector<arrived_event>&& events);
 
     void remove_event_handler(
@@ -143,9 +143,11 @@ private:
     serialization::pimpl::SerializationService& serialization_service_;
     logger& logger_;
     connection::ClientConnectionManagerImpl& client_connection_manager_;
+    /// One for each event thread. Before the pool, so they are destroyed
+    /// after it: a thread of the pool still uses a queue after the last
+    /// closure of it returned, and the pool's destructor waits for its threads.
+    std::vector<std::unique_ptr<util::serial_queue>> event_queues_;
     std::unique_ptr<hazelcast::util::hz_thread_pool> event_executor_;
-    std::vector<boost::asio::strand<boost::asio::thread_pool::executor_type>>
-      event_strands_;
     std::unique_ptr<hazelcast::util::hz_thread_pool> registration_executor_;
     std::chrono::milliseconds invocation_timeout_;
     std::chrono::milliseconds invocation_retry_pause_;

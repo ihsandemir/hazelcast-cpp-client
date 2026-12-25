@@ -74,13 +74,7 @@ public:
     /// If work waits and none is started, all threads are busy
     frequent_work_state get_frequent_work_state();
 
-    /** Runs the closure after the delay, or like submit() on a closed pool. */
-    void submit_after(const std::chrono::milliseconds& delay,
-                      boost::executors::work&& closure);
-
     bool try_executing_one();
-
-    boost::asio::thread_pool::executor_type get_executor() const;
 
     /** If the calling thread is one of this pool. */
     bool running_in_this_thread() const;

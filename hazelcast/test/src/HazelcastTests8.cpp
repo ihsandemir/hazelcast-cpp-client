@@ -18,6 +18,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <future>
@@ -990,14 +991,13 @@ protected:
         // Keeps the only thread that runs what follows a call
         auto started = std::make_shared<boost::latch>(1);
         auto dropped = std::make_shared<boost::latch>(1);
-        boost::asio::post(spi::ClientContext(client)
-                            .get_client_execution_service()
-                            .get_user_executor()
-                            .get_executor(),
-                          [started, dropped]() {
-                              started->count_down();
-                              dropped->wait_for(boost::chrono::seconds(60));
-                          });
+        spi::ClientContext(client)
+          .get_client_execution_service()
+          .get_user_executor()
+          .submit([started, dropped]() {
+              started->count_down();
+              dropped->wait_for(boost::chrono::seconds(60));
+          });
         ASSERT_OPEN_EVENTUALLY(*started);
         spi::ClientContext context(client);
         auto last_call = [&]() {
@@ -3097,6 +3097,113 @@ TEST_F(replicated_map_event_test, handler_should_keep_the_name_of_the_map)
     EXPECT_NO_THROW(fire_clear_event(*handler, context.random_uuid()));
 
     EXPECT_EQ("my_map", name_of_event);
+    client.shutdown().get();
+}
+
+/// The order of the events of a key, and what a listener which blocks holds up
+class ClientListenerOrderTest : public ClientTest
+{};
+
+TEST_F(ClientListenerOrderTest, a_blocked_listener_holds_up_only_its_partition)
+{
+    constexpr int EVENT_THREADS = 5;
+    constexpr std::size_t OTHER_KEYS = 20;
+    constexpr int PUTS = 10;
+    constexpr int KEY_A = 0;
+
+    HazelcastServer server(default_server_factory());
+    // Before the client, whose threads use them
+    boost::latch a_blocked(1);
+    boost::latch release(1);
+    boost::latch others(OTHER_KEYS);
+    boost::latch a_all(PUTS);
+    boost::latch joined(1);
+    std::atomic<bool> a_went_on{ false };
+    std::mutex mutex;
+    std::vector<int> a_values;
+
+    auto config = get_config();
+    config.set_property(client_properties::EVENT_THREAD_COUNT,
+                        std::to_string(EVENT_THREADS));
+    auto client = new_client(std::move(config)).get();
+    spi::ClientContext context(client);
+    auto partition_of = [&context](int key) {
+        return context.get_partition_service().get_partition_id(
+          context.get_serialization_service().to_data<int>(key));
+    };
+    // An event thread handles the events of several partitions one after the
+    // other: which ones go together is decided by this remainder. So a listener
+    // which blocks holds up these partitions too.
+    const int blocked = partition_of(KEY_A) % EVENT_THREADS;
+    std::vector<int> other_keys;
+    std::unordered_set<int> other_partitions;
+    for (int key = KEY_A + 1; other_keys.size() < OTHER_KEYS; ++key) {
+        auto partition = partition_of(key);
+        if (partition % EVENT_THREADS != blocked &&
+            other_partitions.insert(partition).second) {
+            other_keys.push_back(key);
+        }
+    }
+
+    auto on_event = [&](const entry_event& event) {
+        if (event.get_key().get<int>().value() != KEY_A) {
+            others.count_down();
+            return;
+        }
+        bool is_first;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            is_first = a_values.empty();
+            a_values.push_back(event.get_value().get<int>().value());
+        }
+        if (is_first) {
+            a_blocked.count_down();
+            release.wait();
+            a_went_on = true;
+        }
+        a_all.count_down();
+    };
+    auto map = client.get_map(get_test_name()).get();
+    map
+      ->add_entry_listener(
+        entry_listener()
+          .on_added([on_event](entry_event&& event) { on_event(event); })
+          .on_updated([on_event](entry_event&& event) { on_event(event); }),
+        true)
+      .get();
+    // A failed assertion must not leave the event thread blocked: the client
+    // waits for it when it ends
+    util::finally release_at_the_end(
+      [&release]() { release.try_count_down(); });
+
+    for (int value = 0; value < PUTS; ++value) {
+        map->put(KEY_A, value).get();
+    }
+    ASSERT_OPEN_EVENTUALLY(a_blocked);
+    for (auto key : other_keys) {
+        map->put(key, key).get();
+    }
+    ASSERT_OPEN_EVENTUALLY(others);
+    ASSERT_FALSE(a_went_on);
+
+    // The events of the member list belong to no partition
+    client.get_cluster().add_membership_listener(
+      membership_listener().on_joined(
+        [&joined](const membership_event&) { joined.try_count_down(); }));
+    HazelcastServer second(default_server_factory());
+    ASSERT_OPEN_EVENTUALLY(joined);
+    ASSERT_FALSE(a_went_on);
+
+    release.count_down();
+    ASSERT_OPEN_EVENTUALLY(a_all);
+    std::vector<int> expected;
+    for (int value = 0; value < PUTS; ++value) {
+        expected.push_back(value);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ASSERT_EQ(expected, a_values);
+    }
     client.shutdown().get();
 }
 

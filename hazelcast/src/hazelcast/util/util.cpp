@@ -2104,38 +2104,10 @@ hz_thread_pool::run_frequent()
     // who submitted it since
 }
 
-void
-hz_thread_pool::submit_after(const std::chrono::milliseconds& delay,
-                             boost::executors::work&& closure)
-{
-    {
-        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
-        if (!closed_) {
-            auto timer =
-              std::make_shared<boost::asio::steady_timer>(*pool_, delay);
-            // the handler owns the timer: destroying a timer cancels it
-            timer->async_wait(
-              [timer, closure](boost::system::error_code ec) mutable {
-                  if (!ec) {
-                      closure();
-                  }
-              });
-            return;
-        }
-    }
-    closure();
-}
-
 bool
 hz_thread_pool::try_executing_one()
 {
     return true;
-}
-
-boost::asio::thread_pool::executor_type
-hz_thread_pool::get_executor() const
-{
-    return pool_->get_executor();
 }
 
 bool
