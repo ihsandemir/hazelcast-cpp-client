@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -50,7 +49,13 @@ public:
     /// futures of it, @see ready_proxy. Two threads on one stripe share its
     /// counts.
     static constexpr std::size_t FUTURE_STRIPES = 64;
-    /// A client keeps this many such futures at most, about 600 bytes each
+    /**
+     * A client keeps this many such futures at most. A future takes 464
+     * bytes, and a proxy which has one takes 528 bytes for the slots of the
+     * stripes: 1 KB for a proxy that one thread asks for, 30 KB for one that
+     * 64 threads or more ask for, and 4.1 MB for a client at most (4,096
+     * proxies with one future each). Measured with glibc on x86-64.
+     */
     static constexpr std::size_t MAX_CACHED_FUTURES = 4096;
 
     explicit ProxyManager(ClientContext& context);
@@ -76,6 +81,8 @@ public:
         auto it = proxies_.find(ns);
         if (it != proxies_.end()) {
             auto proxy_future = it->second;
+            // Another thread may have put it since this one looked: a second
+            // entry would work as well, at the price of its futures
             if (proxy_future.has_value() && !ready_proxies_.contains_key(ns)) {
                 ready_proxies_.put(ns,
                                    std::make_shared<ready_proxy>(
@@ -171,6 +178,13 @@ public:
     /// Called when no thread is left that could run what follows a call
     void release_proxies();
 
+    /// @return the number of futures which the client keeps for the threads
+    /// that ask for a proxy again, @see MAX_CACHED_FUTURES
+    std::size_t cached_future_count() const
+    {
+        return cached_futures_->load(std::memory_order_relaxed);
+    }
+
 private:
     boost::future<void> initialize(
       const std::shared_ptr<ClientProxy>& client_proxy);
@@ -228,7 +242,10 @@ private:
      * the proxy which belongs to the stripe, not on the proxy.
      *
      * A client keeps MAX_CACHED_FUTURES of them at most; the calls beyond that
-     * get a new future each.
+     * get a new future each. The futures are freed with the entry of the
+     * proxy: when the proxy is destroyed, unless a thread reads at that
+     * moment (then with the next proxy that is destroyed), and when the client
+     * shuts down.
      */
     class HAZELCAST_API ready_proxy
     {
@@ -299,12 +316,17 @@ private:
         /// if the client keeps enough of them already
         cached_future* put(std::unique_ptr<cached_future> added);
 
+        /// Reads the number only: when the client keeps enough of them, a
+        /// call writes to nothing which all threads share
+        bool has_room() const;
+
+        /// @return false if the client keeps enough of them already
         bool reserve_future();
 
         template<typename T>
         cached_future* add_future(const ProxyManager& manager)
         {
-            if (!reserve_future()) {
+            if (!has_room()) {
                 return nullptr;
             }
             auto holder =

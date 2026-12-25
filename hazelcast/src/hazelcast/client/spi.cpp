@@ -139,14 +139,23 @@ ProxyManager::ready_proxy::slot_of_this_thread() const
 }
 
 bool
+ProxyManager::ready_proxy::has_room() const
+{
+    return cached_futures_->load(std::memory_order_relaxed) <
+           MAX_CACHED_FUTURES;
+}
+
+bool
 ProxyManager::ready_proxy::reserve_future()
 {
-    if (cached_futures_->fetch_add(1, std::memory_order_relaxed) <
-        MAX_CACHED_FUTURES) {
-        return true;
-    }
-    cached_futures_->fetch_sub(1, std::memory_order_relaxed);
-    return false;
+    auto kept = cached_futures_->load(std::memory_order_relaxed);
+    do {
+        if (kept >= MAX_CACHED_FUTURES) {
+            return false;
+        }
+    } while (!cached_futures_->compare_exchange_weak(
+      kept, kept + 1, std::memory_order_relaxed));
+    return true;
 }
 
 ProxyManager::ready_proxy::cached_future*
@@ -164,6 +173,11 @@ ProxyManager::ready_proxy::put(std::unique_ptr<cached_future> added)
                                            std::memory_order_relaxed)) {
             slots.release();
         }
+    }
+    // Nothing throws from here on: the future is kept with what is reserved
+    // for it, or that is given back
+    if (!reserve_future()) {
+        return nullptr;
     }
     cached_future* other = nullptr;
     if (slot_of_this_thread()->compare_exchange_strong(
@@ -298,7 +312,8 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
         if (it != proxies_.end() && it->second.has_value() &&
             it->second.get() == registeredProxy) {
             proxies_.erase(it);
-            ready_proxies_.remove(objectNamespace);
+            // With its futures, which count for the limit of the client
+            ready_proxies_.remove(objectNamespace, true);
         } else {
             // Another thread destroyed it meanwhile, or the client shuts down
             registeredProxy.reset();

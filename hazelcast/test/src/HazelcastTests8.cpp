@@ -28,6 +28,7 @@
 
 #include <boost/asio.hpp>
 #include <boost/thread/barrier.hpp>
+#include <boost/thread/latch.hpp>
 
 #include <gtest/gtest.h>
 
@@ -69,6 +70,7 @@
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/finally.h>
 #include <hazelcast/util/MurmurHash3.h>
+#include <hazelcast/util/read_section.h>
 #include <hazelcast/util/Util.h>
 
 #include "ClientTest.h"
@@ -4144,6 +4146,47 @@ protected:
     {
         return &future.get();
     }
+
+    /// Whether the thread is given the future which is kept for its stripe
+    static bool gets_kept_future(hazelcast_client& client,
+                                 const std::string& name)
+    {
+        return value_place(client.get_map(name)) ==
+               value_place(client.get_map(name));
+    }
+
+    /// @return what a thread runs: an exception which leaves the body is
+    /// counted, where it would end the test binary
+    template<typename Body>
+    std::function<void()> counting_failures(Body body)
+    {
+        return [this, body]() {
+            try {
+                body();
+            } catch (...) {
+                ++failed_;
+            }
+        };
+    }
+
+    /// Sets the flag and joins the threads however the test ends
+    struct joined_at_end
+    {
+        std::atomic<bool>& done;
+        std::vector<std::thread>& threads;
+
+        ~joined_at_end()
+        {
+            done = true;
+            for (auto& each : threads) {
+                if (each.joinable()) {
+                    each.join();
+                }
+            }
+        }
+    };
+
+    std::atomic<int> failed_{ 0 };
 };
 
 TEST_F(proxy_lookup_test, a_thread_gets_the_same_future_again)
@@ -4167,18 +4210,20 @@ TEST_F(proxy_lookup_test, the_pointers_of_a_thread_do_not_count_on_the_proxy)
     auto client = new_client(get_config()).get();
     const auto name = random_map_name();
     auto map = ask_twice(client, name);
-    client.get_map(name).get();
-    const auto count = map.use_count();
 
     std::vector<std::shared_ptr<imap>> more;
     for (int i = 0; i < 10; ++i) {
         more.push_back(client.get_map(name).get());
     }
 
-    // All threads would write to that one count otherwise
-    ASSERT_EQ(count, map.use_count());
+    // They do not share the count of the proxy, which all threads would
+    // write to otherwise, and those of one thread share one. Not use_count():
+    // a thread of the client may still drop a reference of the creation.
     for (const auto& each : more) {
         ASSERT_EQ(map.get(), each.get());
+        ASSERT_TRUE(map.owner_before(each) || each.owner_before(map));
+        ASSERT_FALSE(more.front().owner_before(each) ||
+                     each.owner_before(more.front()));
     }
     // The proxy lives as long as one of them
     std::weak_ptr<imap> weak = map;
@@ -4211,6 +4256,7 @@ TEST_F(proxy_lookup_test, a_proxy_is_not_given_out_after_shutdown)
     const auto name = random_map_name();
     ask_twice(client, name);
     auto before = client.get_map(name);
+    ASSERT_EQ(value_place(before), value_place(client.get_map(name)));
 
     client.shutdown().get();
 
@@ -4219,6 +4265,8 @@ TEST_F(proxy_lookup_test, a_proxy_is_not_given_out_after_shutdown)
     ASSERT_EQ(name, before.get()->get_name());
 }
 
+// A future that does not keep the proxy alive would pass, too, unless
+// AddressSanitizer reports the use of the proxy
 TEST_F(proxy_lookup_test, a_future_can_be_read_after_the_client_is_destroyed)
 {
     HazelcastServer server(default_server_factory());
@@ -4229,6 +4277,7 @@ TEST_F(proxy_lookup_test, a_future_can_be_read_after_the_client_is_destroyed)
         auto client = new_client(get_config()).get();
         ask_twice(client, name);
         kept = client.get_map(name);
+        ASSERT_EQ(value_place(kept), value_place(client.get_map(name)));
         continued = client.get_map(name).then(
           boost::launch::deferred,
           [](boost::shared_future<std::shared_ptr<imap>> f) {
@@ -4254,6 +4303,8 @@ TEST_F(proxy_lookup_test, every_continuation_of_a_shared_future_runs_once)
     auto client = new_client(get_config()).get();
     const auto name = random_map_name();
     auto map = ask_twice(client, name);
+    // All of them are continuations of the one future of this thread
+    ASSERT_TRUE(gets_kept_future(client, name));
     // A continuation may run after a failed assertion has ended the test
     auto runs = std::make_shared<std::atomic<int>>(0);
     auto count = [runs, name]() {
@@ -4308,7 +4359,7 @@ TEST_F(proxy_lookup_test, a_future_for_another_type_is_not_the_cached_one)
     map->destroy().get();
 }
 
-TEST_F(proxy_lookup_test, a_near_cached_map_is_found_without_its_configuration)
+TEST_F(proxy_lookup_test, a_near_cached_map_has_a_future_of_its_thread_too)
 {
     HazelcastServer server(default_server_factory());
     const auto name = random_map_name();
@@ -4330,6 +4381,8 @@ TEST_F(proxy_lookup_test, a_near_cached_map_is_found_without_its_configuration)
     ASSERT_NE(map.get(), client.get_map(name).get().get());
 }
 
+// The lock of the creation gives all of them one proxy. What the threads do
+// beside it without a lock is checked by a run under ThreadSanitizer only.
 TEST_F(proxy_lookup_test, all_threads_get_the_proxy_which_one_of_them_creates)
 {
     HazelcastServer server(default_server_factory());
@@ -4343,15 +4396,18 @@ TEST_F(proxy_lookup_test, all_threads_get_the_proxy_which_one_of_them_creates)
     for (int i = 0; i < THREADS; ++i) {
         threads.emplace_back([&, i]() {
             start.wait();
-            for (int n = 0; n < 200; ++n) {
-                seen[i].push_back(client.get_map(name).get());
-            }
+            counting_failures([&]() {
+                for (int n = 0; n < 200; ++n) {
+                    seen[i].push_back(client.get_map(name).get());
+                }
+            })();
         });
     }
     for (auto& each : threads) {
         each.join();
     }
 
+    ASSERT_EQ(0, failed_.load());
     auto map = client.get_map(name).get();
     for (const auto& of_thread : seen) {
         for (const auto& each : of_thread) {
@@ -4361,6 +4417,9 @@ TEST_F(proxy_lookup_test, all_threads_get_the_proxy_which_one_of_them_creates)
     map->destroy().get();
 }
 
+// A reader which is given a future or a proxy that was freed is found by
+// AddressSanitizer, a data race in the slots of the futures by a run under
+// ThreadSanitizer: the counts below stay as they are in both cases.
 TEST_F(proxy_lookup_test, threads_ask_while_the_proxy_is_destroyed_and_created)
 {
     HazelcastServer server(default_server_factory());
@@ -4369,18 +4428,23 @@ TEST_F(proxy_lookup_test, threads_ask_while_the_proxy_is_destroyed_and_created)
     ask_twice(client, name);
     std::atomic<bool> done{ false };
     std::atomic<int> wrong{ 0 };
+    std::atomic<int> kept{ 0 };
 
     std::vector<std::thread> readers;
+    joined_at_end at_end{ done, readers };
     for (int i = 0; i < 4; ++i) {
-        readers.emplace_back([&]() {
+        readers.emplace_back(counting_failures([&]() {
             while (!done) {
                 auto future = client.get_map(name);
                 auto map = future.get();
                 if (!map || map->get_name() != name) {
                     ++wrong;
                 }
+                if (value_place(future) == value_place(client.get_map(name))) {
+                    ++kept;
+                }
             }
-        });
+        }));
     }
     for (int i = 0; i < 100; ++i) {
         client.get_map(name).get()->destroy().get();
@@ -4390,7 +4454,10 @@ TEST_F(proxy_lookup_test, threads_ask_while_the_proxy_is_destroyed_and_created)
         each.join();
     }
 
+    ASSERT_EQ(0, failed_.load());
     ASSERT_EQ(0, wrong.load());
+    // The readers had the futures of their stripes between the removals
+    ASSERT_LT(0, kept.load());
     client.get_map(name).get()->destroy().get();
 }
 
@@ -4414,7 +4481,7 @@ TEST_F(proxy_lookup_test, a_client_keeps_a_bounded_number_of_futures)
 
     // One after the other: each new thread has the next stripe
     for (std::size_t t = 0; t < STRIPES; ++t) {
-        std::thread([&]() {
+        std::thread(counting_failures([&]() {
             for (std::size_t i = 0; i < maps; ++i) {
                 const auto name = prefix + std::to_string(i);
                 auto first = client.get_map(name);
@@ -4429,15 +4496,223 @@ TEST_F(proxy_lookup_test, a_client_keeps_a_bounded_number_of_futures)
                     ++not_kept;
                 }
             }
-        }).join();
+        }))
+          .join();
     }
 
+    ASSERT_EQ(0, failed_.load());
     ASSERT_EQ(0U, wrong);
     ASSERT_EQ(LIMIT, kept.size());
     ASSERT_EQ(STRIPES * maps - LIMIT, not_kept);
+    auto& manager = spi::ClientContext(client).get_proxy_manager();
+    ASSERT_EQ(LIMIT, manager.cached_future_count());
+    proxies.push_back(ask_twice(client, prefix));
+    ASSERT_FALSE(gets_kept_future(client, prefix));
+    ASSERT_EQ(LIMIT, manager.cached_future_count());
+
+    // The futures of a destroyed proxy make room for others
     for (auto& each : proxies) {
         each->destroy().get();
     }
+    const auto keeps_a_future = [&]() {
+        const auto name = random_map_name();
+        auto map = ask_twice(client, name);
+        const auto is_kept = gets_kept_future(client, name);
+        map->destroy().get();
+        return is_kept;
+    };
+    // A removal beside a thread of the client which reads leaves its entry
+    // to the next removal, so each try makes one
+    ASSERT_EQ_EVENTUALLY_WITH_TIMEOUT(true, keeps_a_future(), 20);
+    ASSERT_LE(manager.cached_future_count(), STRIPES);
+}
+
+TEST_F(proxy_lookup_test, the_threads_of_a_stripe_share_its_future)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto& manager = spi::ClientContext(client).get_proxy_manager();
+    constexpr auto STRIPES = spi::ProxyManager::FUTURE_STRIPES;
+    const auto name = random_map_name();
+    ask_twice(client, name);
+
+    // One after the other: thread STRIPES has the stripe of thread 0 again
+    std::vector<boost::shared_future<std::shared_ptr<imap>>> one_by_one;
+    for (std::size_t t = 0; t <= STRIPES; ++t) {
+        std::thread(counting_failures(
+                      [&]() { one_by_one.push_back(client.get_map(name)); }))
+          .join();
+    }
+    ASSERT_EQ(0, failed_.load());
+    std::unordered_set<const void*> places;
+    for (const auto& each : one_by_one) {
+        places.insert(value_place(each));
+    }
+    ASSERT_EQ(value_place(one_by_one.front()), value_place(one_by_one.back()));
+    ASSERT_EQ(STRIPES, places.size());
+    ASSERT_EQ(STRIPES, manager.cached_future_count());
+
+    // Two threads of each stripe at the same time. For a map which was asked
+    // for twice both may add the future of the stripe, and one of them is
+    // first. For a map which was asked for once, several may note that it is
+    // asked for again, and the futures which the first ones get must stay.
+    constexpr std::size_t THREADS = 2 * STRIPES;
+    constexpr std::size_t MAPS = 20;
+    std::vector<std::string> asked_twice, asked_once;
+    for (std::size_t m = 0; m < MAPS; ++m) {
+        asked_twice.push_back(random_map_name());
+        ask_twice(client, asked_twice.back());
+        asked_once.push_back(random_map_name());
+        client.get_map(asked_once.back()).get();
+    }
+    using futures = std::vector<boost::shared_future<std::shared_ptr<imap>>>;
+    std::vector<futures> of_twice(THREADS, futures(MAPS));
+    std::vector<futures> of_once(THREADS, futures(MAPS));
+    std::vector<futures> of_once_later(THREADS, futures(MAPS));
+    boost::barrier start(THREADS);
+    std::vector<std::thread> threads;
+    for (std::size_t t = 0; t < THREADS; ++t) {
+        threads.emplace_back([&, t]() {
+            for (std::size_t m = 0; m < MAPS; ++m) {
+                start.wait();
+                counting_failures(
+                  [&]() { of_twice[t][m] = client.get_map(asked_twice[m]); })();
+                start.wait();
+                counting_failures([&]() {
+                    client.get_map(asked_once[m]);
+                    of_once[t][m] = client.get_map(asked_once[m]);
+                })();
+                start.wait();
+                counting_failures([&]() {
+                    of_once_later[t][m] = client.get_map(asked_once[m]);
+                })();
+            }
+        });
+    }
+    for (auto& each : threads) {
+        each.join();
+    }
+
+    ASSERT_EQ(0, failed_.load());
+    for (std::size_t m = 0; m < MAPS; ++m) {
+        std::unordered_set<const void*> of_map_twice, of_map_once;
+        for (std::size_t t = 0; t < THREADS; ++t) {
+            of_map_twice.insert(value_place(of_twice[t][m]));
+            of_map_once.insert(value_place(of_once_later[t][m]));
+            ASSERT_EQ(value_place(of_once[t][m]),
+                      value_place(of_once_later[t][m]));
+        }
+        ASSERT_EQ(STRIPES, of_map_twice.size());
+        ASSERT_EQ(STRIPES, of_map_once.size());
+    }
+    // The thread which was second gave back what it had reserved
+    ASSERT_EQ(STRIPES * (1 + 2 * MAPS), manager.cached_future_count());
+}
+
+/// Threads which have read and stay. The more a process has, the more rarely
+/// a removal looks for what it may free, unless it is told to.
+class idle_reader_threads
+{
+public:
+    explicit idle_reader_threads(std::size_t count)
+      : reading_(count)
+    {
+        for (std::size_t i = 0; i < count; ++i) {
+            threads_.emplace_back([this]() {
+                {
+                    util::read_section section;
+                }
+                reading_.count_down();
+                stop_.wait();
+            });
+        }
+        reading_.wait();
+    }
+
+    ~idle_reader_threads()
+    {
+        stop_.count_down();
+        for (auto& each : threads_) {
+            each.join();
+        }
+    }
+
+private:
+    boost::latch reading_;
+    boost::latch stop_{ 1 };
+    std::vector<std::thread> threads_;
+};
+
+TEST_F(proxy_lookup_test, a_destroyed_proxy_is_freed_with_its_futures)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto& manager = spi::ClientContext(client).get_proxy_manager();
+    idle_reader_threads readers(64);
+    std::vector<std::weak_ptr<imap>> destroyed;
+
+    for (int i = 0; i < 8; ++i) {
+        const auto name = random_map_name();
+        auto map = ask_twice(client, name);
+        ASSERT_TRUE(gets_kept_future(client, name));
+        destroyed.push_back(map);
+        map->destroy().get();
+    }
+    // A removal beside a thread of the client which reads leaves its entry
+    // to the next one
+    ask_twice(client, random_map_name())->destroy().get();
+
+    // The leak check of the sanitizer is off in the builds of the tests, and
+    // a future which is not freed keeps its proxy
+    for (const auto& each : destroyed) {
+        ASSERT_TRUE_EVENTUALLY(each.expired());
+    }
+    ASSERT_EQ(0U, manager.cached_future_count());
+}
+
+TEST_F(proxy_lookup_test, the_futures_of_a_thread_do_not_keep_a_proxy_for_ever)
+{
+    HazelcastServer server(default_server_factory());
+    std::weak_ptr<imap> shut_down;
+    {
+        auto client = new_client(get_config()).get();
+        const auto name = random_map_name();
+        auto map = ask_twice(client, name);
+        ASSERT_TRUE(gets_kept_future(client, name));
+        shut_down = map;
+        client.shutdown().get();
+    }
+
+    // The leak check of the sanitizer is off in the builds of the tests
+    ASSERT_TRUE_EVENTUALLY(shut_down.expired());
+}
+
+TEST_F(proxy_lookup_test, objects_of_one_name_are_told_apart_by_their_service)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+    client.get_queue(name).get();
+    auto queue = client.get_queue(name).get();
+
+    auto map_again = client.get_map(name);
+    auto queue_again = client.get_queue(name);
+
+    ASSERT_EQ(map.get(), map_again.get().get());
+    ASSERT_EQ(queue.get(), queue_again.get().get());
+    ASSERT_NE(static_cast<const void*>(map.get()),
+              static_cast<const void*>(queue.get()));
+    ASSERT_EQ(value_place(map_again), value_place(client.get_map(name)));
+    ASSERT_EQ(value_place(queue_again), value_place(client.get_queue(name)));
+
+    // One is destroyed, the other one stays
+    queue->destroy().get();
+    ASSERT_EQ(value_place(map_again), value_place(client.get_map(name)));
+    auto new_queue = client.get_queue(name).get();
+    ASSERT_NE(queue.get(), new_queue.get());
+    new_queue->destroy().get();
+    map->destroy().get();
 }
 
 TEST_F(IssueTest, testIssue753)

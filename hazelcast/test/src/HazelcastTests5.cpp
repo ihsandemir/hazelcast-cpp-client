@@ -5638,6 +5638,34 @@ TEST(sharded_map_test, removals_beside_many_readers_free_the_values_in_groups)
     ASSERT_GT(500U, most);
 }
 
+TEST(sharded_map_test, a_removal_which_frees_now_does_not_wait_for_others)
+{
+    const int count = 12;
+    idle_readers readers(200);
+    util::sharded_map<int, int> map;
+    std::vector<std::weak_ptr<int>> values;
+    for (int i = 0; i < count; ++i) {
+        auto value = std::make_shared<int>(i);
+        values.push_back(value);
+        map.put(i, std::move(value));
+    }
+
+    for (int i = 0; i < count - 2; ++i) {
+        map.remove(i, true);
+        ASSERT_TRUE(values[i].expired());
+    }
+
+    // Beside a thread which reads, the value stays for the next removal
+    {
+        util::read_section section;
+        map.remove(count - 2, true);
+        ASSERT_FALSE(values[count - 2].expired());
+    }
+    map.remove(count - 1, true);
+    ASSERT_TRUE(values[count - 2].expired());
+    ASSERT_TRUE(values[count - 1].expired());
+}
+
 TEST(sharded_map_test, is_read_while_other_threads_write)
 {
     const int keys = 500;
