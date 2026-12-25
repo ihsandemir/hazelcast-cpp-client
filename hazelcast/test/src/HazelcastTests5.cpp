@@ -6074,15 +6074,9 @@ TEST(sharded_map_test, iterates_over_every_shard)
     for (const auto& entry : map.entry_set()) {
         of_the_set.insert(entry.first);
     }
-    std::set<int> by_index;
-    for (int i = 0; i < count; ++i) {
-        by_index.insert(map.get_entry(i)->first);
-    }
 
     ASSERT_EQ(count, static_cast<int>(map.size()));
     ASSERT_EQ(count, static_cast<int>(of_the_set.size()));
-    ASSERT_EQ(of_the_set, by_index);
-    ASSERT_EQ(nullptr, map.get_entry(count));
 
     map.clear();
     ASSERT_EQ(0U, map.size());

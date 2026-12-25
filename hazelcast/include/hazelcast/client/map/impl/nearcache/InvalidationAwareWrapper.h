@@ -63,14 +63,6 @@ public:
         return near_cache_->get_name();
     }
 
-    std::shared_ptr<V> get(const std::shared_ptr<K>& key) override
-    {
-        if (is_removed(key->get_partition_hash())) {
-            return nullptr;
-        }
-        return near_cache_->get(key);
-    }
-
     const std::shared_ptr<V>* find(
       const serialization::pimpl::lookup_key& key) override
     {

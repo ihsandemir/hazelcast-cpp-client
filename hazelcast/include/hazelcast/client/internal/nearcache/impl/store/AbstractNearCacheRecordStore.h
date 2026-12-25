@@ -135,8 +135,7 @@ public:
         }
         on_record_access(*found, now);
         near_cache_stats_->increment_hits();
-        auto& value = (*found)->value();
-        return BOOST_LIKELY(value != nullptr) ? &value : null_value();
+        return &(*found)->value();
     }
 
     void put(const std::shared_ptr<KS>& key,
@@ -271,12 +270,6 @@ protected:
        std::unique_ptr<R>();
                                 }
     */
-
-    /// What find returns for a record without a value
-    virtual const std::shared_ptr<V>* null_value()
-    {
-        return &NearCache<K, V>::NULL_OBJECT;
-    }
 
     virtual std::shared_ptr<R> put_record(
       const std::shared_ptr<KS>& /* key */,
