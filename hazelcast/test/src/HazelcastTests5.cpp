@@ -15,6 +15,9 @@
  */
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -23,6 +26,7 @@
 #include <ostream>
 #include <regex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -73,6 +77,7 @@
 #include "hazelcast/util/read_section.h"
 #include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/striped_counter.h"
+#include "hazelcast/util/thread_blocks.h"
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
@@ -6378,6 +6383,409 @@ TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
 
     ASSERT_EQ(static_cast<size_t>(threads * keys_per_thread / 2), map.size());
     ASSERT_EQ(map.size(), map.entry_set().size());
+}
+
+namespace {
+/// Runs the body on a thread of its own: that has no block when it begins
+template<typename Body>
+void
+on_new_thread(Body body)
+{
+    std::thread(std::move(body)).join();
+}
+
+/// Constructed before its thread has a block, it is destroyed after the thread
+/// gave its blocks away
+struct allocating_at_thread_end
+{
+    ~allocating_at_thread_end()
+    {
+        util::thread_blocks::release(early);
+        void* late = util::thread_blocks::allocate(300);
+        std::memset(late, 1, 300);
+        util::thread_blocks::release(late);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+    }
+
+    void* early{ nullptr };
+};
+
+/// What a new thread finds of the blocks of the threads which ended before it
+std::size_t
+blocks_left_for_a_new_thread()
+{
+    std::size_t left = 0;
+    on_new_thread([&left] {
+        // Makes the thread take what the ended threads had
+        void* block = util::thread_blocks::allocate(900);
+        left = util::thread_blocks::kept_by_this_thread() +
+               util::thread_blocks::returned_to_this_thread();
+        util::thread_blocks::release(block);
+    });
+    return left;
+}
+} // namespace
+
+TEST(thread_blocks_test, a_thread_gets_its_freed_block_again)
+{
+    on_new_thread([] {
+        void* first = util::thread_blocks::allocate(100);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(first);
+        EXPECT_EQ(1U, util::thread_blocks::kept_by_this_thread());
+
+        void* second = util::thread_blocks::allocate(100);
+
+        EXPECT_EQ(first, second);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(second);
+    });
+}
+
+TEST(thread_blocks_test, a_block_is_not_given_to_a_larger_size)
+{
+    on_new_thread([] {
+        void* small = util::thread_blocks::allocate(100);
+        util::thread_blocks::release(small);
+
+        void* large = util::thread_blocks::allocate(100 + 64);
+
+        EXPECT_NE(small, large);
+        EXPECT_EQ(1U, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(large);
+    });
+}
+
+TEST(thread_blocks_test, a_block_has_room_for_its_size)
+{
+    on_new_thread([] {
+        const std::size_t largest = util::thread_blocks::MAX_SIZE;
+        for (std::size_t size = 1; size <= largest + 70; ++size) {
+            // The address sanitizer finds a block which is too short; without
+            // it, the bytes of a second block may show that
+            auto* first =
+              static_cast<unsigned char*>(util::thread_blocks::allocate(size));
+            auto* second =
+              static_cast<unsigned char*>(util::thread_blocks::allocate(size));
+            std::memset(first, 0x5a, size);
+            std::memset(second, 0xa5, size);
+            EXPECT_EQ(0x5a, first[0]) << size;
+            EXPECT_EQ(0x5a, first[size - 1]) << size;
+            EXPECT_EQ(0U,
+                      reinterpret_cast<std::uintptr_t>(first) %
+                        alignof(std::max_align_t))
+              << size;
+            util::thread_blocks::release(first);
+            util::thread_blocks::release(second);
+        }
+    });
+}
+
+TEST(thread_blocks_test, another_thread_hands_a_block_back)
+{
+    on_new_thread([] {
+        void* block = util::thread_blocks::allocate(300);
+        on_new_thread([block] {
+            util::thread_blocks::release(block);
+            EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        });
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());
+
+        void* again = util::thread_blocks::allocate(300);
+
+        EXPECT_EQ(block, again);
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+        util::thread_blocks::release(again);
+    });
+}
+
+TEST(thread_blocks_test, blocks_of_several_sizes_come_back_together)
+{
+    on_new_thread([] {
+        void* small = util::thread_blocks::allocate(100);
+        void* medium = util::thread_blocks::allocate(300);
+        void* large = util::thread_blocks::allocate(700);
+        on_new_thread([=] {
+            util::thread_blocks::release(small);
+            util::thread_blocks::release(medium);
+            util::thread_blocks::release(large);
+        });
+        EXPECT_EQ(3U, util::thread_blocks::returned_to_this_thread());
+
+        EXPECT_EQ(medium, util::thread_blocks::allocate(300));
+
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+        EXPECT_EQ(2U, util::thread_blocks::kept_by_this_thread());
+        EXPECT_EQ(large, util::thread_blocks::allocate(700));
+        EXPECT_EQ(small, util::thread_blocks::allocate(100));
+        util::thread_blocks::release(small);
+        util::thread_blocks::release(medium);
+        util::thread_blocks::release(large);
+    });
+}
+
+TEST(thread_blocks_test, a_thread_keeps_a_bounded_number_of_blocks)
+{
+    on_new_thread([] {
+        const std::size_t limit = util::thread_blocks::MAX_KEPT;
+        std::vector<void*> blocks;
+        for (std::size_t i = 0; i < limit + 10; ++i) {
+            blocks.push_back(util::thread_blocks::allocate(200));
+        }
+
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            util::thread_blocks::release(blocks[i]);
+            EXPECT_EQ((std::min)(i + 1, limit),
+                      util::thread_blocks::kept_by_this_thread());
+        }
+    });
+}
+
+TEST(thread_blocks_test, other_threads_hand_a_bounded_number_of_blocks_back)
+{
+    on_new_thread([] {
+        const std::size_t limit = util::thread_blocks::MAX_RETURNED;
+        const std::size_t kept_limit = util::thread_blocks::MAX_KEPT;
+        std::vector<void*> blocks;
+        for (std::size_t i = 0; i < limit + 10; ++i) {
+            blocks.push_back(util::thread_blocks::allocate(200));
+        }
+        on_new_thread([&blocks] {
+            for (void* each : blocks) {
+                util::thread_blocks::release(each);
+            }
+        });
+        EXPECT_EQ(limit, util::thread_blocks::returned_to_this_thread());
+
+        // With what it took, the thread makes room for as many again
+        void* taken = util::thread_blocks::allocate(200);
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+        EXPECT_EQ((std::min)(limit, kept_limit) - 1,
+                  util::thread_blocks::kept_by_this_thread());
+        blocks.clear();
+        blocks.push_back(taken);
+        for (std::size_t i = 0; i < limit + 10; ++i) {
+            // Of another size, so that the thread does not use what it keeps
+            blocks.push_back(util::thread_blocks::allocate(500));
+        }
+        on_new_thread([&blocks] {
+            for (void* each : blocks) {
+                util::thread_blocks::release(each);
+            }
+        });
+        EXPECT_EQ(limit, util::thread_blocks::returned_to_this_thread());
+    });
+}
+
+TEST(thread_blocks_test, a_thread_frees_what_comes_back_beyond_what_it_keeps)
+{
+    on_new_thread([] {
+        const std::size_t limit = util::thread_blocks::MAX_KEPT;
+        std::vector<void*> own;
+        std::vector<void*> handed_back;
+        for (std::size_t i = 0; i < limit; ++i) {
+            own.push_back(util::thread_blocks::allocate(200));
+        }
+        for (int i = 0; i < 20; ++i) {
+            handed_back.push_back(util::thread_blocks::allocate(500));
+        }
+        for (void* each : own) {
+            util::thread_blocks::release(each);
+        }
+        on_new_thread([&handed_back] {
+            for (void* each : handed_back) {
+                util::thread_blocks::release(each);
+            }
+        });
+        EXPECT_EQ(20U, util::thread_blocks::returned_to_this_thread());
+
+        void* block = util::thread_blocks::allocate(500);
+
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+        EXPECT_EQ(limit, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(block);
+    });
+}
+
+TEST(thread_blocks_test, a_block_above_the_largest_size_is_not_kept)
+{
+    on_new_thread([] {
+        const std::size_t largest = util::thread_blocks::MAX_SIZE;
+        void* kept = util::thread_blocks::allocate(largest);
+        void* too_large = util::thread_blocks::allocate(largest + 1);
+        std::memset(too_large, 1, largest + 1);
+
+        util::thread_blocks::release(too_large);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(kept);
+        EXPECT_EQ(1U, util::thread_blocks::kept_by_this_thread());
+
+        void* from_another_thread = util::thread_blocks::allocate(largest + 1);
+        on_new_thread([from_another_thread] {
+            util::thread_blocks::release(from_another_thread);
+        });
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+    });
+}
+
+TEST(thread_blocks_test, a_block_outlives_the_thread_which_allocated_it)
+{
+    unsigned char* block = nullptr;
+    on_new_thread([&block] {
+        block = static_cast<unsigned char*>(util::thread_blocks::allocate(300));
+        std::memset(block, 7, 300);
+    });
+    ASSERT_EQ(7, block[0]);
+    ASSERT_EQ(7, block[299]);
+
+    // Nobody waits for it: it is freed and not handed back
+    on_new_thread([block] { util::thread_blocks::release(block); });
+
+    ASSERT_EQ(0U, blocks_left_for_a_new_thread());
+}
+
+TEST(thread_blocks_test, what_is_freed_late_takes_no_room_of_the_next_thread)
+{
+    std::vector<void*> blocks;
+    on_new_thread([&blocks] {
+        const std::size_t limit = util::thread_blocks::MAX_RETURNED;
+        for (std::size_t i = 0; i < limit; ++i) {
+            blocks.push_back(util::thread_blocks::allocate(300));
+        }
+    });
+    on_new_thread([&blocks] {
+        for (void* each : blocks) {
+            util::thread_blocks::release(each);
+        }
+    });
+
+    // The next thread has the lists of the one which ended
+    on_new_thread([] {
+        void* block = util::thread_blocks::allocate(300);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        on_new_thread([block] { util::thread_blocks::release(block); });
+        EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());
+    });
+}
+
+TEST(thread_blocks_test, a_thread_which_ends_frees_the_blocks_it_has)
+{
+    on_new_thread([] {
+        void* kept = util::thread_blocks::allocate(100);
+        void* handed_back = util::thread_blocks::allocate(300);
+        util::thread_blocks::release(kept);
+        on_new_thread(
+          [handed_back] { util::thread_blocks::release(handed_back); });
+        EXPECT_EQ(1U, util::thread_blocks::kept_by_this_thread());
+        EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());
+    });
+
+    ASSERT_EQ(0U, blocks_left_for_a_new_thread());
+}
+
+TEST(thread_blocks_test, a_new_thread_takes_the_place_of_one_which_ended)
+{
+    auto have_a_block = [] {
+        util::thread_blocks::release(util::thread_blocks::allocate(100));
+    };
+    on_new_thread(have_a_block);
+    const auto before = util::thread_blocks::most_threads();
+
+    for (int i = 0; i < 20; ++i) {
+        on_new_thread(have_a_block);
+    }
+    ASSERT_EQ(before, util::thread_blocks::most_threads());
+}
+
+TEST(thread_blocks_test, an_object_of_an_ending_thread_allocates_and_frees)
+{
+    on_new_thread([] {
+        static thread_local allocating_at_thread_end at_end;
+        at_end.early = util::thread_blocks::allocate(300);
+    });
+
+    ASSERT_EQ(0U, blocks_left_for_a_new_thread());
+}
+
+TEST(thread_blocks_test, every_block_has_one_user_while_threads_exchange_them)
+{
+    struct in_use
+    {
+        unsigned char* block;
+        std::size_t size;
+        unsigned char mark;
+    };
+    const int owners = 4;
+    const int blocks_per_owner = 20000;
+    std::mutex mutex;
+    std::vector<in_use> handed_over;
+    std::atomic<int> owners_left{ owners };
+    std::atomic<int> overwritten{ 0 };
+    auto check_and_free = [&overwritten](const in_use& used) {
+        for (std::size_t i = 0; i < used.size; ++i) {
+            if (used.block[i] != used.mark) {
+                ++overwritten;
+                break;
+            }
+        }
+        util::thread_blocks::release(used.block);
+    };
+    std::vector<std::thread> threads;
+    for (int owner = 0; owner < owners; ++owner) {
+        threads.emplace_back([&, owner] {
+            std::vector<in_use> own;
+            for (int i = 0; i < blocks_per_owner; ++i) {
+                const std::size_t size = 40 + 64 * ((i + owner) % 5);
+                in_use used{ static_cast<unsigned char*>(
+                               util::thread_blocks::allocate(size)),
+                             size,
+                             static_cast<unsigned char>(owner * 50 + i % 50) };
+                std::memset(used.block, used.mark, size);
+                if (i % 3 == 0) {
+                    own.push_back(used);
+                } else {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    handed_over.push_back(used);
+                }
+                if (own.size() == 8) {
+                    for (const auto& each : own) {
+                        check_and_free(each);
+                    }
+                    own.clear();
+                }
+            }
+            for (const auto& each : own) {
+                check_and_free(each);
+            }
+            --owners_left;
+        });
+    }
+    for (int i = 0; i < owners; ++i) {
+        threads.emplace_back([&] {
+            for (;;) {
+                std::vector<in_use> taken;
+                bool was_last;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    was_last = owners_left == 0;
+                    taken.swap(handed_over);
+                }
+                for (const auto& each : taken) {
+                    check_and_free(each);
+                }
+                if (was_last && taken.empty()) {
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& each : threads) {
+        each.join();
+    }
+
+    ASSERT_EQ(0, overwritten.load());
+    ASSERT_EQ(0U, blocks_left_for_a_new_thread());
 }
 
 namespace {

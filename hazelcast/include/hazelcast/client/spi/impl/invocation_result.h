@@ -31,6 +31,7 @@
 #include "hazelcast/util/export.h"
 #include "hazelcast/util/hz_thread_pool.h"
 #include "hazelcast/util/lifetime_guard.h"
+#include "hazelcast/util/thread_blocks.h"
 
 namespace hazelcast {
 namespace client {
@@ -944,8 +945,11 @@ boost::shared_ptr<decoded_invocation_result<T, Decoder>>
 make_decoded_result(Decoder decoder,
                     std::shared_ptr<util::lifetime_guard> guard)
 {
-    return boost::make_shared<decoded_invocation_result<T, Decoder>>(
-      std::move(decoder), std::move(guard));
+    using result = decoded_invocation_result<T, Decoder>;
+    return boost::allocate_shared<result>(
+      util::thread_block_allocator<result>(),
+      std::move(decoder),
+      std::move(guard));
 }
 
 /// For a caller which reads the response itself

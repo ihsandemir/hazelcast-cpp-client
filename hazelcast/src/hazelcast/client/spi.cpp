@@ -2830,8 +2830,12 @@ ClientInvocation::create(
   const std::string& object_name,
   int partition_id)
 {
-    return std::make_shared<make_shared_enabler>(
-      client_context, std::move(client_message), object_name, partition_id);
+    return std::allocate_shared<make_shared_enabler>(
+      util::thread_block_allocator<make_shared_enabler>(),
+      client_context,
+      std::move(client_message),
+      object_name,
+      partition_id);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2841,11 +2845,13 @@ ClientInvocation::create(
   const std::string& object_name,
   const std::shared_ptr<connection::Connection>& connection)
 {
-    return std::make_shared<make_shared_enabler>(client_context,
-                                                 std::move(client_message),
-                                                 object_name,
-                                                 UNASSIGNED_PARTITION,
-                                                 connection);
+    return std::allocate_shared<make_shared_enabler>(
+      util::thread_block_allocator<make_shared_enabler>(),
+      client_context,
+      std::move(client_message),
+      object_name,
+      UNASSIGNED_PARTITION,
+      connection);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2855,7 +2861,8 @@ ClientInvocation::create(
   const std::string& object_name,
   boost::uuids::uuid uuid)
 {
-    return std::make_shared<make_shared_enabler>(
+    return std::allocate_shared<make_shared_enabler>(
+      util::thread_block_allocator<make_shared_enabler>(),
       client_context,
       std::move(client_message),
       object_name,
@@ -2870,8 +2877,12 @@ ClientInvocation::create(spi::ClientContext& client_context,
                          const std::string& object_name,
                          int partition_id)
 {
-    return std::make_shared<make_shared_enabler>(
-      client_context, std::move(client_message), object_name, partition_id);
+    return std::allocate_shared<make_shared_enabler>(
+      util::thread_block_allocator<make_shared_enabler>(),
+      client_context,
+      std::move(client_message),
+      object_name,
+      partition_id);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2881,11 +2892,13 @@ ClientInvocation::create(
   const std::string& object_name,
   const std::shared_ptr<connection::Connection>& connection)
 {
-    return std::make_shared<make_shared_enabler>(client_context,
-                                                 std::move(client_message),
-                                                 object_name,
-                                                 UNASSIGNED_PARTITION,
-                                                 connection);
+    return std::allocate_shared<make_shared_enabler>(
+      util::thread_block_allocator<make_shared_enabler>(),
+      client_context,
+      std::move(client_message),
+      object_name,
+      UNASSIGNED_PARTITION,
+      connection);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2894,7 +2907,8 @@ ClientInvocation::create(spi::ClientContext& client_context,
                          const std::string& object_name,
                          boost::uuids::uuid uuid)
 {
-    return std::make_shared<make_shared_enabler>(
+    return std::allocate_shared<make_shared_enabler>(
+      util::thread_block_allocator<make_shared_enabler>(),
       client_context,
       std::move(client_message),
       object_name,
