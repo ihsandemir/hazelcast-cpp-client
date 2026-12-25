@@ -33,6 +33,7 @@ class serial_queue
 public:
     explicit serial_queue(hz_thread_pool& pool)
       : pool_(pool)
+      , run_closure_([this]() { run(); })
     {
     }
 
@@ -71,7 +72,8 @@ private:
     bool hand_over()
     {
         try {
-            boost::executors::work run_closure([this]() { run(); });
+            // The pool moves from what it gets, so it gets a copy
+            boost::executors::work run_closure(run_closure_);
             return pool_.try_submit(run_closure);
         } catch (...) {
             // Or no later submit would hand the queue over any more
@@ -117,6 +119,9 @@ private:
     }
 
     hz_thread_pool& pool_;
+    /// What the pool runs for the queue. Made once: a copy shares the closure
+    /// and allocates nothing.
+    const boost::executors::work run_closure_;
     std::mutex mutex_;
     std::deque<boost::executors::work> waiting_;
     /// Whether the pool has the queue, or a thread is about to hand it over:

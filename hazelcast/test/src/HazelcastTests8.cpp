@@ -3193,6 +3193,12 @@ TEST_F(ClientListenerOrderTest, a_blocked_listener_holds_up_only_its_partition)
     HazelcastServer second(default_server_factory());
     ASSERT_OPEN_EVENTUALLY(joined);
     ASSERT_FALSE(a_went_on);
+    {
+        // One at a time: the events of the key that followed wait for the
+        // first one
+        std::lock_guard<std::mutex> lock(mutex);
+        ASSERT_EQ(1U, a_values.size());
+    }
 
     release.count_down();
     ASSERT_OPEN_EVENTUALLY(a_all);

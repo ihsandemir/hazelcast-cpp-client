@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -347,6 +348,42 @@ TEST(timer_thread_test, work_scheduled_after_close_runs_on_the_caller)
 
     ASSERT_TRUE(ran);
     ASSERT_EQ(std::this_thread::get_id(), ran_on);
+}
+
+TEST(timer_thread_test, delayed_work_runs_beside_a_stream_of_frequent_work)
+{
+    std::atomic<bool> ran{ false };
+    std::atomic<bool> ran_beside{ false };
+    // Shorter than the wait for the end, so the stream ends in any case
+    auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(100);
+    boost::latch stream_runs(1);
+    boost::latch done(1);
+    util::hz_thread_pool pool(1);
+    util::timer_thread timers;
+    // Each run submits the next one, so there is always some
+    std::function<void()> next = [&]() {
+        stream_runs.try_count_down();
+        if (ran || std::chrono::steady_clock::now() > deadline) {
+            ran_beside = ran.load();
+            done.count_down();
+            return;
+        }
+        pool.submit_frequent([&next]() { next(); });
+    };
+
+    pool.submit_frequent([&next]() { next(); });
+    // The only thread of the pool is in the stream when the timer expires
+    bool stream_started = opens_eventually(stream_runs);
+    timers.submit_after(
+      pool, std::chrono::milliseconds(1), [&ran]() { ran = true; });
+    bool finished = opens_eventually(done);
+    timers.close();
+    pool.close();
+
+    ASSERT_TRUE(stream_started);
+    ASSERT_TRUE(finished);
+    ASSERT_TRUE(ran_beside);
 }
 
 // The race is not forced: many rounds make it likely, not certain.
