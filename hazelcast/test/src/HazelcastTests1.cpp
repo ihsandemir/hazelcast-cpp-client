@@ -4255,6 +4255,34 @@ TEST(HzThreadPoolTest, submit_on_a_closed_pool_runs_the_work)
     ASSERT_TRUE(ran);
 }
 
+TEST(HzThreadPoolTest, try_submit_on_a_closed_pool_runs_nothing)
+{
+    util::hz_thread_pool pool(1);
+    pool.close();
+    std::atomic<bool> ran{ false };
+    boost::executors::work work([&ran]() { ran = true; });
+    ASSERT_FALSE(pool.try_submit(work));
+    ASSERT_FALSE(ran);
+}
+
+TEST(HzThreadPoolTest, try_submit_runs_the_work_on_a_thread_of_the_pool)
+{
+    std::atomic<bool> ran_in_pool{ false };
+    boost::latch ran(1);
+    // After what the work uses, so that the pool ends first
+    util::hz_thread_pool pool(1);
+    boost::executors::work work([&]() {
+        ran_in_pool = pool.running_in_this_thread();
+        ran.count_down();
+    });
+
+    ASSERT_TRUE(pool.try_submit(work));
+
+    ASSERT_EQ(boost::cv_status::no_timeout,
+              ran.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(ran_in_pool);
+}
+
 TEST(HzThreadPoolTest, submit_after_waits_for_the_delay)
 {
     util::hz_thread_pool pool(1);

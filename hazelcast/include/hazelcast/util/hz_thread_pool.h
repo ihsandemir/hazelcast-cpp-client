@@ -45,6 +45,11 @@ public:
     /** Runs the closure on the calling thread if the pool is closed. */
     void submit(boost::executors::work&& closure);
 
+    /// As submit, but does nothing if the pool is closed: the closure is
+    /// neither run nor moved from
+    /// @return false if it is closed
+    bool try_submit(boost::executors::work& closure);
+
     /**
      * Like submit(), for work that comes often and is mostly short. The thread
      * that submits it wakes at most one thread of the pool. That one wakes the

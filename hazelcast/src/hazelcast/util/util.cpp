@@ -1986,14 +1986,20 @@ hz_thread_pool::closed()
 void
 hz_thread_pool::submit(boost::executors::work&& closure)
 {
-    {
-        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
-        if (!closed_) {
-            boost::asio::post(*pool_, closure);
-            return;
-        }
+    if (!try_submit(closure)) {
+        closure();
     }
-    closure();
+}
+
+bool
+hz_thread_pool::try_submit(boost::executors::work& closure)
+{
+    std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+    if (closed_) {
+        return false;
+    }
+    boost::asio::post(*pool_, std::move(closure));
+    return true;
 }
 
 void
