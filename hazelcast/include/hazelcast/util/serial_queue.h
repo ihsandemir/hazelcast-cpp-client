@@ -36,7 +36,9 @@ public:
     {
     }
 
-    /// On a closed pool the closure is dropped, with all that still wait.
+    /// On a closed pool the closure is dropped, with all that still wait. But
+    /// what was handed over while the pool still ran the queue is run: the
+    /// pool's close() waits for it.
     void submit(boost::executors::work&& closure)
     {
         {
@@ -48,27 +50,10 @@ public:
             }
             is_handed_over_ = true;
         }
-        hand_over();
-    }
-
-private:
-    /// Lets a thread of the pool run the queue. To be called without the
-    /// lock, by the one who set is_handed_over_.
-    void hand_over()
-    {
-        bool is_accepted = false;
-        try {
-            boost::executors::work run_closure([this]() { run(); });
-            is_accepted = pool_.try_submit(run_closure);
-        } catch (...) {
-            // Or no later submit would hand the queue over any more
-            std::lock_guard<std::mutex> lock(mutex_);
-            is_handed_over_ = false;
-            throw;
-        }
-        if (is_accepted) {
+        if (hand_over()) {
             return;
         }
+        // No thread of the pool runs the queue, and the caller must not
         std::deque<boost::executors::work> dropped;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -79,6 +64,23 @@ private:
         // other work to this queue
     }
 
+private:
+    /// Lets a thread of the pool run the queue. To be called without the
+    /// lock, by the one who set is_handed_over_.
+    /// @return false if the pool is closed
+    bool hand_over()
+    {
+        try {
+            boost::executors::work run_closure([this]() { run(); });
+            return pool_.try_submit(run_closure);
+        } catch (...) {
+            // Or no later submit would hand the queue over any more
+            std::lock_guard<std::mutex> lock(mutex_);
+            is_handed_over_ = false;
+            throw;
+        }
+    }
+
     /// Runs on a thread of the pool
     void run()
     {
@@ -86,23 +88,32 @@ private:
         constexpr int MAX_IN_A_ROW = 64;
 
         std::unique_lock<std::mutex> lock(mutex_);
-        for (int i = 0; i < MAX_IN_A_ROW && !waiting_.empty(); ++i) {
-            {
-                auto next = std::move(waiting_.front());
-                waiting_.pop_front();
-                lock.unlock();
-                next();
-                // And it ends without the lock, as it may submit other work
+        for (;;) {
+            for (int i = 0; i < MAX_IN_A_ROW && !waiting_.empty(); ++i) {
+                {
+                    auto next = std::move(waiting_.front());
+                    waiting_.pop_front();
+                    lock.unlock();
+                    next();
+                    // And it ends without the lock, as it may submit other
+                    // work
+                }
+                lock.lock();
             }
+            if (waiting_.empty()) {
+                // The next submit hands the queue over again
+                is_handed_over_ = false;
+                return;
+            }
+            lock.unlock();
+            if (hand_over()) {
+                return;
+            }
+            // The pool is closed. Its close() waits for this thread, so the
+            // thread goes on, or work that was handed over in time would be
+            // lost.
             lock.lock();
         }
-        if (waiting_.empty()) {
-            // The next submit hands the queue over again
-            is_handed_over_ = false;
-            return;
-        }
-        lock.unlock();
-        hand_over();
     }
 
     hz_thread_pool& pool_;
