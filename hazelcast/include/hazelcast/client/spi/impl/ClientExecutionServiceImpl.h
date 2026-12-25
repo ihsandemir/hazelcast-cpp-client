@@ -82,7 +82,7 @@ public:
     {
         std::lock_guard<std::mutex> guard(timers_mutex_);
         // Ends the wait, and marks the timer as cancelled for a running task
-        timer->expires_at(boost::asio::steady_timer::time_point::min());
+        timer->expires_at((boost::asio::steady_timer::time_point::min)());
     }
 
     static void shutdown_thread_pool(hazelcast::util::hz_thread_pool* pool);
@@ -137,7 +137,7 @@ private:
             if (period.count()) {
                 std::lock_guard<std::mutex> guard(timers_mutex_);
                 bool cancelled = timer->expiry() ==
-                                 boost::asio::steady_timer::time_point::min();
+                                 (boost::asio::steady_timer::time_point::min)();
                 if (!cancelled && lifecycle_service_.is_running()) {
                     schedule_with_repetition_internal(
                       token, std::chrono::seconds(-1), period, timer);
