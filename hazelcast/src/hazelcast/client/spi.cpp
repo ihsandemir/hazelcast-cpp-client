@@ -2193,7 +2193,7 @@ thread_local int64_t last_call = 0;
 
 /// After a pause this long the unread calls do not count: the thread may never
 /// read them
-constexpr int64_t PAUSE_NANOS = 100 * 1000;
+constexpr int64_t PAUSE_NANOS = 20 * 1000;
 } // namespace
 
 bool
