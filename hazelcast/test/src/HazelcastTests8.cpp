@@ -3275,6 +3275,36 @@ TEST_F(IssueTest, listener_should_be_removed_at_the_limit_of_concurrent_calls)
     client.shutdown().get();
 }
 
+TEST_F(IssueTest, new_id_tells_that_the_limit_of_concurrent_calls_is_reached)
+{
+    HazelcastServer server(default_server_factory());
+    auto config = get_config();
+    config.set_property("hazelcast.client.max.concurrent.invocations", "1");
+    config.set_property("hazelcast.client.invocation.backoff.timeout.millis",
+                        "0");
+    auto client = new_client(std::move(config)).get();
+    auto queue = client.get_queue("never-offered-to").get();
+    auto ids = client.get_flake_id_generator("ids").get();
+
+    // The one call that is allowed, it does not end before the shutdown. A call
+    // that the client makes for itself can have the place for a moment.
+    boost::future<boost::optional<int>> take;
+    for (int i = 0; i < 6000 && !take.valid(); ++i) {
+        try {
+            take = queue->take<int>();
+        } catch (const exception::hazelcast_overload&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    ASSERT_TRUE(take.valid());
+
+    auto id = ids->new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(id.get(), exception::hazelcast_overload);
+    client.shutdown().get();
+}
+
 TEST_F(IssueTest, issue_888)
 {
     // start a server
