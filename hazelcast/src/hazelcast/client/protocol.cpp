@@ -106,8 +106,6 @@ ClientMessage::leave_last_buffer_to_thread()
     auto& last = data_buffer_.back();
     if (last.capacity() > spare.buffer.capacity() &&
         last.capacity() <= LARGEST_SPARE_BUFFER) {
-        // Not swap(): of two empty buffers, that one leaves the block where
-        // it is when the other one has its bytes inside
         last.clear();
         spare.buffer = std::move(last);
     }
@@ -123,12 +121,17 @@ ClientMessage::add_buffer(size_t bytes_to_reserve)
         return;
     }
     data_buffer_.emplace_back();
-    if (bytes_to_reserve <= data_buffer_.back().capacity()) {
+    // Only the first bytes of a message stay inside it. A later buffer with
+    // room for 128 bytes would make a buffer of each short piece of a long
+    // request.
+    if (data_buffer_.size() == 1 && bytes_to_reserve <= INLINE_DATA_SIZE) {
         return;
     }
     if (bytes_to_reserve > EXPECTED_DATA_BLOCK_SIZE &&
         !spare_buffer_destroyed &&
         spare.buffer.capacity() >= bytes_to_reserve) {
+        // Not swap(): with Boost 1.83, swap() called on an empty buffer that
+        // has its bytes inside leaves the block of the other one where it is
         data_buffer_.back() = std::move(spare.buffer);
     } else {
         data_buffer_.back().reserve(

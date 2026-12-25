@@ -5313,6 +5313,36 @@ TEST(ClientMessageTest, a_short_message_is_kept_in_the_message_itself)
     }
 }
 
+TEST(ClientMessageTest, the_bytes_inside_and_the_first_block_have_their_limits)
+{
+    constexpr auto INSIDE = protocol::ClientMessage::INLINE_DATA_SIZE;
+    constexpr auto BLOCK = protocol::ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
+
+    protocol::ClientMessage fits;
+    fits.wr_ptr(INSIDE);
+    ASSERT_TRUE(has_its_bytes_inside(fits));
+    ASSERT_EQ(INSIDE, fits.get_buffer()[0].size());
+
+    protocol::ClientMessage too_long;
+    too_long.wr_ptr(INSIDE + 1);
+    ASSERT_FALSE(has_its_bytes_inside(too_long));
+    ASSERT_EQ(1U, too_long.get_buffer().size());
+
+    protocol::ClientMessage fills_block;
+    fills_block.wr_ptr(100);
+    fills_block.wr_ptr(BLOCK - 100);
+    ASSERT_EQ(1U, fills_block.get_buffer().size());
+    ASSERT_EQ(BLOCK, fills_block.get_buffer()[0].size());
+
+    protocol::ClientMessage beyond_block;
+    beyond_block.wr_ptr(100);
+    beyond_block.wr_ptr(BLOCK - 99);
+    ASSERT_EQ(2U, beyond_block.get_buffer().size());
+    ASSERT_LE(beyond_block.get_buffer()[0].capacity(), INSIDE);
+    ASSERT_EQ(100U, beyond_block.get_buffer()[0].size());
+    ASSERT_EQ(BLOCK - 99, beyond_block.get_buffer()[1].size());
+}
+
 TEST(ClientMessageTest, a_message_that_outgrows_itself_stays_in_one_buffer)
 {
     protocol::ClientMessage msg;
@@ -5415,6 +5445,10 @@ TEST(ClientMessageTest, a_thread_reuses_the_long_buffer_of_a_message_it_freed)
     ASSERT_EQ(2U, second->get_buffer().size());
     ASSERT_EQ(2000U, second->get_buffer()[1].size());
     ASSERT_EQ(2, second->get_buffer()[1][1999]);
+    // With swap() in place of the assignment which takes the buffer of the
+    // thread, this fails with Boost 1.83 only: there, swap() called on an
+    // empty buffer that has its bytes inside leaves the block of the other
+    // one where it is. Later versions move the block.
     ASSERT_GE(second->get_buffer()[1].capacity(), 5000U);
 
     // a thread keeps one buffer, and this one is in use
@@ -5656,6 +5690,40 @@ TEST(ClientMessageTest, the_buffers_of_a_response_with_many_frames_double)
             ASSERT_EQ(static_cast<hazelcast::byte>(i), frame[4]);
         }
     }
+}
+
+// Only the first buffer of a message has room for a few bytes without a
+// block. Each later one is a block, or every short piece would get its own.
+TEST(ClientMessageTest, a_request_with_many_short_entries_has_few_buffers)
+{
+    constexpr auto BLOCK = protocol::ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
+    constexpr size_t LONGEST_FRAME =
+      protocol::ClientMessage::SIZE_OF_FRAME_LENGTH_AND_FLAGS + 50;
+    std::vector<
+      std::pair<serialization::pimpl::data, serialization::pimpl::data>>
+      entries;
+    for (int i = 0; i < 1000; ++i) {
+        std::vector<hazelcast::byte> key(20), value(50);
+        key[8] = static_cast<hazelcast::byte>(i);
+        value[8] = static_cast<hazelcast::byte>(i >> 8);
+        entries.emplace_back(serialization::pimpl::data(std::move(key)),
+                             serialization::pimpl::data(std::move(value)));
+    }
+
+    auto msg = protocol::codec::map_putall_encode("map", entries, true);
+
+    // 82 KB. A block is full when the next frame has no room in it.
+    ASSERT_GT(msg.size(), 80U * 1000);
+    ASSERT_LE(msg.get_buffer().size(),
+              msg.size() / (BLOCK - LONGEST_FRAME) + 1);
+    for (const auto& each : msg.get_buffer()) {
+        ASSERT_GE(each.capacity(), BLOCK);
+    }
+
+    msg.wrap_for_read();
+    msg.skip_frame();
+    ASSERT_EQ("map", msg.get<std::string>());
+    ASSERT_EQ(entries, (msg.get<decltype(entries)>()));
 }
 
 TEST(ClientMessageTest, a_request_with_many_values_has_few_buffers)
