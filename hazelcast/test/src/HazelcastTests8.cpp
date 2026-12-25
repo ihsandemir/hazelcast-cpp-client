@@ -3438,7 +3438,8 @@ protected:
 
     void release_the_responses() { release_->count_down(); }
 
-    /// The destroy() can overtake the call at the member
+    /// The destroy() can overtake the call at the member. For a counter that is
+    /// gone the member then answers that its state is lost.
     template<typename T>
     static void expect_a_result(boost::future<T>& f)
     {
@@ -3447,6 +3448,7 @@ protected:
         try {
             f.get();
         } catch (const exception::distributed_object_destroyed&) {
+        } catch (const exception::consistency_lost&) {
         } catch (const std::exception& e) {
             ADD_FAILURE() << e.what();
         }
