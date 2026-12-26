@@ -30,6 +30,8 @@
 #include <dirent.h>
 #endif
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/thread/future.hpp>
 #include <boost/thread/latch.hpp>
 
@@ -37,10 +39,13 @@
 
 #include <hazelcast/client/client_config.h>
 #include <hazelcast/client/client_properties.h>
+#include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
 #include <hazelcast/client/hazelcast_client.h>
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientExecutionServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientResponseHandler.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/hz_thread_pool.h>
 #include <hazelcast/util/serial_queue.h>
@@ -461,6 +466,15 @@ protected:
           .get_client_execution_service()
           .get_user_executor();
     }
+
+    /// The response threads that have started. They stay.
+    static int response_threads(const hazelcast_client& client)
+    {
+        return static_cast<int>(spi::ClientContext(client)
+                                  .get_invocation_service()
+                                  .get_response_handler()
+                                  .started_thread_count());
+    }
 };
 
 #ifdef __linux__
@@ -509,10 +523,11 @@ thread_count_before_the_client()
 
 // What a client that does nothing keeps, with one IO thread and one member:
 // 1 reading thread, 1 write thread, 1 thread of the resolver, the timer
-// thread, 4 response threads, and 1 thread of the internal executor, which
-// has a task every 100 ms: 9. The internal executor gets a second thread for
-// the idle time when two of its tasks are due at once.
-constexpr int IDLE_CLIENT_THREADS = 10;
+// thread, and 1 thread of the internal executor, which has a task every
+// 100 ms: 5. The internal executor gets a second thread for the idle time
+// when two of its tasks are due at once. No response thread: one starts when
+// the reading thread first leaves responses to it.
+constexpr int IDLE_CLIENT_THREADS = 6;
 
 // Less than the idle time that a pool has without the property, or the tests
 // would pass without it. It is 200 times the idle time that they set, for a
@@ -537,6 +552,8 @@ TEST_F(client_thread_count_test, an_idle_client_has_few_threads)
       },
       IDLE_THREADS_END_WITHIN))
       << threads << " threads";
+    // One thread used the client: the reading thread kept every response
+    ASSERT_EQ(0, response_threads(client));
 }
 
 TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
@@ -553,8 +570,9 @@ TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
     auto map = client.get_map(get_test_name()).get();
     map->put(0, 0).get();
     int threads = 0;
+    // Without the response threads which the burst may start: they stay
     auto has_idle_threads_only = [&]() {
-        threads = thread_count() - before;
+        threads = thread_count() - before - response_threads(client);
         return threads <= IDLE_CLIENT_THREADS;
     };
     ASSERT_TRUE(
@@ -583,7 +601,57 @@ TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
       holds_eventually(has_idle_threads_only, IDLE_THREADS_END_WITHIN))
       << threads << " threads after the burst";
 }
+
+TEST_F(client_thread_count_test, a_client_that_fails_to_start_leaves_no_thread)
+{
+    // Bound, but it does not listen: an attempt to connect to it is refused
+    boost::asio::io_context context;
+    boost::asio::ip::tcp::socket socket(
+      context,
+      boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(),
+                                     0));
+    auto config = get_config();
+    config.get_network_config().add_address(
+      address("127.0.0.1", socket.local_endpoint().port()));
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(1));
+    // A thread that is left in a pool does not end by itself in this test
+    config.set_property(client_properties::THREAD_IDLE_MILLIS, "3600000");
+    const int before = thread_count_before_the_client();
+    ASSERT_GT(before, 0);
+
+    ASSERT_THROW(new_client(std::move(config)).get(), exception::illegal_state);
+
+    int threads = 0;
+    ASSERT_TRUE(holds_eventually(
+      [&]() {
+          threads = thread_count() - before;
+          return threads <= 0;
+      },
+      std::chrono::seconds(120)))
+      << threads << " threads";
+}
 #endif // __linux__
+
+// Three reading threads, and as many write threads at most. The connection
+// to the one member needs one of them: a write thread gets three connections
+// before the next one starts.
+TEST_F(client_thread_count_test, a_client_of_one_member_starts_one_write_thread)
+{
+    HazelcastServer server(default_server_factory());
+    auto config = get_config();
+    config.set_property(client_properties::IO_THREAD_COUNT, "3");
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(get_test_name()).get();
+    map->put(1, 2).get();
+    ASSERT_EQ(2, (map->get<int, int>(1).get().value_or(0)));
+
+    ASSERT_EQ(1U,
+              spi::ClientContext(client)
+                .get_connection_manager()
+                .started_write_thread_count());
+}
 
 TEST_F(client_thread_count_test, the_idle_time_of_the_pools_is_the_property)
 {

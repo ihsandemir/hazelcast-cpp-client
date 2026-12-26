@@ -1291,6 +1291,12 @@ ClientInvocationServiceImpl::running_in_this_thread() const
 namespace {
 /// Set in the threads of a response handler
 thread_local const ClientResponseHandler* handler_of_this_thread = nullptr;
+
+std::thread
+start_std_thread(std::function<void()> run)
+{
+    return std::thread(std::move(run));
+}
 } // namespace
 
 ClientResponseHandler::ClientResponseHandler(
@@ -1299,13 +1305,15 @@ ClientResponseHandler::ClientResponseHandler(
   int thread_count,
   bool dynamic,
   std::chrono::microseconds spin,
-  const util::concurrency_detection& detection)
+  const util::concurrency_detection& detection,
+  thread_starter starter)
   : invocation_service_(invocation_service)
   , logger_(lg)
   , thread_count_(thread_count)
   , dynamic_(dynamic)
   , detection_(detection)
   , spin_(spin)
+  , starter_(starter ? std::move(starter) : thread_starter(start_std_thread))
 {
     util::Preconditions::check_not_negative(
       thread_count_,
@@ -1336,10 +1344,6 @@ ClientResponseHandler::start()
     for (int i = 0; i < thread_count_; ++i) {
         queues_.push_back(std::make_unique<ResponseQueue>());
     }
-    threads_.reserve(thread_count_);
-    for (int i = 0; i < thread_count_; ++i) {
-        threads_.emplace_back([this, i]() { run(i); });
-    }
 }
 
 void
@@ -1350,13 +1354,76 @@ ClientResponseHandler::shutdown()
         std::lock_guard<std::mutex> lock(q->mutex);
         q->cv.notify_all();
     }
-    for (auto& t : threads_) {
-        if (t.joinable()) {
-            t.join();
+    for (auto& q : queues_) {
+        // Waits for a start that has begun. None begins after it.
+        std::lock_guard<std::mutex> lock(q->thread_mutex);
+        if (q->thread.joinable()) {
+            q->thread.join();
         }
     }
-    threads_.clear();
-    queues_.clear();
+    // The queues stay. The client has joined its reading threads by now, but
+    // a caller without that order, such as a test, may still add to them.
+}
+
+void
+ClientResponseHandler::start_thread(size_t queue_index)
+{
+    auto& q = *queues_[queue_index];
+    {
+        std::lock_guard<std::mutex> lock(q.thread_mutex);
+        if (!running_.load()) {
+            // shutdown() would not join the thread. The responses stay in
+            // the queue, as those that are added after a thread has ended.
+            return;
+        }
+        try {
+            q.thread = starter_(
+              [this, queue_index]() { run(static_cast<int>(queue_index)); });
+        } catch (...) {
+            // The limit of threads of the process or its container, or no
+            // memory
+        }
+        if (q.thread.joinable()) {
+            ++started_threads_;
+            return;
+        }
+    }
+
+    // No thread will process what the queue has, so this one does. Other
+    // reading threads may have added to it since and left that to the thread
+    // which did not come.
+    std::vector<ResponseEntry> added;
+    {
+        std::lock_guard<std::mutex> lock(q.mutex);
+        added.swap(q.entries);
+        q.pending.store(false, std::memory_order_relaxed);
+        // The next responses try to start it again
+        q.has_thread = false;
+    }
+    log_failed_start();
+    for (auto& entry : added) {
+        process_response(entry, false);
+    }
+}
+
+void
+ClientResponseHandler::log_failed_start()
+{
+    // A client under load would fail again with every read
+    constexpr std::chrono::seconds between_logs{ 10 };
+    auto now = util::concurrency_detection::now();
+    auto next = next_failed_start_log_.load();
+    if (now < next ||
+        !next_failed_start_log_.compare_exchange_strong(
+          next, now + std::chrono::nanoseconds(between_logs).count())) {
+        return;
+    }
+    // A test reads the start of this text
+    HZ_LOG(logger_,
+           severe,
+           "Could not start a response thread: the thread that reads the "
+           "responses processes them itself. The process or its container "
+           "may have reached its limit of threads.");
 }
 
 bool
@@ -1439,7 +1506,8 @@ ClientResponseHandler::enqueue(
   std::vector<std::shared_ptr<protocol::ClientMessage>>& messages)
 {
     bool awake = false;
-    auto& q = *queues_[pick_queue(awake)];
+    auto queue_index = pick_queue(awake);
+    auto& q = *queues_[queue_index];
     if (dynamic_ && !awake && messages.size() == 1 &&
         process(messages.front(), true)) {
         // Waking a thread for one response costs this thread as much as
@@ -1447,8 +1515,10 @@ ClientResponseHandler::enqueue(
         messages.clear();
         return;
     }
-    q.add(std::make_move_iterator(messages.begin()),
-          std::make_move_iterator(messages.end()));
+    if (q.add(std::make_move_iterator(messages.begin()),
+              std::make_move_iterator(messages.end()))) {
+        start_thread(queue_index);
+    }
     messages.clear();
 }
 
@@ -1570,6 +1640,12 @@ ClientResponseHandler::running_in_this_thread() const
     return handler_of_this_thread == this;
 }
 
+size_t
+ClientResponseHandler::started_thread_count() const
+{
+    return started_threads_.load();
+}
+
 bool
 ClientResponseHandler::process_response(const ResponseEntry& entry,
                                         bool may_leave)
@@ -1596,6 +1672,7 @@ ClientResponseHandler::process_response(const ResponseEntry& entry,
         auto invocation =
           invocation_service_.get_invocation(entry.correlation_id);
         if (!invocation) {
+            // A test reads the start of this text and the number
             HZ_LOG(
               logger_,
               warning,
