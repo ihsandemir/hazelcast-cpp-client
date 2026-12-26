@@ -1386,6 +1386,9 @@ session_semaphore::was_session_closed(const boost::exception_ptr& exception,
                 .str()));
         }
         return false;
+    } catch (...) {
+        session_manager_.release_session(group_id_, session_id, permits);
+        throw;
     }
 }
 
@@ -1474,6 +1477,10 @@ session_semaphore::drain_permits()
                   boost::rethrow_exception(last);
               } catch (client::exception::session_expired&) {
                   session_manager_.invalidate_session(group_id_, expired);
+              } catch (...) {
+                  session_manager_.release_session(
+                    group_id_, expired, DRAIN_SESSION_ACQ_COUNT);
+                  throw;
               }
               expired = session_manager_.acquire_session(
                 group_id_, DRAIN_SESSION_ACQ_COUNT);
@@ -1509,6 +1516,9 @@ session_semaphore::do_change_permits(int32_t delta)
           } catch (client::exception::session_expired&) {
               session_manager_.invalidate_session(group_id_, session_id);
               throw_illegal_state_exception(std::current_exception());
+          } catch (...) {
+              session_manager_.release_session(group_id_, session_id);
+              throw;
           }
       },
       request);
