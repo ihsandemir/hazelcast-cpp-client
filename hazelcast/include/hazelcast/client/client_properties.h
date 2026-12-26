@@ -224,8 +224,9 @@ public:
     static const std::string IO_THREAD_COUNT_DEFAULT;
 
     /**
-     * Number of threads which process the responses of invocations. The default
-     * is 4. With 0 the IO thread which reads a response also processes it.
+     * Largest number of threads which process the responses of invocations.
+     * Each starts with the first responses that are left to it. The default is
+     * 4. With 0 the IO thread which reads a response also processes it.
      * Continuations attached to a future never run on the IO threads or the
      * response threads, regardless of this setting. Of the application, only
      * these can run there: a log handler, the handler of a lifecycle listener

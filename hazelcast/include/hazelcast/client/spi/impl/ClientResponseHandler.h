@@ -18,6 +18,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -57,16 +59,23 @@ struct HAZELCAST_API ResponseEntry
 class HAZELCAST_API ClientResponseHandler
 {
 public:
+    /// Makes a thread that runs the function; throws if it cannot. A returned
+    /// thread that is not joinable counts as a failed start too, and the
+    /// function must then not run. Several threads may call it at once.
+    using thread_starter = std::function<std::thread(std::function<void()>)>;
+
     /**
      * @param dynamic process a response on the IO thread unless concurrency
      * is detected
+     * @param starter starts the response threads; a test gives one that fails
      */
     ClientResponseHandler(ClientInvocationServiceImpl& invocation_service,
                           logger& lg,
                           int thread_count,
                           bool dynamic,
                           std::chrono::microseconds spin,
-                          const util::concurrency_detection& detection);
+                          const util::concurrency_detection& detection,
+                          thread_starter starter = {});
 
     /**
      * @param configured_micros the property; with -1 the time is chosen
@@ -94,8 +103,11 @@ public:
                             int64_t taken,
                             int64_t pushed_off);
 
+    /// Starts no thread: each starts with the first responses for its queue
     void start();
 
+    /// Ends the threads that were started. Responses that are queued
+    /// afterwards are not processed.
     void shutdown();
 
     /**
@@ -117,20 +129,29 @@ public:
      * Queues the responses to one response thread, with one lock and at most
      * one wake-up, and clears them. A single response is processed on the
      * calling thread if the response threads are dynamic and none is awake.
+     * Starts the thread if its queue had none. If it cannot be started, the
+     * calling thread processes the responses of the queue.
      */
     void enqueue(
       std::vector<std::shared_ptr<protocol::ClientMessage>>& messages);
 
     bool running_in_this_thread() const;
 
+    /// The response threads that were started, for tests
+    size_t started_thread_count() const;
+
 private:
     struct ResponseQueue
     {
-        /// Wakes the thread if it sleeps
+        /**
+         * Wakes the thread if it sleeps.
+         * @return true if the queue has no thread: the caller has to start it
+         */
         template<typename Iterator>
-        void add(Iterator begin, Iterator end)
+        bool add(Iterator begin, Iterator end)
         {
             bool wake = false;
+            bool start = false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 for (; begin != end; ++begin) {
@@ -138,10 +159,16 @@ private:
                 }
                 pending.store(true, std::memory_order_release);
                 wake = sleeping.load(std::memory_order_relaxed);
+                if (wake && !has_thread) {
+                    // Only this caller starts it, whoever adds meanwhile
+                    has_thread = true;
+                    start = true;
+                }
             }
-            if (wake) {
+            if (wake && !start) {
                 cv.notify_one();
             }
+            return start;
         }
 
         std::mutex mutex;
@@ -149,11 +176,26 @@ private:
         std::vector<ResponseEntry> entries;
         // Set with entries, so that the thread can watch for them unlocked
         std::atomic<bool> pending{ false };
-        // Written with the mutex held: the thread waits on the cv
-        std::atomic<bool> sleeping{ false };
+        // Written with the mutex held: the thread waits on the cv. A queue
+        // without a thread looks like one whose thread sleeps, so that
+        // pick_queue() does not prefer it to a thread that runs.
+        std::atomic<bool> sleeping{ true };
+        // With the mutex held: the queue has a thread, or a caller of add()
+        // is about to start it
+        bool has_thread{ false };
+        // Held while the thread is started and while shutdown() joins it, so
+        // that no thread starts which shutdown() does not join. To start one
+        // takes about 0.1 ms, too long for the mutex of the entries.
+        std::mutex thread_mutex;
+        std::thread thread;
     };
 
     void run(int thread_index);
+
+    /// For the caller of ResponseQueue::add() that has to start the thread
+    void start_thread(size_t queue_index);
+
+    void log_failed_start();
 
     /**
      * The response thread that gets the next responses
@@ -171,9 +213,14 @@ private:
     // How long a thread waits awake for responses before it sleeps
     std::chrono::microseconds spin_;
     std::vector<std::unique_ptr<ResponseQueue>> queues_;
-    std::vector<std::thread> threads_;
     std::atomic<bool> running_{ false };
     std::atomic<size_t> next_queue_{ 0 };
+    // Behind the members that every response reads: these are for the start
+    // of a thread
+    std::atomic<size_t> started_threads_{ 0 };
+    // As nanoseconds of the steady clock
+    std::atomic<int64_t> next_failed_start_log_{ INT64_MIN };
+    const thread_starter starter_;
 };
 
 } // namespace impl
