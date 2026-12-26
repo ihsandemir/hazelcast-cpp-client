@@ -101,6 +101,10 @@ public:
      * work left and nothing else keeps it. Afterwards no thread starts, and a
      * connection that asks for a place gets none. Has no effect without a
      * starter.
+     *
+     * @throws std::system_error if one of these threads calls it, which cannot
+     * wait for itself. Nothing has changed then, and a later call from another
+     * thread joins them all.
      */
     void join();
 
