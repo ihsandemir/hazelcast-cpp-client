@@ -30,6 +30,8 @@
 #include <dirent.h>
 #endif
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/thread/future.hpp>
 #include <boost/thread/latch.hpp>
 
@@ -598,6 +600,37 @@ TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
     ASSERT_TRUE(
       holds_eventually(has_idle_threads_only, IDLE_THREADS_END_WITHIN))
       << threads << " threads after the burst";
+}
+
+TEST_F(client_thread_count_test, a_client_that_fails_to_start_leaves_no_thread)
+{
+    // Bound, but it does not listen: an attempt to connect to it is refused
+    boost::asio::io_context context;
+    boost::asio::ip::tcp::socket socket(
+      context,
+      boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(),
+                                     0));
+    auto config = get_config();
+    config.get_network_config().add_address(
+      address("127.0.0.1", socket.local_endpoint().port()));
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(1));
+    // A thread that is left in a pool does not end by itself in this test
+    config.set_property(client_properties::THREAD_IDLE_MILLIS, "3600000");
+    const int before = thread_count_before_the_client();
+    ASSERT_GT(before, 0);
+
+    ASSERT_THROW(new_client(std::move(config)).get(), exception::illegal_state);
+
+    int threads = 0;
+    ASSERT_TRUE(holds_eventually(
+      [&]() {
+          threads = thread_count() - before;
+          return threads <= 0;
+      },
+      std::chrono::seconds(120)))
+      << threads << " threads";
 }
 #endif // __linux__
 
