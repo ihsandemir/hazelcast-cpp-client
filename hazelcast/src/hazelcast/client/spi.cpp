@@ -3023,7 +3023,7 @@ ClientInvocation::set_exception(const std::exception& e,
         invocation_service_.deregister_invocation(correlation_id_.load());
         deliver(std::move(exception_ptr));
     } catch (boost::promise_already_satisfied& se) {
-        if (!event_handler_) {
+        if (event_handler_.expired()) {
             HZ_LOG(logger_,
                    finest,
                    boost::str(boost::format(
@@ -3362,10 +3362,10 @@ ClientInvocation::current_message()
     return *replaced_message_;
 }
 
-const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
+std::shared_ptr<EventHandler<protocol::ClientMessage>>
 ClientInvocation::get_event_handler() const
 {
-    return event_handler_;
+    return event_handler_.lock();
 }
 
 void

@@ -232,9 +232,16 @@ public:
     static std::shared_ptr<protocol::ClientMessage> client_message_of(
       const std::shared_ptr<ClientInvocation>& invocation);
 
-    const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
-    get_event_handler() const;
+    /**
+     * @return null if there is none, or if nobody owns it any more
+     */
+    std::shared_ptr<EventHandler<protocol::ClientMessage>> get_event_handler()
+      const;
 
+    /**
+     * The invocation does not own the handler: the caller has to keep it until
+     * the call has ended. Called before the invocation is started.
+     */
     void set_event_handler(
       const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
         event_handler);
@@ -299,7 +306,13 @@ private:
      * which a retry replaces.
      */
     std::atomic<int64_t> correlation_id_{ 0 };
-    std::shared_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
+    /**
+     * Not owned. While the client shuts down, a request can stay in the queue
+     * of a socket, and this invocation with it, until the client is freed. A
+     * listener can hold an object of the client, and that holds the client,
+     * which would never be freed then.
+     */
+    std::weak_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
     std::atomic<int64_t> invoke_count_;
     /**
      * Receives the outcome. The future of the caller owns the result, and the
