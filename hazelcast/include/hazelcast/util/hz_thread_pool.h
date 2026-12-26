@@ -45,7 +45,9 @@ class HAZELCAST_API hz_thread_pool
 {
 public:
     /// Makes a thread that runs the function; throws std::system_error if it
-    /// cannot. Several threads may call it at once.
+    /// cannot. A returned thread that is not joinable counts as a failed
+    /// start too, and the function must then not run. Several threads may
+    /// call it at once.
     using thread_starter = std::function<std::thread(std::function<void()>)>;
     static constexpr std::chrono::milliseconds DEFAULT_IDLE_TIME{ 60000 };
 
@@ -168,6 +170,32 @@ public:
         clock::time_point since_;
         bool is_waiting_{ false };
         clock::time_point reported_;
+        bool was_reported_{ false };
+    };
+
+    /**
+     * Tells the owner of a pool when to report that threads could not be
+     * started: when their number has moved since the last report, but not
+     * more often than the pause allows.
+     */
+    class HAZELCAST_API failed_start_check
+    {
+    public:
+        using clock = std::chrono::steady_clock;
+
+        /// @param pause the time between two reports at least
+        explicit failed_start_check(clock::duration pause);
+
+        /// To be called again and again, by one thread at a time
+        /// @param failed_starts what failed_starts() of the pool says
+        /// @return whether it is to be reported now
+        bool is_due(uint64_t failed_starts, clock::time_point now);
+
+    private:
+        const clock::duration pause_;
+        /// The number of the last report
+        uint64_t reported_{ 0 };
+        clock::time_point reported_at_;
         bool was_reported_{ false };
     };
 

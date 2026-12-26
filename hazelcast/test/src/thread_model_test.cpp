@@ -14,22 +14,41 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <dirent.h>
+#endif
+
+#include <boost/thread/future.hpp>
 #include <boost/thread/latch.hpp>
 
 #include <gtest/gtest.h>
 
+#include <hazelcast/client/client_config.h>
+#include <hazelcast/client/client_properties.h>
+#include <hazelcast/client/hazelcast_client.h>
+#include <hazelcast/client/imap.h>
+#include <hazelcast/client/spi/ClientContext.h>
+#include <hazelcast/client/spi/impl/ClientExecutionServiceImpl.h>
+#include <hazelcast/logger.h>
 #include <hazelcast/util/hz_thread_pool.h>
 #include <hazelcast/util/serial_queue.h>
 #include <hazelcast/util/timer_thread.h>
 
+#include "ClientTest.h"
+#include "HazelcastServer.h"
+#include "HazelcastServerFactory.h"
 #include "TestHelperFunctions.h"
 
 namespace hazelcast {
@@ -411,6 +430,395 @@ TEST(timer_thread_test, work_scheduled_while_closing_is_not_lost)
 
         ASSERT_EQ(WORK_COUNT, ran.load()) << "round " << round;
     }
+}
+
+TEST(thread_idle_property_test, has_its_name_and_a_minute_as_default)
+{
+    ASSERT_EQ("hazelcast.client.internal.thread.idle.millis",
+              client_properties::THREAD_IDLE_MILLIS);
+    client_properties not_set({});
+    client_properties set({ { client_properties::THREAD_IDLE_MILLIS, "200" } });
+
+    ASSERT_EQ(60000, not_set.get_long(not_set.get_thread_idle_millis()));
+    ASSERT_EQ(200, set.get_long(set.get_thread_idle_millis()));
+}
+
+class client_thread_count_test : public ClientTest
+{
+protected:
+    /// The pools of such a client end a thread that got no work for 200 ms
+    static client_config config_with_short_idle_time()
+    {
+        auto config = get_config();
+        config.set_property(client_properties::THREAD_IDLE_MILLIS, "200");
+        config.set_property(client_properties::IO_THREAD_COUNT, "1");
+        return config;
+    }
+
+    static util::hz_thread_pool& user_executor(const hazelcast_client& client)
+    {
+        return spi::ClientContext(client)
+          .get_client_execution_service()
+          .get_user_executor();
+    }
+};
+
+#ifdef __linux__
+/// Asks again and again, until the limit
+template<typename Condition>
+static bool
+holds_eventually(Condition condition, std::chrono::seconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return true;
+}
+
+/// The threads of this process
+static int
+thread_count()
+{
+    int count = 0;
+    DIR* tasks = opendir("/proc/self/task");
+    if (!tasks) {
+        return -1;
+    }
+    while (auto* entry = readdir(tasks)) {
+        if (entry->d_name[0] != '.') {
+            ++count;
+        }
+    }
+    closedir(tasks);
+    return count;
+}
+
+/// The threads that the process has without the client that is to come
+static int
+thread_count_before_the_client()
+{
+    // ThreadSanitizer starts a thread of its own with the first thread of the
+    // process, which is not one of the client
+    std::thread([]() {}).join();
+    return thread_count();
+}
+
+// What a client that does nothing keeps, with one IO thread and one member:
+// 1 reading thread, 1 write thread, 1 thread of the resolver, the timer
+// thread, 4 response threads, and 1 thread of the internal executor, which
+// has a task every 100 ms: 9. The internal executor gets a second thread for
+// the idle time when two of its tasks are due at once.
+constexpr int IDLE_CLIENT_THREADS = 10;
+
+// Less than the idle time that a pool has without the property, or the tests
+// would pass without it. It is 200 times the idle time that they set, for a
+// host that is busy.
+constexpr std::chrono::seconds IDLE_THREADS_END_WITHIN{ 40 };
+
+TEST_F(client_thread_count_test, an_idle_client_has_few_threads)
+{
+    HazelcastServer server(default_server_factory());
+    const int before = thread_count_before_the_client();
+    ASSERT_GT(before, 0);
+    auto client = new_client(config_with_short_idle_time()).get();
+    auto map = client.get_map(get_test_name()).get();
+    map->put(1, 2).get();
+    ASSERT_EQ(2, (map->get<int, int>(1).get().value_or(0)));
+
+    int threads = 0;
+    ASSERT_TRUE(holds_eventually(
+      [&]() {
+          threads = thread_count() - before;
+          return threads <= IDLE_CLIENT_THREADS;
+      },
+      IDLE_THREADS_END_WITHIN))
+      << threads << " threads";
+}
+
+TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
+{
+    constexpr int CONTINUATIONS = 64;
+    HazelcastServer server(default_server_factory());
+    boost::latch release(1);
+    const int before = thread_count_before_the_client();
+    ASSERT_GT(before, 0);
+    auto client = new_client(config_with_short_idle_time()).get();
+    // The client cannot be destroyed while its threads wait
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [&release](void*) { release.try_count_down(); });
+    auto map = client.get_map(get_test_name()).get();
+    map->put(0, 0).get();
+    int threads = 0;
+    auto has_idle_threads_only = [&]() {
+        threads = thread_count() - before;
+        return threads <= IDLE_CLIENT_THREADS;
+    };
+    ASSERT_TRUE(
+      holds_eventually(has_idle_threads_only, IDLE_THREADS_END_WITHIN))
+      << threads << " threads before the burst";
+
+    // Each occupies a thread of the user executor, which may have 8 or more
+    std::vector<boost::future<void>> continuations;
+    for (int i = 0; i < CONTINUATIONS; ++i) {
+        continuations.push_back(map->put(i, i).then(
+          [&release](boost::future<boost::optional<int>>) { release.wait(); }));
+    }
+    ASSERT_TRUE(holds_eventually(
+      [&]() {
+          threads = thread_count() - before;
+          return threads > IDLE_CLIENT_THREADS;
+      },
+      std::chrono::seconds(120)))
+      << threads << " threads in the burst";
+    release.count_down();
+    for (auto& continuation : continuations) {
+        ASSERT_EQ(boost::future_status::ready,
+                  continuation.wait_for(boost::chrono::seconds(120)));
+    }
+    ASSERT_TRUE(
+      holds_eventually(has_idle_threads_only, IDLE_THREADS_END_WITHIN))
+      << threads << " threads after the burst";
+}
+#endif // __linux__
+
+TEST_F(client_thread_count_test, the_idle_time_of_the_pools_is_the_property)
+{
+    HazelcastServer server(default_server_factory());
+    auto idle_time_with = [](const std::string& value) {
+        auto config = get_config();
+        config.set_property(client_properties::THREAD_IDLE_MILLIS, value);
+        auto client = new_client(std::move(config)).get();
+        return spi::ClientContext(client)
+          .get_client_execution_service()
+          .thread_idle_time();
+    };
+
+    ASSERT_EQ(std::chrono::milliseconds(200), idle_time_with("200"));
+    ASSERT_EQ(std::chrono::milliseconds(0), idle_time_with("0"));
+    // Not a time: the default
+    ASSERT_EQ(std::chrono::minutes(1), idle_time_with("-1"));
+}
+
+// The continuation must not wait for the shutdown, which waits for it. It
+// runs on a thread that the pool started for it, and the shutdown ends that
+// thread.
+TEST_F(client_thread_count_test, shutdown_from_a_continuation_on_a_pool_thread)
+{
+    HazelcastServer server(default_server_factory());
+    boost::latch called(1);
+    boost::future<void> shut_down;
+    bool ran_in_pool = false;
+    auto client = new_client(config_with_short_idle_time()).get();
+    auto& pool = user_executor(client);
+    auto map = client.get_map(get_test_name()).get();
+
+    auto continuation =
+      map->put(1, 1).then([&](boost::future<boost::optional<int>>) {
+          ran_in_pool = pool.running_in_this_thread();
+          shut_down = client.shutdown();
+          called.count_down();
+      });
+
+    ASSERT_TRUE(opens_eventually(called));
+    ASSERT_EQ(boost::future_status::ready,
+              shut_down.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(ran_in_pool);
+    ASSERT_FALSE(client.get_lifecycle_service().is_running());
+    ASSERT_EQ(0U, pool.thread_count());
+}
+
+TEST_F(client_thread_count_test,
+       a_blocked_continuation_for_each_thread_but_one_leaves_the_client_working)
+{
+    constexpr int POOL_SIZE = 4;
+    HazelcastServer server(default_server_factory());
+    boost::latch blocked(POOL_SIZE - 1);
+    boost::latch release(1);
+    boost::latch done(1);
+    bool ran_in_pool = false;
+    int value = 0;
+    auto config = config_with_short_idle_time();
+    config.set_executor_pool_size(POOL_SIZE);
+    auto client = new_client(std::move(config)).get();
+    // The client cannot be destroyed while its threads wait
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [&release](void*) { release.try_count_down(); });
+    auto& pool = user_executor(client);
+    auto map = client.get_map(get_test_name()).get();
+    map->put(1, 2).get();
+    std::vector<boost::future<void>> continuations;
+    for (int i = 0; i < POOL_SIZE - 1; ++i) {
+        continuations.push_back(
+          map->get<int, int>(1).then([&](boost::future<boost::optional<int>>) {
+              blocked.count_down();
+              release.wait();
+          }));
+    }
+    ASSERT_TRUE(opens_eventually(blocked));
+
+    // The pool starts its last thread for this while the others are blocked
+    continuations.push_back(map->get<int, int>(1).then(
+      [&](boost::future<boost::optional<int>> result) {
+          ran_in_pool = pool.running_in_this_thread();
+          value = result.get().value_or(0);
+          done.count_down();
+      }));
+
+    ASSERT_TRUE(opens_eventually(done));
+    ASSERT_TRUE(ran_in_pool);
+    ASSERT_EQ(2, value);
+}
+
+class client_pool_watch_test : public ClientTest
+{
+protected:
+    static const std::string& report_of_two_failures()
+    {
+        static const std::string text =
+          "Could not start a thread of the client, work waits (2 failures so "
+          "far). The process or its container may have reached its limit of "
+          "threads.";
+        return text;
+    }
+
+    /// The reports of failed starts that the client logs at level severe
+    struct reports
+    {
+        std::mutex mutex;
+        std::vector<std::string> lines;
+
+        std::vector<std::string> get()
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            return lines;
+        }
+    };
+
+    static client_config config_that_keeps(std::shared_ptr<reports> kept)
+    {
+        auto config = get_config();
+        config.get_logger_config().handler([kept](const std::string&,
+                                                  const std::string&,
+                                                  logger::level level,
+                                                  const std::string& message) {
+            if (level == logger::level::severe &&
+                message.find("Could not start a thread") == 0) {
+                std::lock_guard<std::mutex> guard(kept->mutex);
+                kept->lines.push_back(message);
+            }
+        });
+        return config;
+    }
+
+    /// For a pool that cannot start a thread, as at the limit of threads of
+    /// the process, for as many calls as failures says
+    static util::hz_thread_pool::thread_starter failing(std::atomic<int>& calls,
+                                                        int failures)
+    {
+        return [&calls, failures](std::function<void()> run) {
+            if (++calls <= failures) {
+                throw std::system_error(std::make_error_code(
+                  std::errc::resource_unavailable_try_again));
+            }
+            return std::thread(std::move(run));
+        };
+    }
+};
+
+// Nothing is handed to these pools after the start that failed, and they have
+// no thread that could finish work: only the timer of the client comes back
+// to them.
+TEST_F(client_pool_watch_test,
+       a_failed_start_is_tried_again_and_reported_once_for_each_pool)
+{
+    constexpr int FAILURES = 3;
+    HazelcastServer server(default_server_factory());
+    auto kept = std::make_shared<reports>();
+    auto client = new_client(config_that_keeps(kept)).get();
+    auto& service = spi::ClientContext(client).get_client_execution_service();
+    std::atomic<int> calls_of_first{ 0 };
+    std::atomic<int> calls_of_second{ 0 };
+    boost::latch ran(2);
+    util::hz_thread_pool first(
+      1, std::chrono::seconds(600), failing(calls_of_first, FAILURES));
+    util::hz_thread_pool second(
+      1, std::chrono::seconds(600), failing(calls_of_second, FAILURES));
+    // The first failure of each, before the timer of the client can look
+    first.submit([&ran]() { ran.count_down(); });
+    second.submit([&ran]() { ran.count_down(); });
+
+    const auto start = std::chrono::steady_clock::now();
+    service.watch(first);
+    service.watch(second);
+    bool both_ran = opens_eventually(ran);
+    service.unwatch(first);
+    service.unwatch(second);
+    const auto watched_for = std::chrono::steady_clock::now() - start;
+
+    ASSERT_TRUE(both_ran);
+    ASSERT_EQ(FAILURES + 1, calls_of_first.load());
+    ASSERT_EQ(FAILURES + 1, calls_of_second.load());
+    ASSERT_EQ(static_cast<uint64_t>(FAILURES), first.failed_starts());
+    ASSERT_EQ(static_cast<uint64_t>(FAILURES), second.failed_starts());
+    // The first look of the timer at a pool is its second failure, and it is
+    // reported, whatever was reported of the other pool
+    auto lines = kept->get();
+    ASSERT_EQ(2,
+              std::count(lines.begin(), lines.end(), report_of_two_failures()));
+    // The third failure comes a second later: too early for another report,
+    // unless the host stood still for long
+    constexpr std::chrono::seconds REPORT_PAUSE{ 10 };
+    const auto reports_of_a_pool_at_most = 1 + watched_for / REPORT_PAUSE;
+    ASSERT_LE(lines.size(), static_cast<size_t>(2 * reports_of_a_pool_at_most));
+}
+
+// A pool may be destroyed when unwatch() has returned
+TEST_F(client_pool_watch_test,
+       after_unwatch_the_timer_thread_does_not_use_the_pool)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto& service = spi::ClientContext(client).get_client_execution_service();
+    boost::latch timer_is_in_the_pool(1);
+    boost::latch release(1);
+    std::atomic<int> calls{ 0 };
+    std::atomic<bool> unwatched{ false };
+    // It never gets a thread. The first call is the hand-over below, the
+    // second is the timer of the client, which is kept there.
+    util::hz_thread_pool pool(
+      1, std::chrono::seconds(600), [&](std::function<void()>) -> std::thread {
+          if (++calls == 2) {
+              timer_is_in_the_pool.count_down();
+              release.wait();
+          }
+          throw std::system_error(
+            std::make_error_code(std::errc::resource_unavailable_try_again));
+      });
+    service.watch(pool);
+    pool.submit([]() {});
+    bool timer_came = opens_eventually(timer_is_in_the_pool);
+
+    std::thread unwatcher([&]() {
+        service.unwatch(pool);
+        unwatched = true;
+    });
+    // Too short a time could hide the defect, but not fail the test
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    bool returned_while_in_use = unwatched;
+    release.count_down();
+    unwatcher.join();
+    // The timer comes every second. As above for the time.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+
+    ASSERT_TRUE(timer_came);
+    ASSERT_FALSE(returned_while_in_use);
+    ASSERT_EQ(2, calls.load());
+    // Not watched any more: does nothing
+    ASSERT_NO_THROW(service.unwatch(pool));
 }
 
 } // namespace test
