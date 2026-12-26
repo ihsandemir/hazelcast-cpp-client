@@ -10379,6 +10379,42 @@ TEST_F(write_threads_start_test, gives_no_place_and_starts_no_thread_after_join)
 }
 
 TEST_F(write_threads_start_test,
+       join_on_one_of_the_threads_throws_and_a_later_one_joins_all)
+{
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0, 1 }), take_many(4));
+
+    // On the first thread and on the last one
+    for (int i : { 0, 3 }) {
+        auto thrown = std::make_shared<std::promise<std::error_code>>();
+        auto result = thrown->get_future();
+        boost::asio::post(places_[i]->context(), [this, thrown]() {
+            std::error_code error;
+            try {
+                writers_.join();
+            } catch (std::system_error& e) {
+                error = e.code();
+            }
+            thrown->set_value(error);
+        });
+        ASSERT_EQ(std::future_status::ready,
+                  result.wait_for(std::chrono::seconds(120)));
+        ASSERT_TRUE(result.get() == std::errc::resource_deadlock_would_occur);
+    }
+
+    // Nothing has changed: the threads run, and another one can start
+    ASSERT_TRUE(runs(*places_[0]));
+    ASSERT_TRUE(runs(*places_[3]));
+    ASSERT_EQ((std::vector<std::size_t>{ 1, 1, 2 }), take_many(3));
+    ASSERT_EQ(3U, writers_.started_count());
+
+    guards_.clear();
+    writers_.join();
+
+    // It would get a thread that was left out
+    ASSERT_THROW(take(), exception::io);
+}
+
+TEST_F(write_threads_start_test,
        join_while_connections_ask_for_places_joins_what_was_started)
 {
     for (int round = 0; round < 200; ++round) {

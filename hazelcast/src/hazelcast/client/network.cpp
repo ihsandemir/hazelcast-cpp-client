@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <system_error>
+#include <thread>
 #include <unordered_set>
 
 #include "hazelcast/client/execution_callback.h"
@@ -2044,20 +2046,27 @@ write_threads::started_count() const
 void
 write_threads::join()
 {
-    std::vector<std::thread> started;
+    // Nothing may throw while this holds threads that run: its destruction
+    // would end the process. So it gets its memory first, and the check for the
+    // calling thread comes before the swap.
+    std::vector<std::thread> started(contexts_.size());
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        is_joined_ = true;
-        for (auto& thread : threads_) {
-            if (thread.joinable()) {
-                started.push_back(std::move(thread));
+        for (const auto& thread : threads_) {
+            if (thread.get_id() == std::this_thread::get_id()) {
+                throw std::system_error(std::make_error_code(
+                  std::errc::resource_deadlock_would_occur));
             }
         }
+        is_joined_ = true;
+        started.swap(threads_);
     }
     // Without the mutex: a thread that drops the last pointer to a connection
     // gives its place back
     for (auto& thread : started) {
-        thread.join();
+        if (thread.joinable()) {
+            thread.join();
+        }
     }
 }
 
