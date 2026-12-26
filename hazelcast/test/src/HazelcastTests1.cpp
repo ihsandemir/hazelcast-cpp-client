@@ -5336,6 +5336,486 @@ TEST(HzThreadPoolTest, tells_whether_the_calling_thread_is_its_own)
     ASSERT_FALSE(inside_other);
 }
 
+/// Opens the latch at the end of the test, also after a failed assertion: a
+/// pool cannot be destroyed while its threads wait. To be declared after the
+/// pool.
+static std::shared_ptr<void>
+open_at_exit(boost::latch& latch)
+{
+    return { nullptr, [&latch](void*) { latch.try_count_down(); } };
+}
+
+TEST(HzThreadPoolTest, a_blocked_thread_is_replaced_while_work_waits)
+{
+    // Whether the work that opens the latch is there before the block begins:
+    // then the begin of the block has to start the thread for it
+    for (const bool is_queued_before : { false, true }) {
+        boost::latch a_may_block(1);
+        boost::latch a_is_blocked(1);
+        boost::latch b_ran(1);
+        boost::latch a_done(1);
+        std::atomic<bool> a_saw_b{ false };
+        util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 2);
+        auto open = open_at_exit(a_may_block);
+        pool.submit([&]() {
+            a_may_block.wait();
+            {
+                util::hz_thread_pool::blocking_scope blocked(
+                  util::hz_thread_pool::of_this_thread());
+                a_is_blocked.count_down();
+                a_saw_b = opens_in_two_minutes(b_ran);
+            }
+            a_done.count_down();
+        });
+        auto submit_b = [&]() {
+            pool.submit([&b_ran]() { b_ran.count_down(); });
+        };
+
+        if (is_queued_before) {
+            submit_b();
+            ASSERT_EQ(1U, pool.thread_count());
+            a_may_block.count_down();
+        } else {
+            a_may_block.count_down();
+            ASSERT_TRUE(opens_in_two_minutes(a_is_blocked));
+            submit_b();
+        }
+        bool finished = opens_in_two_minutes(a_done);
+        pool.close();
+
+        ASSERT_TRUE(finished);
+        ASSERT_TRUE(a_saw_b) << "queued before: " << is_queued_before;
+        ASSERT_EQ(0U, pool.blocked_count());
+    }
+}
+
+// The replacement waits for work, so nothing is to be started for more of it
+TEST(HzThreadPoolTest, a_waiting_thread_is_woken_in_the_place_of_a_blocked_one)
+{
+    boost::latch a_is_blocked(1);
+    boost::latch release(1);
+    boost::latch b_ran(1);
+    boost::latch c_ran(1);
+    std::atomic<int> starts{ 0 };
+    util::hz_thread_pool pool(
+      1,
+      std::chrono::seconds(600),
+      [&starts](std::function<void()> run) {
+          ++starts;
+          return std::thread(std::move(run));
+      },
+      2);
+    auto open = open_at_exit(release);
+    pool.submit([&]() {
+        util::hz_thread_pool::blocking_scope blocked(&pool);
+        a_is_blocked.count_down();
+        release.wait();
+    });
+    ASSERT_TRUE(opens_in_two_minutes(a_is_blocked));
+    pool.submit([&b_ran]() { b_ran.count_down(); });
+    ASSERT_TRUE(opens_in_two_minutes(b_ran));
+    ASSERT_TRUE(
+      holds_in_two_minutes([&]() { return pool.waiting_thread_count() == 1; }));
+
+    pool.submit([&c_ran]() { c_ran.count_down(); });
+
+    ASSERT_TRUE(opens_in_two_minutes(c_ran));
+    ASSERT_EQ(2, starts.load());
+}
+
+TEST(HzThreadPoolTest, no_thread_is_started_for_a_blocked_one_without_work)
+{
+    boost::latch a_is_blocked(1);
+    boost::latch release(1);
+    util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 2);
+    auto open = open_at_exit(release);
+    pool.submit([&]() {
+        util::hz_thread_pool::blocking_scope blocked(&pool);
+        a_is_blocked.count_down();
+        release.wait();
+    });
+
+    ASSERT_TRUE(opens_in_two_minutes(a_is_blocked));
+
+    ASSERT_EQ(1U, pool.thread_count());
+    ASSERT_EQ(1U, pool.blocked_count());
+}
+
+TEST(HzThreadPoolTest, stops_at_the_limit_of_extra_threads)
+{
+    boost::latch all_blocked(3);
+    boost::latch release(1);
+    boost::latch done(4);
+    util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 2);
+    auto open = open_at_exit(release);
+    for (int i = 0; i < 4; ++i) {
+        pool.submit([&]() {
+            {
+                util::hz_thread_pool::blocking_scope blocked(&pool);
+                all_blocked.try_count_down();
+                release.wait();
+            }
+            done.count_down();
+        });
+    }
+
+    ASSERT_TRUE(opens_in_two_minutes(all_blocked));
+    ASSERT_EQ(3U, pool.thread_count());
+    ASSERT_EQ(3U, pool.blocked_count());
+    ASSERT_EQ(1U, pool.get_frequent_work_state().waiting);
+    // Nor by the owner's timer
+    pool.start_thread_if_stranded();
+    ASSERT_EQ(3U, pool.thread_count());
+    release.count_down();
+    ASSERT_TRUE(opens_in_two_minutes(done));
+}
+
+TEST(HzThreadPoolTest, a_pool_without_extra_threads_never_exceeds_its_size)
+{
+    boost::latch both_blocked(2);
+    boost::latch release(1);
+    boost::latch third_ran(1);
+    util::hz_thread_pool pool(2);
+    auto open = open_at_exit(release);
+    for (int i = 0; i < 2; ++i) {
+        pool.submit([&]() {
+            util::hz_thread_pool::blocking_scope blocked(&pool);
+            both_blocked.count_down();
+            release.wait();
+        });
+    }
+    ASSERT_TRUE(opens_in_two_minutes(both_blocked));
+
+    pool.submit([&third_ran]() { third_ran.count_down(); });
+
+    ASSERT_EQ(2U, pool.thread_count());
+    ASSERT_EQ(1U, pool.get_frequent_work_state().waiting);
+    release.count_down();
+    ASSERT_TRUE(opens_in_two_minutes(third_ran));
+    ASSERT_EQ(2U, pool.thread_count());
+}
+
+TEST(HzThreadPoolTest, no_more_than_the_size_go_on_after_a_block_ends)
+{
+    constexpr int WORK_COUNT = 1000;
+    boost::latch b_is_inside(1);
+    boost::latch a_goes_on(1);
+    boost::latch release(1);
+    boost::latch done(WORK_COUNT);
+    std::atomic<int> inside{ 0 };
+    std::atomic<int> most_inside{ 0 };
+    util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 4);
+    auto open = open_at_exit(release);
+    pool.submit([&]() {
+        {
+            util::hz_thread_pool::blocking_scope blocked(&pool);
+            opens_in_two_minutes(b_is_inside);
+        }
+        a_goes_on.count_down();
+        release.wait();
+    });
+    pool.submit([&]() {
+        b_is_inside.count_down();
+        release.wait();
+    });
+    // Two threads run work now, one more than the size
+    ASSERT_TRUE(opens_in_two_minutes(a_goes_on));
+    ASSERT_EQ(2U, pool.thread_count());
+    ASSERT_EQ(0U, pool.blocked_count());
+
+    for (int i = 0; i < WORK_COUNT; ++i) {
+        pool.submit([&]() {
+            const int now = ++inside;
+            if (now > most_inside) {
+                most_inside = now;
+            }
+            // So that two threads would meet here
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            --inside;
+            done.count_down();
+        });
+    }
+    release.count_down();
+
+    ASSERT_TRUE(opens_in_two_minutes(done));
+    ASSERT_EQ(1, most_inside.load());
+}
+
+// A thread that takes no work, because enough others run, is there for the
+// next block
+TEST(HzThreadPoolTest, a_block_wakes_a_thread_that_left_the_work_to_others)
+{
+    boost::latch b_is_inside(1);
+    boost::latch a_goes_on(1);
+    boost::latch a_may_end(1);
+    boost::latch b_may_block(1);
+    boost::latch c_ran(1);
+    std::atomic<int> starts{ 0 };
+    std::atomic<bool> b_saw_c{ false };
+    util::hz_thread_pool pool(
+      1,
+      std::chrono::seconds(600),
+      [&starts](std::function<void()> run) {
+          ++starts;
+          return std::thread(std::move(run));
+      },
+      4);
+    auto open_a = open_at_exit(a_may_end);
+    auto open_b = open_at_exit(b_may_block);
+    pool.submit([&]() {
+        {
+            util::hz_thread_pool::blocking_scope blocked(&pool);
+            opens_in_two_minutes(b_is_inside);
+        }
+        a_goes_on.count_down();
+        a_may_end.wait();
+    });
+    pool.submit([&]() {
+        b_is_inside.count_down();
+        b_may_block.wait();
+        util::hz_thread_pool::blocking_scope blocked(&pool);
+        b_saw_c = opens_in_two_minutes(c_ran);
+    });
+    ASSERT_TRUE(opens_in_two_minutes(a_goes_on));
+    pool.submit([&c_ran]() { c_ran.count_down(); });
+    a_may_end.count_down();
+    // The thread of the first waits, though work is there
+    ASSERT_TRUE(
+      holds_in_two_minutes([&]() { return pool.waiting_thread_count() == 1; }));
+    ASSERT_EQ(1U, pool.get_frequent_work_state().waiting);
+
+    b_may_block.count_down();
+    // Before close(), which would end the thread that waits
+    bool c_has_run = opens_in_two_minutes(c_ran);
+    pool.close();
+
+    ASSERT_TRUE(c_has_run);
+    ASSERT_TRUE(b_saw_c);
+    ASSERT_EQ(2, starts.load());
+}
+
+TEST(HzThreadPoolTest, nested_blocks_of_a_thread_count_once)
+{
+    using scope = util::hz_thread_pool::blocking_scope;
+    std::vector<size_t> counts;
+    boost::latch done(1);
+    util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 2);
+    auto note = [&]() { counts.push_back(pool.blocked_count()); };
+    // No thread of a pool
+    {
+        scope blocked(util::hz_thread_pool::of_this_thread());
+        scope not_its_own(&pool);
+        note();
+    }
+
+    pool.submit([&]() {
+        {
+            scope outer(&pool);
+            {
+                scope inner(&pool);
+                note();
+            }
+            note();
+        }
+        note();
+        {
+            scope outer(&pool);
+            pool.block_until_work_returns();
+            note();
+        }
+        // The end of the scope is not the end of this one
+        pool.block_until_work_returns();
+        note();
+    });
+    // Not before, or it would run beside the first
+    bool first_has_returned =
+      holds_in_two_minutes([&]() { return pool.waiting_thread_count() == 1; });
+    pool.submit([&]() {
+        note();
+        done.count_down();
+    });
+    bool finished = opens_in_two_minutes(done);
+    pool.close();
+
+    ASSERT_TRUE(first_has_returned);
+    ASSERT_TRUE(finished);
+    ASSERT_EQ((std::vector<size_t>{ 0, 1, 1, 0, 1, 1, 0 }), counts);
+}
+
+TEST(HzThreadPoolTest, a_block_without_a_visible_end_ends_with_the_work)
+{
+    boost::latch b_ran(1);
+    boost::latch a_done(1);
+    std::atomic<bool> a_saw_b{ false };
+    util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 2);
+    pool.submit([&]() {
+        pool.block_until_work_returns();
+        a_saw_b = opens_in_two_minutes(b_ran);
+        a_done.count_down();
+    });
+    pool.submit([&b_ran]() { b_ran.count_down(); });
+
+    ASSERT_TRUE(opens_in_two_minutes(a_done));
+    ASSERT_TRUE(a_saw_b);
+    ASSERT_TRUE(
+      holds_in_two_minutes([&]() { return pool.blocked_count() == 0; }));
+}
+
+// The thread is blocked and nothing finishes, so only the owner's timer can
+// try again
+TEST(HzThreadPoolTest, a_failed_start_of_a_replacement_is_tried_again)
+{
+    boost::latch b_ran(1);
+    boost::latch a_done(1);
+    std::atomic<int> calls{ 0 };
+    std::atomic<bool> a_saw_b{ false };
+    util::hz_thread_pool pool(
+      1,
+      std::chrono::seconds(600),
+      [&calls](std::function<void()> run) {
+          if (++calls == 2) {
+              throw no_thread_for_the_test();
+          }
+          return std::thread(std::move(run));
+      },
+      2);
+    pool.submit([&]() {
+        util::hz_thread_pool::blocking_scope blocked(&pool);
+        a_saw_b = opens_in_two_minutes(b_ran);
+        a_done.count_down();
+    });
+    pool.submit([&b_ran]() { b_ran.count_down(); });
+    ASSERT_TRUE(
+      holds_in_two_minutes([&]() { return pool.failed_starts() == 1; }));
+    ASSERT_EQ(1U, pool.get_frequent_work_state().waiting);
+
+    pool.start_thread_if_stranded();
+
+    ASSERT_TRUE(opens_in_two_minutes(a_done));
+    ASSERT_TRUE(a_saw_b);
+    ASSERT_EQ(3, calls.load());
+}
+
+// close() has promised that all work runs, so it must not hang on work that
+// waits for other work of the queue
+TEST(HzThreadPoolTest, a_thread_that_blocks_while_the_pool_closes_is_replaced)
+{
+    boost::latch a_may_block(1);
+    boost::latch b_ran(1);
+    std::atomic<bool> a_saw_b{ false };
+    util::hz_thread_pool pool(1, std::chrono::seconds(600), {}, 2);
+    auto open = open_at_exit(a_may_block);
+    pool.submit([&]() {
+        a_may_block.wait();
+        util::hz_thread_pool::blocking_scope blocked(&pool);
+        a_saw_b = opens_in_two_minutes(b_ran);
+    });
+    pool.submit([&b_ran]() { b_ran.count_down(); });
+    std::thread closer([&pool]() { pool.close(); });
+    bool closed = holds_in_two_minutes([&]() { return pool.closed(); });
+    a_may_block.count_down();
+    closer.join();
+
+    ASSERT_TRUE(closed);
+    ASSERT_TRUE(a_saw_b);
+    ASSERT_EQ(0U, pool.thread_count());
+    ASSERT_EQ(0U, pool.blocked_count());
+}
+
+namespace {
+/// An object of the application in a thread_local variable of a thread
+struct blocks_at_the_end_of_its_thread
+{
+    ~blocks_at_the_end_of_its_thread()
+    {
+        auto* pool = util::hz_thread_pool::of_this_thread();
+        if (pool != nullptr) {
+            util::hz_thread_pool::blocking_scope blocked(pool);
+            *count = pool->blocked_count();
+            pool->block_until_work_returns();
+        }
+    }
+
+    std::atomic<size_t>* count{ nullptr };
+};
+} // namespace
+
+// The pool does not count the thread any more
+TEST(HzThreadPoolTest, a_thread_that_has_ended_does_not_count_as_blocked)
+{
+    std::atomic<size_t> count{ 100 };
+    util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 2);
+    pool.submit([&count]() {
+        static thread_local blocks_at_the_end_of_its_thread at_the_end;
+        at_the_end.count = &count;
+    });
+
+    pool.close();
+
+    ASSERT_EQ(0U, count.load());
+    ASSERT_EQ(0U, pool.blocked_count());
+}
+
+// The races are not forced: many blocks make them likely, not certain.
+TEST(HzThreadPoolTest, blocks_begin_and_end_while_work_comes)
+{
+    constexpr int ROUNDS = 20;
+    constexpr int SUBMITTERS = 8;
+    constexpr int WORK_OF_EACH = 100;
+    constexpr size_t MAX_THREADS = 4;
+    constexpr size_t EXTRA_THREADS = 16;
+    for (int round = 0; round < ROUNDS; ++round) {
+        std::atomic<int> ran{ 0 };
+        std::atomic<bool> too_many{ false };
+        util::hz_thread_pool pool(
+          MAX_THREADS, std::chrono::milliseconds(1), {}, EXTRA_THREADS);
+        std::vector<std::thread> submitters;
+        for (int s = 0; s < SUBMITTERS; ++s) {
+            submitters.emplace_back([&, s, round]() {
+                std::minstd_rand random(1 + s + round * SUBMITTERS);
+                for (int i = 0; i < WORK_OF_EACH; ++i) {
+                    const auto pause =
+                      std::chrono::microseconds(random() % 300);
+                    const auto kind = random() % 4;
+                    auto work = [&, pause, kind]() {
+                        if (kind == 0) {
+                            pool.block_until_work_returns();
+                            std::this_thread::sleep_for(pause);
+                        } else {
+                            util::hz_thread_pool::blocking_scope blocked(&pool);
+                            std::this_thread::sleep_for(pause);
+                        }
+                        if (pool.thread_count() > MAX_THREADS + EXTRA_THREADS) {
+                            too_many = true;
+                        }
+                        ++ran;
+                    };
+                    if (kind % 2 == 0) {
+                        pool.submit(work);
+                    } else {
+                        pool.submit_frequent(work);
+                    }
+                    if (random() % 16 == 0) {
+                        // Around the idle time, so that threads end meanwhile
+                        std::this_thread::sleep_for(
+                          std::chrono::microseconds(random() % 2001));
+                    }
+                }
+            });
+        }
+        for (auto& s : submitters) {
+            s.join();
+        }
+
+        pool.close();
+
+        ASSERT_EQ(SUBMITTERS * WORK_OF_EACH, ran.load()) << "round " << round;
+        ASSERT_FALSE(too_many) << "round " << round;
+        ASSERT_EQ(0U, pool.blocked_count()) << "round " << round;
+        ASSERT_EQ(0U, pool.thread_count()) << "round " << round;
+    }
+}
+
 // With one ID per batch some callers find the only ID of a batch taken. They
 // must get one from a later batch. The race is not forced, but 100 rounds make
 // it near certain.

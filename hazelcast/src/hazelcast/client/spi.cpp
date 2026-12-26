@@ -2247,8 +2247,13 @@ ClientExecutionServiceImpl::start()
 
     const auto user_pool_size =
       find_user_pool_size(user_pool_size_, util::get_available_core_count());
-    user_executor_.reset(
-      new hazelcast::util::hz_thread_pool(user_pool_size, idle_time));
+    // It runs code of the application. If that waits for the client, another
+    // thread runs what the wait may depend on.
+    user_executor_.reset(new hazelcast::util::hz_thread_pool(
+      user_pool_size,
+      idle_time,
+      {},
+      hazelcast::util::hz_thread_pool::MAX_EXTRA_THREADS));
 
     int schemaReplicationPoolSize = client_properties_.get_integer(
       client_properties_.get_schema_replication_pool_size());
