@@ -242,18 +242,13 @@ protected:
         int64_t capacity = 0;
         try {
             capacity = this->capacity().get();
-        } catch (exception::iexception&) {
+        } catch (exception::iexception& e) {
             // in case of exception return the exception via future to behave
             // consistently to member
-            try {
-                std::throw_with_nested(boost::enable_current_exception(
-                  exception::execution("ClientRingbufferProxy::readManyData",
-                                       "capacity() method failed")));
-            } catch (...) {
-                return give_out(
-                  boost::make_exceptional_future<rb::read_result_set>(
-                    std::current_exception()));
-            }
+            return give_out(boost::make_exceptional_future<rb::read_result_set>(
+              exception::execution("ClientRingbufferProxy::readManyData",
+                                   std::string("capacity() method failed: ") +
+                                     e.what())));
         }
 
         util::Preconditions::check_true(
