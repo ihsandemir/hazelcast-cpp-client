@@ -46,6 +46,7 @@
 #include <hazelcast/client/spi/impl/ClientExecutionServiceImpl.h>
 #include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
 #include <hazelcast/client/spi/impl/ClientResponseHandler.h>
+#include <hazelcast/client/spi/impl/invocation_result.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/hz_thread_pool.h>
 #include <hazelcast/util/serial_queue.h>
@@ -477,7 +478,6 @@ protected:
     }
 };
 
-#ifdef __linux__
 /// Asks again and again, until the limit
 template<typename Condition>
 static bool
@@ -493,6 +493,7 @@ holds_eventually(Condition condition, std::chrono::seconds limit)
     return true;
 }
 
+#ifdef __linux__
 /// The threads of this process
 static int
 thread_count()
@@ -793,6 +794,345 @@ TEST_F(client_thread_count_test,
     ASSERT_TRUE(opens_eventually(done));
     ASSERT_TRUE(ran_in_pool);
     ASSERT_EQ(2, value);
+}
+
+// No cluster is needed for these: the test delivers the results.
+
+// Whether the result comes before the thread sleeps, while it tells the pool,
+// or after that is not forced: many rounds make each likely.
+TEST(blocked_result_test, results_that_come_while_threads_of_a_pool_wait)
+{
+    constexpr int ROUNDS = 2000;
+    constexpr int READERS = 3;
+    std::atomic<int> sum{ 0 };
+    util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 4);
+    for (int round = 0; round < ROUNDS; ++round) {
+        auto state = boost::make_shared<spi::impl::direct_state<int>>();
+        auto future = spi::impl::future_of(state).share();
+        auto done = std::make_shared<boost::latch>(READERS);
+        for (int i = 0; i < READERS; ++i) {
+            pool.submit([&sum, future, done]() {
+                sum += future.get();
+                done->count_down();
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(round % 100));
+        state->set_value(1, true);
+
+        ASSERT_TRUE(opens_eventually(*done)) << "round " << round;
+    }
+    pool.close();
+
+    ASSERT_EQ(ROUNDS * READERS, sum.load());
+    ASSERT_EQ(0U, pool.blocked_count());
+}
+
+TEST(blocked_result_test, a_thread_of_a_pool_that_waits_is_replaced)
+{
+    boost::latch b_ran(1);
+    boost::latch a_done(1);
+    std::atomic<int> value{ 0 };
+    auto state = boost::make_shared<spi::impl::direct_state<int>>();
+    auto future = spi::impl::future_of(state).share();
+    util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 4);
+    pool.submit([&]() {
+        value = future.get();
+        a_done.count_down();
+    });
+    pool.submit([&b_ran]() { b_ran.count_down(); });
+
+    // The result comes after that, so the first had to be replaced
+    bool b_ran_meanwhile = opens_eventually(b_ran);
+    state->set_value(1, true);
+
+    ASSERT_TRUE(opens_eventually(a_done));
+    ASSERT_TRUE(b_ran_meanwhile);
+    ASSERT_EQ(1, value.load());
+}
+
+// Boost runs a deferred continuation on the thread that waits for it. That
+// thread waits for the result, and not while it runs the continuation.
+TEST(blocked_result_test, a_thread_that_runs_a_deferred_continuation_counts)
+{
+    for (const bool with_get : { true, false }) {
+        const size_t not_run = 100;
+        size_t blocked_inside = not_run;
+        size_t blocked_after = not_run;
+        boost::latch done(1);
+        auto state = boost::make_shared<spi::impl::direct_state<int>>();
+        auto future = spi::impl::future_of(state);
+        util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 2);
+        pool.submit([&]() {
+            auto continuation =
+              future.then(boost::launch::deferred, [&](boost::future<int> f) {
+                  blocked_inside = pool.blocked_count();
+                  return f.get();
+              });
+            if (with_get) {
+                continuation.get();
+            } else {
+                continuation.wait();
+            }
+            blocked_after = pool.blocked_count();
+            done.count_down();
+        });
+        // Until then the result is not there, and the thread waits for it
+        bool waited =
+          holds_eventually([&]() { return pool.blocked_count() == 1; },
+                           std::chrono::seconds(120));
+        state->set_value(1, true);
+        bool finished = opens_eventually(done);
+        pool.close();
+
+        ASSERT_TRUE(waited) << "get: " << with_get;
+        ASSERT_TRUE(finished) << "get: " << with_get;
+        ASSERT_EQ(0U, blocked_inside) << "get: " << with_get;
+        ASSERT_EQ(0U, blocked_after) << "get: " << with_get;
+    }
+}
+
+TEST(blocked_result_test,
+     a_thread_that_waits_for_the_deferred_continuation_of_another_is_blocked)
+{
+    boost::latch runs(1);
+    boost::latch done(2);
+    std::function<bool()> is_one_blocked;
+    std::atomic<bool> only_the_other_is_blocked{ false };
+    auto state = boost::make_shared<spi::impl::direct_state<int>>();
+    auto continuation = spi::impl::future_of(state)
+                          .then(boost::launch::deferred,
+                                [&](boost::future<int> f) {
+                                    runs.count_down();
+                                    only_the_other_is_blocked =
+                                      is_one_blocked();
+                                    return f.get();
+                                })
+                          .share();
+    state->set_value(1, true);
+    util::hz_thread_pool pool(2, std::chrono::seconds(60), {}, 2);
+    is_one_blocked = [&pool]() {
+        return holds_eventually([&]() { return pool.blocked_count() == 1; },
+                                std::chrono::seconds(120));
+    };
+    pool.submit([&]() {
+        continuation.get();
+        done.count_down();
+    });
+    pool.submit([&]() {
+        opens_eventually(runs);
+        continuation.get();
+        done.count_down();
+    });
+    bool finished = opens_eventually(done);
+    pool.close();
+
+    ASSERT_TRUE(finished);
+    ASSERT_TRUE(only_the_other_is_blocked);
+}
+
+class blocked_continuation_test : public ClientTest
+{
+protected:
+    using int_future = boost::future<boost::optional<int>>;
+
+    /// A client whose continuations have threads for as many at once
+    static std::shared_ptr<hazelcast_client> client_with_threads(int count)
+    {
+        auto config = get_config();
+        config.set_executor_pool_size(count);
+        return { new hazelcast_client(new_client(std::move(config)).get()),
+                 [](hazelcast_client* client) {
+                     // After a failure a continuation may wait for ever, and
+                     // the end of the client would wait for it
+                     if (!HasFailure()) {
+                         delete client;
+                     }
+                 } };
+    }
+};
+
+TEST_F(blocked_continuation_test,
+       a_continuation_that_waits_for_a_call_does_not_hold_up_the_next)
+{
+    HazelcastServer server(default_server_factory());
+    boost::latch a_is_inside(1);
+    boost::latch b_ran(1);
+    boost::latch a_done(1);
+    auto client = client_with_threads(1);
+    auto map = client->get_map(get_test_name()).get();
+    // Another thread that writes the key has to wait
+    map->lock(1).get();
+    auto a = map->get<int, int>(2).then([&](int_future) {
+        a_is_inside.count_down();
+        map->put(1, 2).get();
+        a_done.count_down();
+    });
+    ASSERT_TRUE(opens_eventually(a_is_inside));
+
+    auto b =
+      map->get<int, int>(2).then([&b_ran](int_future) { b_ran.count_down(); });
+    bool b_ran_meanwhile = opens_eventually(b_ran);
+    map->unlock(1).get();
+
+    ASSERT_TRUE(opens_eventually(a_done));
+    ASSERT_TRUE(b_ran_meanwhile);
+    ASSERT_EQ(2, (map->get<int, int>(1).get().value_or(0)));
+}
+
+TEST_F(
+  blocked_continuation_test,
+  continuations_that_create_data_structures_complete_on_a_pool_of_their_number)
+{
+    constexpr int THREADS = 2;
+    HazelcastServer server(default_server_factory());
+    // shared: after a failure the continuations still use them
+    auto all_inside = std::make_shared<boost::latch>(THREADS);
+    auto done = std::make_shared<boost::latch>(THREADS);
+    auto client = client_with_threads(THREADS);
+    auto* the_client = client.get();
+    auto map = client->get_map(get_test_name()).get();
+    std::vector<boost::future<void>> continuations;
+    for (int i = 0; i < THREADS; ++i) {
+        const auto name = get_test_name() + std::to_string(i);
+        continuations.push_back(map->get<int, int>(1).then(
+          [all_inside, done, the_client, name](int_future) {
+              all_inside->count_down();
+              // So that no thread is left
+              opens_eventually(*all_inside);
+              the_client->get_map(name).get();
+              done->count_down();
+          }));
+    }
+
+    ASSERT_TRUE(opens_eventually(*done));
+}
+
+// The continuation that is waited for has a thread of its own, which runs it
+// already. Boost waits for it, and the client is told of the begin only.
+TEST_F(
+  blocked_continuation_test,
+  a_continuation_that_waits_for_the_result_of_then_does_not_hold_up_the_next)
+{
+    HazelcastServer server(default_server_factory());
+    boost::latch c_is_attached(1);
+    boost::latch c_runs(1);
+    boost::latch b_ran(1);
+    boost::latch a_done(1);
+    std::atomic<bool> c_saw_b{ false };
+    auto client = client_with_threads(1);
+    auto map = client->get_map(get_test_name()).get();
+    // The result must not be there when the continuation is attached
+    map->lock(1).get();
+    auto a = map->get<int, int>(2).then([&](int_future) {
+        auto c = map->put(1, 2).then(boost::launch::async, [&](int_future) {
+            c_runs.count_down();
+            c_saw_b = opens_eventually(b_ran);
+        });
+        c_is_attached.count_down();
+        opens_eventually(c_runs);
+        c.wait();
+        a_done.count_down();
+    });
+    ASSERT_TRUE(opens_eventually(c_is_attached));
+    map->unlock(1).get();
+
+    auto b =
+      map->get<int, int>(2).then([&b_ran](int_future) { b_ran.count_down(); });
+
+    ASSERT_TRUE(opens_eventually(a_done));
+    ASSERT_TRUE(c_saw_b);
+}
+
+// The waiting continuation has the only thread, and the one that it waits for
+// needs another. get() is not here: it runs that one itself.
+TEST_F(blocked_continuation_test,
+       a_continuation_can_wait_in_each_of_these_ways_for_the_result_of_then)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = client_with_threads(1);
+    auto map = client->get_map(get_test_name()).get();
+    auto completes = [&](std::function<void(boost::future<int>)> wait) {
+        // shared: after a failure the continuation still uses it
+        auto done = std::make_shared<boost::latch>(1);
+        auto a = map->get<int, int>(1).then([map, wait, done](int_future) {
+            wait(map->get<int, int>(1).then([](int_future) { return 1; }));
+            done->count_down();
+        });
+        return opens_eventually(*done);
+    };
+
+    ASSERT_TRUE(completes([](boost::future<int> f) { f.wait(); })) << "wait";
+    ASSERT_TRUE(completes([](boost::future<int> f) { f.share().get(); }))
+      << "shared_future";
+    ASSERT_TRUE(completes([](boost::future<int> f) {
+        // Longer than the test waits
+        f.wait_for(boost::chrono::seconds(240));
+    }))
+      << "wait_for";
+    ASSERT_TRUE(completes([](boost::future<int> f) {
+        boost::promise<int> never;
+        auto other = never.get_future();
+        boost::wait_for_any(other, f);
+    }))
+      << "wait_for_any";
+    ASSERT_TRUE(completes([](boost::future<int> f) { f.get_exception_ptr(); }))
+      << "get_exception_ptr";
+}
+
+TEST_F(blocked_continuation_test,
+       only_the_user_executor_of_a_client_has_extra_threads)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = client_with_threads(1);
+    auto& service = spi::ClientContext(*client).get_client_execution_service();
+    const size_t limit = util::hz_thread_pool::MAX_EXTRA_THREADS;
+
+    ASSERT_EQ(256U, limit);
+    ASSERT_EQ(limit, service.get_user_executor().max_extra_threads());
+    ASSERT_EQ(0U,
+              service.get_schema_replication_executor().max_extra_threads());
+}
+
+TEST_F(blocked_continuation_test,
+       shutdown_ends_continuations_that_wait_for_a_call)
+{
+    constexpr int CONTINUATIONS = 3;
+    HazelcastServer server(default_server_factory());
+    auto client = client_with_threads(1);
+    auto& service = spi::ClientContext(*client).get_client_execution_service();
+    auto& pool = service.get_user_executor();
+    auto map = client->get_map(get_test_name()).get();
+    // Another thread that writes the key has to wait, and it is never unlocked
+    map->lock(1).get();
+    std::vector<boost::future<void>> continuations;
+    for (int i = 0; i < CONTINUATIONS; ++i) {
+        continuations.push_back(map->get<int, int>(2).then(
+          [map](int_future) { map->put(1, 2).get(); }));
+    }
+    ASSERT_TRUE(
+      holds_eventually([&]() { return pool.blocked_count() == CONTINUATIONS; },
+                       std::chrono::seconds(120)));
+    // Both are pending when the shutdown comes to them, which waits for the
+    // delayed one
+    auto delayed_ran = std::make_shared<std::atomic<bool>>(false);
+    service.schedule([delayed_ran]() { *delayed_ran = true; },
+                     std::chrono::seconds(2));
+    service.schedule_with_repetition(
+      []() {}, std::chrono::milliseconds(100), std::chrono::milliseconds(100));
+
+    auto shut_down = client->shutdown();
+
+    ASSERT_EQ(boost::future_status::ready,
+              shut_down.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(*delayed_ran);
+    for (auto& continuation : continuations) {
+        ASSERT_EQ(boost::future_status::ready,
+                  continuation.wait_for(boost::chrono::seconds(0)));
+        // What a call gets that the shutdown ends
+        ASSERT_THROW(continuation.get(),
+                     exception::hazelcast_client_not_active);
+    }
+    ASSERT_EQ(0U, pool.thread_count());
 }
 
 class client_pool_watch_test : public ClientTest

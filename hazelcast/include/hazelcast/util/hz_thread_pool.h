@@ -39,6 +39,10 @@ namespace util {
  * thread waits for work, up to its maximum, and a thread that found no work
  * for the idle time ends.
  *
+ * A pool can be given extra threads: while threads of it are blocked, see
+ * blocking_scope, it runs others in their place, above its maximum. As many as
+ * the maximum run work that does not block.
+ *
  * Must not be destroyed by one of its threads.
  */
 class HAZELCAST_API hz_thread_pool
@@ -50,13 +54,21 @@ public:
     /// call it at once.
     using thread_starter = std::function<std::thread(std::function<void()>)>;
     static constexpr std::chrono::milliseconds DEFAULT_IDLE_TIME{ 60000 };
+    /// The limit for a pool that runs code of the application, as many as the
+    /// common pool of the JDK has. A faulty program that blocks more and more
+    /// threads must not reach the limit of the process.
+    static constexpr size_t MAX_EXTRA_THREADS = 256;
 
     /// Starts no thread. Throws if it lacks memory. A maximum of 0 counts as
     /// 1, an idle time below 0 as 0.
+    /// @param max_extra_threads how many threads the pool may have above its
+    /// maximum while others are blocked. With 0 it does not count blocked
+    /// threads at all.
     explicit hz_thread_pool(
       size_t max_threads,
       std::chrono::milliseconds idle_time = DEFAULT_IDLE_TIME,
-      thread_starter starter = {});
+      thread_starter starter = {},
+      size_t max_extra_threads = 0);
 
     /// Drops the work that no thread has started, unless close() was called
     /// before, and waits for the rest
@@ -125,10 +137,44 @@ public:
     /** If the calling thread is one of this pool. */
     bool running_in_this_thread() const;
 
+    /// The pool whose thread calls, or null
+    static hz_thread_pool* of_this_thread();
+
+    /**
+     * From its construction to its destruction the calling thread counts as
+     * blocked, and the pool may run another in its place. To be put around a
+     * wait only, and without a mutex that work of the pool may need: the
+     * constructor may start a thread. Scopes of one thread nest and count
+     * once.
+     */
+    class HAZELCAST_API blocking_scope
+    {
+    public:
+        /// Does nothing if the calling thread is not one of the pool
+        explicit blocking_scope(hz_thread_pool* pool_or_null);
+        ~blocking_scope();
+
+        blocking_scope(const blocking_scope&) = delete;
+        blocking_scope& operator=(const blocking_scope&) = delete;
+
+    private:
+        /// Null if the end of this scope ends no block
+        hz_thread_pool* pool_;
+    };
+
+    /// For a wait whose end cannot be seen: the calling thread counts as
+    /// blocked until the work that it runs has returned. Does nothing if it is
+    /// not one of the pool.
+    void block_until_work_returns();
+
     /// How long a thread waits for work before it ends
     std::chrono::milliseconds idle_time() const;
     /// Threads that exist now
     size_t thread_count() const;
+    /// Threads that count as blocked now
+    size_t blocked_count() const;
+    /// How many threads the pool may have above its maximum
+    size_t max_extra_threads() const;
     /// Threads that wait for work now. A thread that has run its work is not
     /// one of them before it has looked for more.
     size_t waiting_thread_count() const;
@@ -136,7 +182,7 @@ public:
     uint64_t failed_starts() const;
     /**
      * Starts a thread if work waits, no thread is on its way to it, no
-     * thread waits for work and the pool is below its maximum. Only a start
+     * thread waits for work and the pool may have one more. Only a start
      * that failed leaves the pool so. Such work would else wait for the next
      * hand-over or for a thread that finishes its work, and neither comes
      * if the threads that are left block, for example on this very work.
@@ -213,8 +259,21 @@ private:
     bool wait_for_work(std::unique_lock<std::mutex>& lock,
                        const std::shared_ptr<worker>& self);
 
+    /// The threads that run work or are on their way to it: all but the
+    /// blocked ones and those that wait for work. Called with the mutex held.
+    size_t running_count() const;
+
+    /// Whether the pool may have one more. Called with the mutex held.
+    bool may_start_thread() const;
+
+    /// Counts the calling thread, one of this pool, as blocked. Work that
+    /// waits gets a thread in its place.
+    void begin_block();
+    void end_block();
+
     /// For work that waits: wakes the thread that began to wait last, or
-    /// starts one if none waits and the pool is below its maximum.
+    /// starts one if none waits and the pool may have one more. Does neither
+    /// if as many threads as the maximum run.
     /// @param lock holds mutex_; released when the function returns
     void get_thread(std::unique_lock<std::mutex>& lock);
 
@@ -234,6 +293,7 @@ private:
     void end_threads(std::unique_lock<std::mutex>& lock, size_t staying);
 
     const size_t max_threads_;
+    const size_t max_extra_threads_;
     const std::chrono::milliseconds idle_time_;
     const thread_starter starter_;
 
@@ -246,6 +306,8 @@ private:
     uint64_t started_{ 0 };
     /// Threads that were counted to be started and have not ended
     size_t thread_count_{ 0 };
+    /// Those of them that are blocked. Always 0 without extra threads.
+    size_t blocked_{ 0 };
     /// Threads that were woken or are being started, and have not looked at
     /// the queue yet. Each of them does, and takes care of the work it
     /// leaves there.
