@@ -125,6 +125,8 @@ public:
     /** If the calling thread is one of this pool. */
     bool running_in_this_thread() const;
 
+    /// How long a thread waits for work before it ends
+    std::chrono::milliseconds idle_time() const;
     /// Threads that exist now
     size_t thread_count() const;
     /// Threads that wait for work now. A thread that has run its work is not

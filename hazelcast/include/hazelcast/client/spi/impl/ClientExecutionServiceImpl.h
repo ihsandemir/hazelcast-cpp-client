@@ -123,6 +123,8 @@ public:
      * that work: no more work is handed over, and the threads that the pool
      * has can all be blocked. unwatch() must be called before the pool is
      * destroyed.
+     * The log handler of the application runs on the timer thread for that
+     * log line. One that blocks stops the timers of the client.
      */
     void watch(util::hz_thread_pool& pool);
 
@@ -144,12 +146,6 @@ private:
     std::unique_ptr<util::hz_thread_pool> internal_executor_;
     std::shared_ptr<util::hz_thread_pool> user_executor_;
     std::unique_ptr<util::hz_thread_pool> schema_replication_executor_;
-    // After the pools, so that it ends before them: it hands its work to them
-    std::unique_ptr<util::timer_thread> timers_;
-    spi::lifecycle_service& lifecycle_service_;
-    const client_properties& client_properties_;
-    int32_t user_pool_size_;
-    logger& logger_;
     /// Held while the timer thread uses the watched pools, so that unwatch()
     /// returns after that. Also for the timer of the watch.
     std::mutex watch_mutex_;
@@ -157,9 +153,17 @@ private:
     std::map<util::hz_thread_pool*, util::hz_thread_pool::failed_start_check>
       watched_;
     /// Its handler runs on the timer thread itself: the internal executor is
-    /// one of the pools that may have no thread. None before start() and
-    /// after shutdown().
+    /// one of the pools that may have no thread. None before start(), after
+    /// shutdown() and when the destructor has begun.
     std::unique_ptr<boost::asio::steady_timer> watch_timer_;
+    // After the pools, so that it ends before them: it hands its work to them.
+    // After what the watch uses, too: a handler of the watch can still run
+    // until this thread has ended.
+    std::unique_ptr<util::timer_thread> timers_;
+    spi::lifecycle_service& lifecycle_service_;
+    const client_properties& client_properties_;
+    int32_t user_pool_size_;
+    logger& logger_;
 
     /// To be called with watch_mutex_
     void arm_watch_timer();
@@ -167,7 +171,7 @@ private:
     /// Runs on the timer thread
     void check_watched_pools();
 
-    /// So that the timer thread can end
+    /// So that the timer thread can end. May be called more than once.
     void stop_watching();
 
     template<typename CompletionToken>

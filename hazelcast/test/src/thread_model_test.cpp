@@ -587,20 +587,25 @@ TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
 
 TEST_F(client_thread_count_test, the_idle_time_of_the_pools_is_the_property)
 {
+    using times = std::vector<std::chrono::milliseconds>;
     HazelcastServer server(default_server_factory());
-    auto idle_time_with = [](const std::string& value) {
+    // What the service gives to the pools of the other services, and what the
+    // two pools have that a test can reach
+    auto idle_times_with = [](const std::string& value) {
         auto config = get_config();
         config.set_property(client_properties::THREAD_IDLE_MILLIS, value);
         auto client = new_client(std::move(config)).get();
-        return spi::ClientContext(client)
-          .get_client_execution_service()
-          .thread_idle_time();
+        auto& service =
+          spi::ClientContext(client).get_client_execution_service();
+        return times{ service.thread_idle_time(),
+                      service.get_user_executor().idle_time(),
+                      service.get_schema_replication_executor().idle_time() };
     };
 
-    ASSERT_EQ(std::chrono::milliseconds(200), idle_time_with("200"));
-    ASSERT_EQ(std::chrono::milliseconds(0), idle_time_with("0"));
+    ASSERT_EQ(times(3, std::chrono::milliseconds(200)), idle_times_with("200"));
+    ASSERT_EQ(times(3, std::chrono::milliseconds(0)), idle_times_with("0"));
     // Not a time: the default
-    ASSERT_EQ(std::chrono::minutes(1), idle_time_with("-1"));
+    ASSERT_EQ(times(3, std::chrono::minutes(1)), idle_times_with("-1"));
 }
 
 // The continuation must not wait for the shutdown, which waits for it. It
@@ -786,11 +791,15 @@ TEST_F(client_pool_watch_test,
     boost::latch timer_is_in_the_pool(1);
     boost::latch release(1);
     std::atomic<int> calls{ 0 };
+    std::atomic<int> calls_after_unwatch{ 0 };
     std::atomic<bool> unwatched{ false };
     // It never gets a thread. The first call is the hand-over below, the
     // second is the timer of the client, which is kept there.
     util::hz_thread_pool pool(
       1, std::chrono::seconds(600), [&](std::function<void()>) -> std::thread {
+          if (unwatched) {
+              ++calls_after_unwatch;
+          }
           if (++calls == 2) {
               timer_is_in_the_pool.count_down();
               release.wait();
@@ -816,9 +825,38 @@ TEST_F(client_pool_watch_test,
 
     ASSERT_TRUE(timer_came);
     ASSERT_FALSE(returned_while_in_use);
-    ASSERT_EQ(2, calls.load());
+    // The timer may have come once more before unwatch() got its turn
+    ASSERT_GE(calls.load(), 2);
+    ASSERT_EQ(0, calls_after_unwatch.load());
     // Not watched any more: does nothing
     ASSERT_NO_THROW(service.unwatch(pool));
+}
+
+// The client always shuts its service down. One that is destroyed without
+// that must not wait for ever for the timer of the watch, which is armed
+// again every second.
+TEST_F(client_pool_watch_test,
+       a_service_that_is_destroyed_without_shutdown_ends_its_watch)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context(client);
+    auto* service =
+      new spi::impl::ClientExecutionServiceImpl("second",
+                                                context.get_client_properties(),
+                                                1,
+                                                context.get_lifecycle_service(),
+                                                context.get_logger());
+    service->start();
+    auto destroyed = std::make_shared<boost::latch>(1);
+
+    // On a thread that the test can leave behind if it never ends
+    std::thread([service, destroyed]() {
+        delete service;
+        destroyed->count_down();
+    }).detach();
+
+    ASSERT_TRUE(opens_eventually(*destroyed));
 }
 
 } // namespace test

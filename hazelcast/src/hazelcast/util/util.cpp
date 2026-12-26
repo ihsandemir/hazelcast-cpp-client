@@ -2375,6 +2375,12 @@ hz_thread_pool::running_in_this_thread() const
     return pool_of_this_thread == this;
 }
 
+std::chrono::milliseconds
+hz_thread_pool::idle_time() const
+{
+    return idle_time_;
+}
+
 size_t
 hz_thread_pool::thread_count() const
 {
