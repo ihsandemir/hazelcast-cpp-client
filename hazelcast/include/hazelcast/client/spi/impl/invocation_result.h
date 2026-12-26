@@ -395,13 +395,25 @@ private:
             // Boost marks the state as read before the get of a boost::future
             // waits. A wait which may end before the continuation has run,
             // such as wait_for, does not do that.
-            if (continuation->is_valid_) {
-                return;
+            if (!continuation->is_valid_) {
+                if (auto parent = state.lock()) {
+                    static_cast<invocation_state*>(parent.get())
+                      ->run_for_reader(continuation);
+                }
             }
-            if (auto parent = state.lock()) {
-                static_cast<invocation_state*>(parent.get())
-                  ->run_for_reader(continuation);
+            auto* pool = util::hz_thread_pool::of_this_thread();
+            if (pool != nullptr && !is_ready()) {
+                // Another thread runs the continuation, or has to. Boost waits
+                // for that when this returns, and does not tell when the wait
+                // is over.
+                pool->block_until_work_returns();
             }
+        }
+
+        bool is_ready() const
+        {
+            boost::lock_guard<boost::mutex> lock(continuation->mutex);
+            return continuation->done;
         }
 
         boost::weak_ptr<boost::detail::shared_state_base> state;
@@ -434,14 +446,43 @@ private:
             if (take_outcome()) {
                 run_and_publish(lock, false);
                 lock.lock();
-            } else if (boost::this_thread::interruption_enabled()) {
-                // Can throw, so nothing may be promised to this thread
-                this->waiters.wait(lock);
-            } else {
-                ++sleepers_;
-                sleep(lock);
-                --sleepers_;
+                continue;
             }
+            auto* pool = util::hz_thread_pool::of_this_thread();
+            if (pool != nullptr && pool->max_extra_threads() > 0) {
+                sleep_in_pool(lock, *pool);
+            } else {
+                sleep_here(lock);
+            }
+        }
+    }
+
+    /// As sleep_here, on a thread of a pool that may run another one
+    /// meanwhile. Work of that pool may need the mutex of this state, so it is
+    /// not held while the pool is told. May return without having slept.
+    void sleep_in_pool(boost::unique_lock<boost::mutex>& lock,
+                       util::hz_thread_pool& pool)
+    {
+        const auto seen = work_;
+        // Locks again at the end
+        boost::detail::relocker unlocked(lock);
+        util::hz_thread_pool::blocking_scope blocked(&pool);
+        boost::unique_lock<boost::mutex> own(this->mutex);
+        // Nobody woke this thread for what came in between
+        if (!this->done && work_ == seen) {
+            sleep_here(own);
+        }
+    }
+
+    void sleep_here(boost::unique_lock<boost::mutex>& lock)
+    {
+        if (boost::this_thread::interruption_enabled()) {
+            // Can throw, so nothing may be promised to this thread
+            this->waiters.wait(lock);
+        } else {
+            ++sleepers_;
+            sleep(lock);
+            --sleepers_;
         }
     }
 

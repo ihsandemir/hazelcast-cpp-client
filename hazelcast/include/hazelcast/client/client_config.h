@@ -349,19 +349,25 @@ public:
      * The threads of this pool run the continuations which you attach with
      * then() to the futures of the client, without a launch policy or with
      * boost::launch::sync, and other work of the client. Without this setting,
-     * or with 0 or less, the pool has at most two threads for each processor
-     * that the application may use, or eight if that is more: on Linux, its
-     * CPU affinity and CPU quota count. With this setting it has at most as
-     * many as you set. A thread starts when work waits for one, and ends when
-     * it got none for a minute.
+     * or with 0 or less, the size is two for each processor that the
+     * application may use, or eight if that is more: on Linux, its CPU
+     * affinity and CPU quota count. A thread starts when work waits for one,
+     * and ends when it got none for a minute.
      *
-     * A continuation that blocks occupies one of the threads. If as many
-     * continuations as the pool may have threads wait for something that needs
-     * another one of them, such as what another continuation does, or the
-     * creation of a data structure, none of them ever ends. Give such a
+     * The size says how many continuations run at once. One that waits with
+     * get() or wait() for a result of the client does not count meanwhile:
+     * another thread takes its place, with at most 256 threads more than the
+     * size. So a size of 1 does not keep two continuations from running at the
+     * same time when one of them has waited for the client.
+     *
+     * The client does not see other waits, such as for a mutex, a latch, or a
+     * future of the application. If as many continuations as the size wait so
+     * for something that needs another thread of the pool, such as what
+     * another continuation does, none of them ever ends. Give such a
      * continuation a thread of its own with boost::launch::async, or make the
      * pool larger. One that waits for hazelcast_client::shutdown() never ends,
-     * whatever the size. The reference manual lists what needs a thread.
+     * whatever the size. The reference manual lists what the client does not
+     * see.
      *
      * A thread that calls get() of the boost::future which then() returned runs
      * the continuation itself, unless a thread of the pool was faster. The
