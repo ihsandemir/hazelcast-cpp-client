@@ -24,6 +24,7 @@
 #include "hazelcast/client/spi/lifecycle_service.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
 #include "hazelcast/util/hz_thread_pool.h"
+#include "hazelcast/util/timer_thread.h"
 
 namespace hazelcast {
 class logger;
@@ -65,7 +66,7 @@ public:
     template<typename CompletionToken>
     void schedule(CompletionToken token, const std::chrono::milliseconds& delay)
     {
-        internal_executor_->submit_after(delay, token);
+        timers_->submit_after(*internal_executor_, delay, token);
     }
 
     template<typename CompletionToken>
@@ -74,8 +75,8 @@ public:
       const std::chrono::milliseconds& delay,
       const std::chrono::milliseconds& period)
     {
-        auto timer = std::make_shared<boost::asio::steady_timer>(
-          internal_executor_->get_executor());
+        auto timer =
+          std::make_shared<boost::asio::steady_timer>(timers_->context());
         return schedule_with_repetition_internal(token, delay, period, timer);
     }
 
@@ -108,14 +109,22 @@ public:
     bool running_in_this_thread() const;
 
 private:
+    // Guards arming a repeating timer again against cancel() and shutdown().
+    // It and the flag come first, so that they outlive the timer thread and the
+    // pools: the destructors of those wait for tasks, and a repeating task uses
+    // both when it has run.
+    std::mutex timers_mutex_;
+    /// Whether the timer thread ends, or has ended: a timer that is armed then
+    /// may never expire
+    bool timers_closed_{ false };
     std::unique_ptr<util::hz_thread_pool> internal_executor_;
     std::shared_ptr<util::hz_thread_pool> user_executor_;
     std::unique_ptr<util::hz_thread_pool> schema_replication_executor_;
+    // After the pools, so that it ends before them: it hands its work to them
+    std::unique_ptr<util::timer_thread> timers_;
     spi::lifecycle_service& lifecycle_service_;
     const client_properties& client_properties_;
     int32_t user_pool_size_;
-    // guards arming a repeating timer again against cancel()
-    std::mutex timers_mutex_;
 
     template<typename CompletionToken>
     std::shared_ptr<boost::asio::steady_timer>
@@ -136,21 +145,28 @@ private:
                 return;
             }
 
-            try {
-                token();
-            } catch (std::exception&) {
-                assert(false);
-            }
-
-            if (period.count()) {
-                std::lock_guard<std::mutex> guard(timers_mutex_);
-                bool cancelled = timer->expiry() ==
-                                 (boost::asio::steady_timer::time_point::min)();
-                if (!cancelled && lifecycle_service_.is_running()) {
-                    schedule_with_repetition_internal(
-                      token, std::chrono::seconds(-1), period, timer);
+            // The timer thread runs no task, so a long one delays no timer.
+            // A closed executor drops it: the client has shut down.
+            boost::executors::work task([=]() {
+                try {
+                    token();
+                } catch (std::exception&) {
+                    assert(false);
                 }
-            }
+
+                if (period.count()) {
+                    std::lock_guard<std::mutex> guard(timers_mutex_);
+                    bool cancelled =
+                      timer->expiry() ==
+                      (boost::asio::steady_timer::time_point::min)();
+                    if (!cancelled && !timers_closed_ &&
+                        lifecycle_service_.is_running()) {
+                        schedule_with_repetition_internal(
+                          token, std::chrono::seconds(-1), period, timer);
+                    }
+                }
+            });
+            internal_executor_->try_submit(task);
         });
         return timer;
     }

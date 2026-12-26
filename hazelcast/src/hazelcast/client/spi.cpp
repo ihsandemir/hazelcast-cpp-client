@@ -61,6 +61,7 @@
 #include "hazelcast/client/connection/write_group.h"
 #include "hazelcast/util/AddressHelper.h"
 #include "hazelcast/util/HashUtil.h"
+#include "hazelcast/util/serial_queue.h"
 #include "hazelcast/util/concurrent/BackoffIdleStrategy.h"
 #ifdef HZ_BUILD_WITH_SSL
 #include <hazelcast/util/SyncHttpsClient.h>
@@ -2154,6 +2155,8 @@ ClientExecutionServiceImpl::start()
           client_properties::INTERNAL_EXECUTOR_POOL_SIZE_DEFAULT);
     }
 
+    timers_.reset(new hazelcast::util::timer_thread());
+
     internal_executor_.reset(
       new hazelcast::util::hz_thread_pool(internalPoolSize));
 
@@ -2175,6 +2178,15 @@ ClientExecutionServiceImpl::start()
 void
 ClientExecutionServiceImpl::shutdown()
 {
+    if (timers_) {
+        {
+            // A task that runs now arms its timer before this, or not at all
+            std::lock_guard<std::mutex> guard(timers_mutex_);
+            timers_closed_ = true;
+        }
+        // Before the pools: they get the delayed work that is still waiting
+        timers_->close();
+    }
     shutdown_thread_pool(internal_executor_.get());
     shutdown_thread_pool(user_executor_.get());
     shutdown_thread_pool(schema_replication_executor_.get());
@@ -2202,7 +2214,9 @@ ClientExecutionServiceImpl::running_in_this_thread() const
             return true;
         }
     }
-    return false;
+    // The shutdown waits for the timer thread too
+    return timers_ &&
+           timers_->context().get_executor().running_in_this_thread();
 }
 
 void
@@ -3946,16 +3960,18 @@ void
 listener_service_impl::connection_added(
   const std::shared_ptr<connection::Connection> connection)
 {
-    boost::asio::post(registration_executor_->get_executor(),
-                      [=]() { connection_added_internal(connection); });
+    boost::executors::work task(
+      [=]() { connection_added_internal(connection); });
+    registration_executor_->try_submit(task);
 }
 
 void
 listener_service_impl::connection_removed(
   const std::shared_ptr<connection::Connection> connection)
 {
-    boost::asio::post(registration_executor_->get_executor(),
-                      [=]() { connection_removed_internal(connection); });
+    boost::executors::work task(
+      [=]() { connection_removed_internal(connection); });
+    registration_executor_->try_submit(task);
 }
 
 void
@@ -3969,39 +3985,45 @@ listener_service_impl::remove_event_handler(
 void
 listener_service_impl::handle_events(std::vector<arrived_event>& events)
 {
-    std::vector<std::vector<arrived_event>> of_strands(event_strands_.size());
+    std::vector<std::vector<arrived_event>> of_queues(event_queues_.size());
     for (auto& event : events) {
         auto partition_id = event.message->get_partition_id();
         std::vector<arrived_event> alone;
         auto& together = partition_id == -1
                            ? alone
-                           : of_strands[partition_id % event_strands_.size()];
+                           : of_queues[partition_id % event_queues_.size()];
         together.push_back(std::move(event));
         if (partition_id == -1) {
             // On any thread of the pool
-            post_events(event_executor_->get_executor(), std::move(alone));
+            post_events(nullptr, std::move(alone));
         }
     }
     events.clear();
-    for (std::size_t i = 0; i < of_strands.size(); ++i) {
-        if (!of_strands[i].empty()) {
-            // The strand is the same for all events of a partition
-            post_events(event_strands_[i], std::move(of_strands[i]));
+    for (std::size_t i = 0; i < of_queues.size(); ++i) {
+        if (!of_queues[i].empty()) {
+            // The queue is the same for all events of a partition
+            post_events(event_queues_[i].get(), std::move(of_queues[i]));
         }
     }
 }
 
-template<typename Executor>
 void
-listener_service_impl::post_events(const Executor& executor,
+listener_service_impl::post_events(util::serial_queue* queue,
                                    std::vector<arrived_event>&& events)
 {
     try {
-        boost::asio::post(executor, [this, events = std::move(events)]() {
+        // Made from a temporary, so the events are moved into it
+        boost::executors::work task([this, events = std::move(events)]() {
             for (const auto& event : events) {
                 process_event(event);
             }
         });
+        if (queue) {
+            queue->submit(std::move(task));
+        } else {
+            // As with a queue, a closed pool does not run them
+            event_executor_->try_submit(task);
+        }
     } catch (const std::exception& e) {
         if (client_context_.get_lifecycle_service().is_running()) {
             HZ_LOG(logger_,
@@ -4039,8 +4061,9 @@ listener_service_impl::start()
       new hazelcast::util::hz_thread_pool(number_of_event_threads_));
     registration_executor_.reset(new hazelcast::util::hz_thread_pool(1));
 
+    event_queues_.reserve(number_of_event_threads_);
     for (int i = 0; i < number_of_event_threads_; ++i) {
-        event_strands_.emplace_back(event_executor_->get_executor());
+        event_queues_.emplace_back(new util::serial_queue(*event_executor_));
     }
 
     client_connection_manager_.add_connection_listener(shared_from_this());
