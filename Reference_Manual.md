@@ -1096,17 +1096,22 @@ The above is about the futures that the client returns. The future that `then()`
 
 #### Continuations that block
 
-The user executor has at most two threads for each processor that your application may use, or eight if that is more. If you set a number with `client_config::set_executor_pool_size()`, it has at most that many. A thread starts when there is work for it, and ends after a minute without work. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
+The user executor runs at most two continuations at once for each processor that your application may use, or eight if that is more. If you set a number with `client_config::set_executor_pool_size()`, it runs at most that many. A thread starts when there is work for it, and ends after a minute without work.
 
-A continuation can call the client and wait for the result with `get()`, also behind one `then()`. That needs no thread of the user executor. The following can need one, so do not wait for it in a continuation without a thread of its own:
+A continuation can call the client and wait for the result with `get()` or `wait()`. **While it waits, it does not count: another thread takes its place if there is work.** The executor can have up to 256 threads more than its size for this. If that is not enough, the other continuations wait, and the client logs a warning after 5 seconds.
 
-- something that another continuation does, such as a latch that it counts down.
-- the creation of a data structure: the first call of `get_map()`, `get_queue()` and the like for its name. Get your data structures before.
-- a wait other than `get()`: `wait_for()`, `wait_until()`, `boost::wait_for_any()`, `has_exception()` in a loop, `get_exception_ptr()`, and `wait()` for a future that `then()` returned.
-- a future that you made of one that `then()` returned: with a second `then()`, with `unwrap()` or with `share()`.
-- `shutdown().get()`: it waits for all continuations, and so for this one, whatever the number of threads.
+So a size of 1 does not keep two continuations from running at the same time: another one can run while the first waits for the client, and go on beside it after that. Protect what they share.
 
-A continuation that waits for one of these, or that takes long, should have a thread of its own:
+The client does not see every wait. A continuation that waits in another way **occupies its thread**. If as many continuations as the size wait so for something that needs another thread of the user executor, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough. The client does not see these waits:
+
+- for a mutex, a latch, a condition variable, a sleep, or a future of your application. Something that another continuation does, such as a latch that it counts down, needs a thread.
+- for a future that you made of one that `then()` returned: with a second `then()`, with `unwrap()` or with `boost::when_all()`.
+- `has_exception()` or `is_ready()` in a loop.
+- `wait_for()`, `wait_until()`, `boost::wait_for_any()` and `get_exception_ptr()` for a future that the client returned. The creation of a data structure, which is the first call of `get_map()`, `get_queue()` and the like for its name, needs a thread, and a call that failed can need one. Wait for them with `get()` or `wait()`. For a future that `then()` returned, the client sees these waits, but not when they end: the continuation does not count until it returns.
+
+Do not wait for `shutdown().get()` in a continuation: it waits for all continuations, and so for this one, whatever the number of threads.
+
+A continuation that waits in a way that the client does not see, or that takes long, should have a thread of its own:
 
 ```c++
 map->get<std::string, std::string>("key").then(boost::launch::async, [](boost::future<boost::optional<std::string>> f) {
