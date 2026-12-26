@@ -549,6 +549,8 @@ TEST_F(client_thread_count_test, an_idle_client_has_few_threads)
       },
       IDLE_THREADS_END_WITHIN))
       << threads << " threads";
+    // One thread used the client: the reading thread kept every response
+    ASSERT_EQ(0, response_threads(client));
 }
 
 TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
