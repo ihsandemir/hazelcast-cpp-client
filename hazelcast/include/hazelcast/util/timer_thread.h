@@ -30,8 +30,10 @@
 
 namespace hazelcast {
 namespace util {
-/// One thread that waits for timers. It runs no work: an expired timer hands
-/// its work to a pool.
+/// One thread that waits for timers. An expired timer hands its work to a
+/// pool. The one piece of work that the thread runs itself is the watch of
+/// the pools of a client (ClientExecutionServiceImpl::watch()), which is for
+/// the pool that could not start a thread.
 class HAZELCAST_API timer_thread
 {
 public:
@@ -53,6 +55,7 @@ public:
                       boost::executors::work&& closure);
 
     /// For timers that are armed again: their handlers must only hand over.
+    /// The watch of the pools is the exception, see the class.
     boost::asio::io_context& context();
 
 private:

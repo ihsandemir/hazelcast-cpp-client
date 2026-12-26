@@ -2127,6 +2127,10 @@ ClientExecutionServiceImpl::ClientExecutionServiceImpl(
 
 ClientExecutionServiceImpl::~ClientExecutionServiceImpl()
 {
+    // For a service that is destroyed without shutdown(): the timer thread
+    // ends only when the members are destroyed, and must find no pool to look
+    // at and no timer to arm until then.
+    stop_watching();
     // A future may keep it longer than this. Without its threads: one of them
     // could drop the last reference then, and would have to join itself.
     shutdown_thread_pool(user_executor_.get());
@@ -2181,6 +2185,13 @@ ClientExecutionServiceImpl::start()
     watch(*internal_executor_);
     watch(*user_executor_);
     watch(*schema_replication_executor_);
+    // Held for all of it, as for the timers that repeat: shutdown() comes
+    // either before this, and then nothing is armed, or after it, and then it
+    // ends the timer.
+    std::lock_guard<std::mutex> timers_guard(timers_mutex_);
+    if (timers_closed_) {
+        return;
+    }
     std::lock_guard<std::mutex> guard(watch_mutex_);
     watch_timer_.reset(new boost::asio::steady_timer(timers_->context()));
     arm_watch_timer();

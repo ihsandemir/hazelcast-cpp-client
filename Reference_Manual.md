@@ -1096,7 +1096,7 @@ The above is about the futures that the client returns. The future that `then()`
 
 #### Continuations that block
 
-The user executor has two threads for each processor that your application may use and at least eight, or as many as you set with `client_config::set_executor_pool_size()`. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
+The user executor has at most two threads for each processor that your application may use, or eight if that is more. If you set a number with `client_config::set_executor_pool_size()`, it has at most that many. A thread starts when there is work for it, and ends after a minute without work. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
 
 A continuation can call the client and wait for the result with `get()`, also behind one `then()`. That needs no thread of the user executor. The following can need one, so do not wait for it in a continuation without a thread of its own:
 
