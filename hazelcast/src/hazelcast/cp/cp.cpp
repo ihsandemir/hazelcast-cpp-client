@@ -852,43 +852,78 @@ boost::future<T>
 fenced_lock::try_lock_and(std::chrono::milliseconds timeout,
                           T (*to_result)(int64_t))
 {
+    using namespace std::chrono;
     // the server takes a negative timeout as no limit
-    timeout = (std::max)(timeout, std::chrono::milliseconds::zero());
+    timeout = (std::max)(timeout, milliseconds::zero());
 
     auto thread_id = util::get_current_thread_id();
-    auto session_id = session_manager_.acquire_session(group_id_);
-    verify_locked_session_id_if_present(thread_id, session_id, true);
-    auto request = client::protocol::codec::fencedlock_trylock_encode(
-      group_id_,
-      object_name_,
-      session_id,
-      thread_id,
-      get_context().random_uuid(),
-      timeout.count());
+    auto invocation_uid = get_context().random_uuid();
+
+    auto new_session = [=]() {
+        auto session_id = session_manager_.acquire_session(group_id_);
+        verify_locked_session_id_if_present(thread_id, session_id, true);
+        return session_id;
+    };
+    auto new_request = [=](int64_t session_id, milliseconds time_left) {
+        return client::protocol::codec::fencedlock_trylock_encode(
+          group_id_,
+          object_name_,
+          session_id,
+          thread_id,
+          invocation_uid,
+          time_left.count());
+    };
+    auto finish = [=](int64_t fence, int64_t session_id) {
+        if (fence != INVALID_FENCE) {
+            locked_session_ids_.put(thread_id,
+                                    std::make_shared<int64_t>(session_id));
+        } else {
+            release_session(session_id);
+        }
+        return to_result(fence);
+    };
+
+    auto start = steady_clock::now();
+    auto session_id = new_session();
+    auto request = new_request(session_id, timeout);
     return invoke_and_handle<T>(
       [=](client::protocol::ClientMessage& response) {
-          auto fence = response.get_first_fixed_sized_field<int64_t>();
-          if (fence != INVALID_FENCE) {
-              locked_session_ids_.put(thread_id,
-                                      std::make_shared<int64_t>(session_id));
-          } else {
-              release_session(session_id);
-          }
-          return to_result(fence);
+          return finish(response.get_first_fixed_sized_field<int64_t>(),
+                        session_id);
       },
       [=](const boost::exception_ptr& exception) {
-          try {
-              boost::rethrow_exception(exception);
-          } catch (client::exception::session_expired&) {
-              invalidate_session(session_id);
-              verify_no_locked_session_id_present(thread_id);
-          } catch (client::exception::wait_key_cancelled&) {
-              release_session(session_id);
-          } catch (...) {
-              release_session(session_id);
-              throw;
+          auto expired = session_id;
+          auto last = exception;
+          for (;;) {
+              try {
+                  boost::rethrow_exception(last);
+              } catch (client::exception::session_expired&) {
+                  invalidate_session(expired);
+                  verify_no_locked_session_id_present(thread_id);
+              } catch (client::exception::wait_key_cancelled&) {
+                  release_session(expired);
+                  return to_result(INVALID_FENCE);
+              } catch (...) {
+                  release_session(expired);
+                  throw;
+              }
+
+              // The session was closed. Try again with a new one for the time
+              // that is left.
+              auto elapsed =
+                duration_cast<milliseconds>(steady_clock::now() - start);
+              if (elapsed >= timeout) {
+                  return to_result(INVALID_FENCE);
+              }
+              expired = new_session();
+              auto repeated = new_request(expired, timeout - elapsed);
+              auto future = invoke_and_get_future<int64_t>(repeated);
+              future.wait();
+              if (!future.has_exception()) {
+                  return finish(future.get(), expired);
+              }
+              last = future.get_exception_ptr();
           }
-          return to_result(INVALID_FENCE);
       },
       request);
 }
