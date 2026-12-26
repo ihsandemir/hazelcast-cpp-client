@@ -61,6 +61,7 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
+#include <hazelcast/client/internal/socket/TcpSocket.h>
 #include <hazelcast/client/itopic.h>
 #include <hazelcast/client/lifecycle_listener.h>
 #include <hazelcast/client/membership_listener.h>
@@ -2828,6 +2829,29 @@ TEST_F(ClientConnectionTest, writes_more_at_once_than_one_batch_takes)
     check_requests_that_waited(client, between);
 
     client.shutdown().get();
+}
+
+// The thread of the io context has ended, as at the shutdown of the client,
+// when a thread that is still sending a request gives it to the socket.
+TEST(tcp_socket_write_test, a_request_that_is_never_written_is_freed)
+{
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::resolver resolver(io);
+    config::socket_options options;
+    std::chrono::milliseconds timeout(1000);
+    internal::socket::write_threads writers({ &io });
+    auto socket = std::make_shared<internal::socket::TcpSocket>(
+      io, writers, address("127.0.0.1", 1), options, timeout, resolver);
+    auto request = std::make_shared<protocol::ClientMessage>();
+    std::weak_ptr<protocol::ClientMessage> alive = request;
+
+    auto* entry = new internal::socket::OutboundEntry;
+    entry->message = std::move(request);
+    socket->enqueue_write(nullptr, entry, entry, false);
+    ASSERT_FALSE(alive.expired());
+
+    socket.reset();
+    ASSERT_TRUE(alive.expired());
 }
 
 TEST_F(ClientConnectionTest, testTcpSocketTimeoutToOutsideNetwork)

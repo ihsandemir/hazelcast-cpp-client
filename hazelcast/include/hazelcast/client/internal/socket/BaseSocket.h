@@ -64,6 +64,8 @@ public:
 
     ~BaseSocket() override
     {
+        // Frees the requests that were queued after the thread of the io
+        // context had ended. Nothing else takes them out of the queue.
         clear_batch();
         release_all(taken_);
         delete_queued_entries();
