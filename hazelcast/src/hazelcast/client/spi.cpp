@@ -3252,13 +3252,6 @@ ClientInvocation::wait_invoked() const
 }
 
 void
-ClientInvocation::set_invoked()
-{
-    // No barrier: every call comes here
-    invoked_or_exception_set_.store(true, std::memory_order_release);
-}
-
-void
 ClientInvocation::set_send_connection(
   const std::shared_ptr<connection::Connection>& conn)
 {

@@ -212,9 +212,13 @@ public:
     bool is_costly_to_deliver() const { return is_costly_to_deliver_; }
 
     /**
-     * The request was given to a connection.
+     * The request was given to a connection. Every call comes here, so there
+     * is no barrier.
      */
-    void set_invoked();
+    void set_invoked()
+    {
+        invoked_or_exception_set_.store(true, std::memory_order_release);
+    }
 
     void set_send_connection(
       const std::shared_ptr<connection::Connection>& send_connection);
