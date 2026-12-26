@@ -41,6 +41,8 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientExecutionServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientResponseHandler.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/hz_thread_pool.h>
 #include <hazelcast/util/serial_queue.h>
@@ -461,6 +463,15 @@ protected:
           .get_client_execution_service()
           .get_user_executor();
     }
+
+    /// The response threads that have started. They stay.
+    static int response_threads(const hazelcast_client& client)
+    {
+        return static_cast<int>(spi::ClientContext(client)
+                                  .get_invocation_service()
+                                  .get_response_handler()
+                                  .started_thread_count());
+    }
 };
 
 #ifdef __linux__
@@ -509,10 +520,11 @@ thread_count_before_the_client()
 
 // What a client that does nothing keeps, with one IO thread and one member:
 // 1 reading thread, 1 write thread, 1 thread of the resolver, the timer
-// thread, 4 response threads, and 1 thread of the internal executor, which
-// has a task every 100 ms: 9. The internal executor gets a second thread for
-// the idle time when two of its tasks are due at once.
-constexpr int IDLE_CLIENT_THREADS = 10;
+// thread, and 1 thread of the internal executor, which has a task every
+// 100 ms: 5. The internal executor gets a second thread for the idle time
+// when two of its tasks are due at once. No response thread: one starts when
+// the reading thread first leaves responses to it.
+constexpr int IDLE_CLIENT_THREADS = 6;
 
 // Less than the idle time that a pool has without the property, or the tests
 // would pass without it. It is 200 times the idle time that they set, for a
@@ -553,8 +565,9 @@ TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
     auto map = client.get_map(get_test_name()).get();
     map->put(0, 0).get();
     int threads = 0;
+    // Without the response threads which the burst may start: they stay
     auto has_idle_threads_only = [&]() {
-        threads = thread_count() - before;
+        threads = thread_count() - before - response_threads(client);
         return threads <= IDLE_CLIENT_THREADS;
     };
     ASSERT_TRUE(
