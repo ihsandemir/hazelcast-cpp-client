@@ -402,18 +402,21 @@ private:
                 }
             }
             auto* pool = util::hz_thread_pool::of_this_thread();
-            if (pool != nullptr && !is_ready()) {
-                // Another thread runs the continuation, or has to. Boost waits
-                // for that when this returns, and does not tell when the wait
-                // is over.
+            if (pool != nullptr && is_left_to_another_thread()) {
+                // Boost waits for that thread when this returns, and does not
+                // tell when the wait is over
                 pool->block_until_work_returns();
             }
         }
 
-        bool is_ready() const
+        /// Whether another thread runs the continuation, or has to
+        bool is_left_to_another_thread() const
         {
             boost::lock_guard<boost::mutex> lock(continuation->mutex);
-            return continuation->done;
+            // Boost runs a deferred one on this thread when the callback
+            // returns. The first thread that does so clears the mark, and any
+            // other waits for it.
+            return !continuation->done && !continuation->is_deferred_;
         }
 
         boost::weak_ptr<boost::detail::shared_state_base> state;

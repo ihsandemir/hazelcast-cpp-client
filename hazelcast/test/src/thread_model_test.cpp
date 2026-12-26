@@ -478,7 +478,6 @@ protected:
     }
 };
 
-#ifdef __linux__
 /// Asks again and again, until the limit
 template<typename Condition>
 static bool
@@ -494,6 +493,7 @@ holds_eventually(Condition condition, std::chrono::seconds limit)
     return true;
 }
 
+#ifdef __linux__
 /// The threads of this process
 static int
 thread_count()
@@ -848,6 +848,86 @@ TEST(blocked_result_test, a_thread_of_a_pool_that_waits_is_replaced)
     ASSERT_TRUE(opens_eventually(a_done));
     ASSERT_TRUE(b_ran_meanwhile);
     ASSERT_EQ(1, value.load());
+}
+
+// Boost runs a deferred continuation on the thread that waits for it. That
+// thread waits for the result, and not while it runs the continuation.
+TEST(blocked_result_test, a_thread_that_runs_a_deferred_continuation_counts)
+{
+    for (const bool with_get : { true, false }) {
+        const size_t not_run = 100;
+        size_t blocked_inside = not_run;
+        size_t blocked_after = not_run;
+        boost::latch done(1);
+        auto state = boost::make_shared<spi::impl::direct_state<int>>();
+        auto future = spi::impl::future_of(state);
+        util::hz_thread_pool pool(1, std::chrono::seconds(60), {}, 2);
+        pool.submit([&]() {
+            auto continuation =
+              future.then(boost::launch::deferred, [&](boost::future<int> f) {
+                  blocked_inside = pool.blocked_count();
+                  return f.get();
+              });
+            if (with_get) {
+                continuation.get();
+            } else {
+                continuation.wait();
+            }
+            blocked_after = pool.blocked_count();
+            done.count_down();
+        });
+        // Until then the result is not there, and the thread waits for it
+        bool waited =
+          holds_eventually([&]() { return pool.blocked_count() == 1; },
+                           std::chrono::seconds(120));
+        state->set_value(1, true);
+        bool finished = opens_eventually(done);
+        pool.close();
+
+        ASSERT_TRUE(waited) << "get: " << with_get;
+        ASSERT_TRUE(finished) << "get: " << with_get;
+        ASSERT_EQ(0U, blocked_inside) << "get: " << with_get;
+        ASSERT_EQ(0U, blocked_after) << "get: " << with_get;
+    }
+}
+
+TEST(blocked_result_test,
+     a_thread_that_waits_for_the_deferred_continuation_of_another_is_blocked)
+{
+    boost::latch runs(1);
+    boost::latch done(2);
+    std::function<bool()> is_one_blocked;
+    std::atomic<bool> only_the_other_is_blocked{ false };
+    auto state = boost::make_shared<spi::impl::direct_state<int>>();
+    auto continuation = spi::impl::future_of(state)
+                          .then(boost::launch::deferred,
+                                [&](boost::future<int> f) {
+                                    runs.count_down();
+                                    only_the_other_is_blocked =
+                                      is_one_blocked();
+                                    return f.get();
+                                })
+                          .share();
+    state->set_value(1, true);
+    util::hz_thread_pool pool(2, std::chrono::seconds(60), {}, 2);
+    is_one_blocked = [&pool]() {
+        return holds_eventually([&]() { return pool.blocked_count() == 1; },
+                                std::chrono::seconds(120));
+    };
+    pool.submit([&]() {
+        continuation.get();
+        done.count_down();
+    });
+    pool.submit([&]() {
+        opens_eventually(runs);
+        continuation.get();
+        done.count_down();
+    });
+    bool finished = opens_eventually(done);
+    pool.close();
+
+    ASSERT_TRUE(finished);
+    ASSERT_TRUE(only_the_other_is_blocked);
 }
 
 class blocked_continuation_test : public ClientTest
