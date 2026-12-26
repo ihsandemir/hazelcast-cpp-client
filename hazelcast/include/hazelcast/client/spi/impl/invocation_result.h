@@ -461,8 +461,14 @@ private:
     }
 
     /// As sleep_here, on a thread of a pool that may run another one
-    /// meanwhile. Work of that pool may need the mutex of this state, so it is
-    /// not held while the pool is told. May return without having slept.
+    /// meanwhile. May return without having slept.
+    /// Work of that pool may need the mutex of this state, so it is not held
+    /// while the pool is told. The mutex of an outer state can be held: that
+    /// one decodes a compact value and waits here for its schema. This is safe,
+    /// since the pool runs no other code under its own mutex.
+    /// The price: an outcome that comes while the mutex is free finds no
+    /// sleeper and asks the executor for a thread, although this one is about
+    /// to take it.
     void sleep_in_pool(boost::unique_lock<boost::mutex>& lock,
                        util::hz_thread_pool& pool)
     {

@@ -1093,6 +1093,48 @@ TEST_F(blocked_continuation_test,
               service.get_schema_replication_executor().max_extra_threads());
 }
 
+TEST_F(blocked_continuation_test,
+       shutdown_ends_continuations_that_wait_for_a_call)
+{
+    constexpr int CONTINUATIONS = 3;
+    HazelcastServer server(default_server_factory());
+    auto client = client_with_threads(1);
+    auto& service = spi::ClientContext(*client).get_client_execution_service();
+    auto& pool = service.get_user_executor();
+    auto map = client->get_map(get_test_name()).get();
+    // Another thread that writes the key has to wait, and it is never unlocked
+    map->lock(1).get();
+    std::vector<boost::future<void>> continuations;
+    for (int i = 0; i < CONTINUATIONS; ++i) {
+        continuations.push_back(map->get<int, int>(2).then(
+          [map](int_future) { map->put(1, 2).get(); }));
+    }
+    ASSERT_TRUE(
+      holds_eventually([&]() { return pool.blocked_count() == CONTINUATIONS; },
+                       std::chrono::seconds(120)));
+    // Both are pending when the shutdown comes to them, which waits for the
+    // delayed one
+    auto delayed_ran = std::make_shared<std::atomic<bool>>(false);
+    service.schedule([delayed_ran]() { *delayed_ran = true; },
+                     std::chrono::seconds(2));
+    service.schedule_with_repetition(
+      []() {}, std::chrono::milliseconds(100), std::chrono::milliseconds(100));
+
+    auto shut_down = client->shutdown();
+
+    ASSERT_EQ(boost::future_status::ready,
+              shut_down.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(*delayed_ran);
+    for (auto& continuation : continuations) {
+        ASSERT_EQ(boost::future_status::ready,
+                  continuation.wait_for(boost::chrono::seconds(0)));
+        // What a call gets that the shutdown ends
+        ASSERT_THROW(continuation.get(),
+                     exception::hazelcast_client_not_active);
+    }
+    ASSERT_EQ(0U, pool.thread_count());
+}
+
 class client_pool_watch_test : public ClientTest
 {
 protected:
