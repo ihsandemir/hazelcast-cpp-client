@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <ostream>
 #include <regex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -70,6 +72,7 @@
 #include <hazelcast/client/spi/impl/invocation_result.h>
 #include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
 #include <hazelcast/client/spi/impl/ClientPartitionServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientResponseHandler.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
@@ -10160,6 +10163,344 @@ TEST_F(response_delivery_test, changes_once_a_second_at_most)
     }
     ASSERT_LT(0, changes_);
     ASSERT_GE(20, changes_);
+}
+
+/**
+ * A response handler beside the one of a client. It gets responses that no
+ * call waits for, and logs each of them on the thread that processes it.
+ */
+class response_threads_test : public ClientTest
+{
+protected:
+    using handler = spi::impl::ClientResponseHandler;
+    using numbers = std::vector<int>;
+
+    static void SetUpTestSuite()
+    {
+        member_ = new HazelcastServer{ default_server_factory() };
+    }
+
+    static void TearDownTestSuite()
+    {
+        delete member_;
+        member_ = nullptr;
+    }
+
+    void SetUp() override
+    {
+        client_.reset(new hazelcast_client(new_client(get_config()).get()));
+    }
+
+    void TearDown() override
+    {
+        if (handler_) {
+            handler_->shutdown();
+            handler_.reset();
+        }
+        if (client_) {
+            client_->shutdown().get();
+            client_.reset();
+        }
+    }
+
+    void start_handler(int thread_count,
+                       bool dynamic,
+                       handler::thread_starter starter = {})
+    {
+        handler_.reset(
+          new handler(spi::ClientContext(*client_).get_invocation_service(),
+                      logger_,
+                      thread_count,
+                      dynamic,
+                      handler::find_spin(-1, 0),
+                      detection_,
+                      std::move(starter)));
+        handler_->start();
+    }
+
+    /// As a reading thread hands over what it has read at once
+    void enqueue(const numbers& responses)
+    {
+        std::vector<std::shared_ptr<protocol::ClientMessage>> messages;
+        for (auto number : responses) {
+            auto message = std::make_shared<protocol::ClientMessage>();
+            std::memset(
+              message->wr_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN),
+              0,
+              protocol::ClientMessage::RESPONSE_HEADER_LEN);
+            message->set_correlation_id(first_id() + number);
+            messages.push_back(std::move(message));
+        }
+        handler_->enqueue(messages);
+    }
+
+    /// The responses in the order in which they were processed
+    numbers processed()
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return processed_;
+    }
+
+    size_t processed_count()
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return processed_.size();
+    }
+
+    /// The threads that processed the responses, in the same order
+    std::vector<std::thread::id> processed_by()
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return processed_by_;
+    }
+
+    int failed_start_logs()
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return failed_start_logs_;
+    }
+
+    static std::system_error no_thread()
+    {
+        return std::system_error(
+          std::make_error_code(std::errc::resource_unavailable_try_again));
+    }
+
+    /**
+     * One reading thread hands over the responses 1 and 2 to a handler with
+     * one queue. While it is in the starter of the thread, another one hands
+     * over 3 and 4.
+     *
+     * @param start_fails whether the starter then throws
+     * @param first_reader set to the thread that was in the starter
+     * @return false if the other reading thread had to wait for the starter
+     */
+    bool read_with_two_threads_during_the_start(bool start_fails,
+                                                std::thread::id& first_reader)
+    {
+        start_handler(1, false, [this, start_fails](std::function<void()> run) {
+            if (++starter_calls_ == 1) {
+                in_starter_.count_down();
+                release_.wait();
+                if (start_fails) {
+                    throw no_thread();
+                }
+            }
+            return std::thread(std::move(run));
+        });
+        std::thread first([this]() { enqueue({ 1, 2 }); });
+        first_reader = first.get_id();
+        bool is_in_starter =
+          in_starter_.wait_for(boost::chrono::seconds(120)) ==
+          boost::cv_status::no_timeout;
+        std::atomic<bool> other_is_back{ false };
+        std::thread other([&]() {
+            enqueue({ 3, 4 });
+            other_is_back = true;
+        });
+        WAIT_TRUE_EVENTUALLY(other_is_back.load());
+        bool did_not_wait = other_is_back;
+        release_.count_down();
+        first.join();
+        other.join();
+        return is_in_starter && did_not_wait;
+    }
+
+    static HazelcastServer* member_;
+
+    std::unique_ptr<hazelcast_client> client_;
+    std::mutex mutex_;
+    numbers processed_;
+    std::vector<std::thread::id> processed_by_;
+    int failed_start_logs_{ 0 };
+    std::atomic<int> starter_calls_{ 0 };
+    boost::latch in_starter_{ 1 };
+    boost::latch release_{ 1 };
+    logger logger_{ "response_threads_test",
+                    "dev",
+                    logger::level::warning,
+                    [this](const std::string&,
+                           const std::string&,
+                           logger::level,
+                           const std::string& message) { on_log(message); } };
+    util::concurrency_detection detection_{ std::chrono::milliseconds(100) };
+    std::unique_ptr<handler> handler_;
+
+private:
+    /// Above the ids of the calls of the client
+    static int64_t first_id() { return int64_t(1) << 40; }
+
+    void on_log(const std::string& message)
+    {
+        static const std::string processed =
+          "No invocation for correlationId: ";
+        static const std::string failed_start =
+          "Could not start a response thread";
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (message.compare(0, failed_start.size(), failed_start) == 0) {
+            ++failed_start_logs_;
+        } else if (message.compare(0, processed.size(), processed) == 0) {
+            processed_.push_back(static_cast<int>(
+              std::stoll(message.substr(processed.size())) - first_id()));
+            processed_by_.push_back(std::this_thread::get_id());
+        }
+    }
+};
+
+HazelcastServer* response_threads_test::member_ = nullptr;
+
+TEST_F(response_threads_test, starts_no_thread_before_a_response_is_handed_over)
+{
+    start_handler(4, false);
+
+    ASSERT_EQ(0U, handler_->started_thread_count());
+}
+
+TEST_F(response_threads_test,
+       a_single_response_stays_on_the_reading_thread_in_dynamic_mode)
+{
+    start_handler(4, true);
+
+    enqueue({ 1 });
+
+    // Processed already
+    ASSERT_EQ((numbers{ 1 }), processed());
+    ASSERT_EQ(std::this_thread::get_id(), processed_by().front());
+    ASSERT_EQ(0U, handler_->started_thread_count());
+}
+
+TEST_F(response_threads_test, a_batch_starts_the_first_thread_only)
+{
+    start_handler(4, true);
+
+    enqueue({ 1, 2 });
+
+    ASSERT_EQ_EVENTUALLY(2U, processed_count());
+    ASSERT_EQ((numbers{ 1, 2 }), processed());
+    auto threads = processed_by();
+    ASSERT_NE(std::this_thread::get_id(), threads[0]);
+    ASSERT_EQ(threads[0], threads[1]);
+    ASSERT_EQ(1U, handler_->started_thread_count());
+}
+
+TEST_F(response_threads_test,
+       shutdown_while_responses_arrive_joins_what_was_started)
+{
+    constexpr int ROUNDS = 200;
+    // Not without end: a thread ends when its queue is empty
+    constexpr int BATCHES = 30;
+    for (int round = 0; round < ROUNDS; ++round) {
+        start_handler(4, false);
+        // The batches that the reading thread has begun to hand over
+        std::atomic<int> begun{ 0 };
+        std::atomic<bool> is_shut_down{ false };
+        std::thread reader([&]() {
+            for (int batch = 0; batch < BATCHES + 2; ++batch) {
+                // The last two come after the shutdown
+                while (batch == BATCHES && !is_shut_down) {
+                    std::this_thread::yield();
+                }
+                ++begun;
+                enqueue({ 2 * batch, 2 * batch + 1 });
+            }
+        });
+        // shutdown() meets the start of the first thread, a thread that has
+        // just started, or several that run
+        const int begun_before_shutdown = 1 + round % 3;
+        while (begun < begun_before_shutdown) {
+            std::this_thread::yield();
+        }
+
+        handler_->shutdown();
+
+        const auto processed_at_shutdown = processed_count();
+        is_shut_down = true;
+        reader.join();
+        auto all = processed();
+        ASSERT_EQ(processed_at_shutdown, all.size()) << "round " << round;
+        std::sort(all.begin(), all.end());
+        ASSERT_EQ(all.end(), std::adjacent_find(all.begin(), all.end()))
+          << "a response was processed twice in round " << round;
+        std::lock_guard<std::mutex> guard(mutex_);
+        processed_.clear();
+        processed_by_.clear();
+    }
+}
+
+TEST_F(response_threads_test,
+       the_reading_thread_processes_the_responses_if_no_thread_can_start)
+{
+    const auto begin = std::chrono::steady_clock::now();
+    // As at the limit of threads of the process, then a starter that returns
+    // no thread, then one that starts
+    start_handler(4, false, [this](std::function<void()> run) {
+        switch (++starter_calls_) {
+            case 1:
+                throw no_thread();
+            case 2:
+                return std::thread();
+            default:
+                return std::thread(std::move(run));
+        }
+    });
+
+    enqueue({ 1, 2, 3 });
+    ASSERT_EQ((numbers{ 1, 2, 3 }), processed());
+    enqueue({ 4, 5 });
+    ASSERT_EQ((numbers{ 1, 2, 3, 4, 5 }), processed());
+    ASSERT_EQ(std::vector<std::thread::id>(5, std::this_thread::get_id()),
+              processed_by());
+    ASSERT_EQ(0U, handler_->started_thread_count());
+    // Logged once in 10 seconds at most
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::steady_clock::now() - begin)
+                           .count();
+    ASSERT_LE(1, failed_start_logs());
+    ASSERT_GE(1 + seconds / 10, failed_start_logs());
+
+    // A later response tries again
+    enqueue({ 6, 7 });
+    ASSERT_EQ_EVENTUALLY(7U, processed_count());
+    ASSERT_EQ((numbers{ 1, 2, 3, 4, 5, 6, 7 }), processed());
+    auto threads = processed_by();
+    ASSERT_NE(std::this_thread::get_id(), threads[5]);
+    ASSERT_EQ(threads[5], threads[6]);
+    ASSERT_EQ(1U, handler_->started_thread_count());
+    ASSERT_EQ(3, starter_calls_.load());
+}
+
+TEST_F(response_threads_test,
+       another_reading_thread_does_not_wait_for_the_start_of_a_thread)
+{
+    std::thread::id first_reader;
+    ASSERT_TRUE(read_with_two_threads_during_the_start(false, first_reader));
+
+    ASSERT_EQ_EVENTUALLY(4U, processed_count());
+    ASSERT_EQ((numbers{ 1, 2, 3, 4 }), processed());
+    auto threads = processed_by();
+    ASSERT_NE(first_reader, threads[0]);
+    ASSERT_EQ(std::vector<std::thread::id>(4, threads[0]), threads);
+    ASSERT_EQ(1U, handler_->started_thread_count());
+    ASSERT_EQ(1, starter_calls_.load());
+}
+
+TEST_F(response_threads_test,
+       a_failed_start_loses_no_response_of_another_reading_thread)
+{
+    std::thread::id first_reader;
+    ASSERT_TRUE(read_with_two_threads_during_the_start(true, first_reader));
+
+    // The thread that could not start one has processed all of them
+    ASSERT_EQ((numbers{ 1, 2, 3, 4 }), processed());
+    ASSERT_EQ(std::vector<std::thread::id>(4, first_reader), processed_by());
+    ASSERT_EQ(0U, handler_->started_thread_count());
+
+    // A later response tries again
+    enqueue({ 5, 6 });
+    ASSERT_EQ_EVENTUALLY(6U, processed_count());
+    ASSERT_EQ((numbers{ 1, 2, 3, 4, 5, 6 }), processed());
+    ASSERT_EQ(1U, handler_->started_thread_count());
+    ASSERT_EQ(2, starter_calls_.load());
 }
 
 #if defined(BOOST_ASIO_HAS_TIMERFD)
