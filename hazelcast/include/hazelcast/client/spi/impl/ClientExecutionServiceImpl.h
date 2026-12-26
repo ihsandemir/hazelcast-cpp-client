@@ -109,6 +109,14 @@ public:
     bool running_in_this_thread() const;
 
 private:
+    // Guards arming a repeating timer again against cancel() and shutdown().
+    // It and the flag come first, so that they outlive the timer thread and the
+    // pools: the destructors of those wait for tasks, and a repeating task uses
+    // both when it has run.
+    std::mutex timers_mutex_;
+    /// Whether the timer thread ends, or has ended: a timer that is armed then
+    /// may never expire
+    bool timers_closed_{ false };
     std::unique_ptr<util::hz_thread_pool> internal_executor_;
     std::shared_ptr<util::hz_thread_pool> user_executor_;
     std::unique_ptr<util::hz_thread_pool> schema_replication_executor_;
@@ -117,11 +125,6 @@ private:
     spi::lifecycle_service& lifecycle_service_;
     const client_properties& client_properties_;
     int32_t user_pool_size_;
-    // guards arming a repeating timer again against cancel() and shutdown()
-    std::mutex timers_mutex_;
-    /// Whether the timer thread ends, or has ended: a timer that is armed then
-    /// may never expire
-    bool timers_closed_{ false };
 
     template<typename CompletionToken>
     std::shared_ptr<boost::asio::steady_timer>

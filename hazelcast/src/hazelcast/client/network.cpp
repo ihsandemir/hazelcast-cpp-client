@@ -220,8 +220,9 @@ ClientConnectionManagerImpl::schedule_connect_to_all_members()
         return;
     }
 
-    // The check runs on the internal executor and does not block there: it
-    // hands the connection attempts to executor_
+    // The check runs on the internal executor and hands the connection attempts
+    // to executor_. It can wait for a lifecycle listener of the application,
+    // which runs under client_state_mutex_, and then holds one internal thread.
     connect_to_members_timer_ =
       client_.get_client_execution_service().schedule_with_repetition(
         [this]() { connect_to_all_members(); },
@@ -1903,7 +1904,7 @@ HeartbeatManager::shutdown()
         // alive. The timer holds an executor reference into the context of that
         // thread; if we defer releasing it to the HeartbeatManager destructor
         // the context will already have been destroyed (execution_service_ is a
-        // member of hazelcast_client_instance_impl declared before
+        // member of hazelcast_client_instance_impl declared after
         // connection_manager_, so it is destroyed first), causing a
         // use-after-free in the timer destructor.
         timer_.reset();
