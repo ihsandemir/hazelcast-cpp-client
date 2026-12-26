@@ -193,7 +193,8 @@ private:
                 return;
             }
 
-            // The timer thread runs no task, so a long one delays no timer.
+            // The timer thread runs no task but the watch of the pools, so a
+            // long one delays no timer.
             // A closed executor drops it: the client has shut down.
             boost::executors::work task([=]() {
                 try {
