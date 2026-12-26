@@ -74,6 +74,7 @@
 #include "hazelcast/util/Preconditions.h"
 #include "hazelcast/util/Clearable.h"
 #include "hazelcast/util/hz_thread_pool.h"
+#include "hazelcast/util/timer_thread.h"
 #include "hazelcast/util/Destroyable.h"
 #include "hazelcast/util/Closeable.h"
 #include "hazelcast/util/SyncHttpClient.h"
@@ -1986,14 +1987,20 @@ hz_thread_pool::closed()
 void
 hz_thread_pool::submit(boost::executors::work&& closure)
 {
-    {
-        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
-        if (!closed_) {
-            boost::asio::post(*pool_, closure);
-            return;
-        }
+    if (!try_submit(closure)) {
+        closure();
     }
-    closure();
+}
+
+bool
+hz_thread_pool::try_submit(boost::executors::work& closure)
+{
+    std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+    if (closed_) {
+        return false;
+    }
+    boost::asio::post(*pool_, std::move(closure));
+    return true;
 }
 
 void
@@ -2076,7 +2083,8 @@ hz_thread_pool::busy_check::is_due(const frequent_work_state& state,
 void
 hz_thread_pool::run_frequent()
 {
-    // Other work of the pool, such as a timer, gets its turn after this many
+    // Other work of the pool, such as delayed work that the timer thread
+    // handed over, gets its turn after this many
     constexpr int MAX_IN_A_ROW = 64;
 
     std::unique_lock<std::mutex> lock(frequent_mutex_);
@@ -2097,20 +2105,59 @@ hz_thread_pool::run_frequent()
     // who submitted it since
 }
 
+bool
+hz_thread_pool::try_executing_one()
+{
+    return true;
+}
+
+bool
+hz_thread_pool::running_in_this_thread() const
+{
+    return pool_->get_executor().running_in_this_thread();
+}
+
+timer_thread::timer_thread()
+  : guard_(boost::asio::make_work_guard(context_))
+  , thread_([this]() { context_.run(); })
+{
+}
+
+timer_thread::~timer_thread()
+{
+    close();
+}
+
 void
-hz_thread_pool::submit_after(const std::chrono::milliseconds& delay,
-                             boost::executors::work&& closure)
+timer_thread::close()
+{
+    {
+        std::lock_guard<std::shared_timed_mutex> guard(close_mutex_);
+        closed_ = true;
+    }
+    std::lock_guard<std::mutex> guard(join_mutex_);
+    // run() returns when the last timer has handed its work over
+    guard_.reset();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void
+timer_thread::submit_after(hz_thread_pool& pool,
+                           const std::chrono::milliseconds& delay,
+                           boost::executors::work&& closure)
 {
     {
         std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
         if (!closed_) {
             auto timer =
-              std::make_shared<boost::asio::steady_timer>(*pool_, delay);
+              std::make_shared<boost::asio::steady_timer>(context_, delay);
             // the handler owns the timer: destroying a timer cancels it
             timer->async_wait(
-              [timer, closure](boost::system::error_code ec) mutable {
+              [timer, &pool, closure](boost::system::error_code ec) mutable {
                   if (!ec) {
-                      closure();
+                      pool.submit(std::move(closure));
                   }
               });
             return;
@@ -2119,22 +2166,10 @@ hz_thread_pool::submit_after(const std::chrono::milliseconds& delay,
     closure();
 }
 
-bool
-hz_thread_pool::try_executing_one()
+boost::asio::io_context&
+timer_thread::context()
 {
-    return true;
-}
-
-boost::asio::thread_pool::executor_type
-hz_thread_pool::get_executor() const
-{
-    return pool_->get_executor();
-}
-
-bool
-hz_thread_pool::running_in_this_thread() const
-{
-    return pool_->get_executor().running_in_this_thread();
+    return context_;
 }
 } // namespace util
 } // namespace hazelcast

@@ -18,6 +18,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <future>
@@ -990,14 +991,13 @@ protected:
         // Keeps the only thread that runs what follows a call
         auto started = std::make_shared<boost::latch>(1);
         auto dropped = std::make_shared<boost::latch>(1);
-        boost::asio::post(spi::ClientContext(client)
-                            .get_client_execution_service()
-                            .get_user_executor()
-                            .get_executor(),
-                          [started, dropped]() {
-                              started->count_down();
-                              dropped->wait_for(boost::chrono::seconds(60));
-                          });
+        spi::ClientContext(client)
+          .get_client_execution_service()
+          .get_user_executor()
+          .submit([started, dropped]() {
+              started->count_down();
+              dropped->wait_for(boost::chrono::seconds(60));
+          });
         ASSERT_OPEN_EVENTUALLY(*started);
         spi::ClientContext context(client);
         auto last_call = [&]() {
@@ -3100,6 +3100,119 @@ TEST_F(replicated_map_event_test, handler_should_keep_the_name_of_the_map)
     client.shutdown().get();
 }
 
+/// The order of the events of a key, and what a listener which blocks holds up
+class ClientListenerOrderTest : public ClientTest
+{};
+
+TEST_F(ClientListenerOrderTest, a_blocked_listener_holds_up_only_its_partition)
+{
+    constexpr int EVENT_THREADS = 5;
+    constexpr std::size_t OTHER_KEYS = 20;
+    constexpr int PUTS = 10;
+    constexpr int KEY_A = 0;
+
+    HazelcastServer server(default_server_factory());
+    // Before the client, whose threads use them
+    boost::latch a_blocked(1);
+    boost::latch release(1);
+    boost::latch others(OTHER_KEYS);
+    boost::latch a_all(PUTS);
+    boost::latch joined(1);
+    std::atomic<bool> a_went_on{ false };
+    std::mutex mutex;
+    std::vector<int> a_values;
+
+    auto config = get_config();
+    config.set_property(client_properties::EVENT_THREAD_COUNT,
+                        std::to_string(EVENT_THREADS));
+    auto client = new_client(std::move(config)).get();
+    spi::ClientContext context(client);
+    auto partition_of = [&context](int key) {
+        return context.get_partition_service().get_partition_id(
+          context.get_serialization_service().to_data<int>(key));
+    };
+    // An event thread handles the events of several partitions one after the
+    // other: which ones go together is decided by this remainder. So a listener
+    // which blocks holds up these partitions too.
+    const int blocked = partition_of(KEY_A) % EVENT_THREADS;
+    std::vector<int> other_keys;
+    std::unordered_set<int> other_partitions;
+    for (int key = KEY_A + 1; other_keys.size() < OTHER_KEYS; ++key) {
+        auto partition = partition_of(key);
+        if (partition % EVENT_THREADS != blocked &&
+            other_partitions.insert(partition).second) {
+            other_keys.push_back(key);
+        }
+    }
+
+    auto on_event = [&](const entry_event& event) {
+        if (event.get_key().get<int>().value() != KEY_A) {
+            others.count_down();
+            return;
+        }
+        bool is_first;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            is_first = a_values.empty();
+            a_values.push_back(event.get_value().get<int>().value());
+        }
+        if (is_first) {
+            a_blocked.count_down();
+            release.wait();
+            a_went_on = true;
+        }
+        a_all.count_down();
+    };
+    auto map = client.get_map(get_test_name()).get();
+    map
+      ->add_entry_listener(
+        entry_listener()
+          .on_added([on_event](entry_event&& event) { on_event(event); })
+          .on_updated([on_event](entry_event&& event) { on_event(event); }),
+        true)
+      .get();
+    // A failed assertion must not leave the event thread blocked: the client
+    // waits for it when it ends
+    util::finally release_at_the_end(
+      [&release]() { release.try_count_down(); });
+
+    for (int value = 0; value < PUTS; ++value) {
+        map->put(KEY_A, value).get();
+    }
+    ASSERT_OPEN_EVENTUALLY(a_blocked);
+    for (auto key : other_keys) {
+        map->put(key, key).get();
+    }
+    ASSERT_OPEN_EVENTUALLY(others);
+    ASSERT_FALSE(a_went_on);
+
+    // The events of the member list belong to no partition
+    client.get_cluster().add_membership_listener(
+      membership_listener().on_joined(
+        [&joined](const membership_event&) { joined.try_count_down(); }));
+    HazelcastServer second(default_server_factory());
+    ASSERT_OPEN_EVENTUALLY(joined);
+    ASSERT_FALSE(a_went_on);
+    {
+        // One at a time: the events of the key that followed wait for the
+        // first one
+        std::lock_guard<std::mutex> lock(mutex);
+        ASSERT_EQ(1U, a_values.size());
+    }
+
+    release.count_down();
+    ASSERT_OPEN_EVENTUALLY(a_all);
+    std::vector<int> expected;
+    for (int value = 0; value < PUTS; ++value) {
+        expected.push_back(value);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ASSERT_EQ(expected, a_values);
+    }
+    client.shutdown().get();
+}
+
 TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
 {
     HazelcastServer server(default_server_factory());
@@ -3756,6 +3869,8 @@ struct last_copy
     std::atomic<bool> waited_for{ false };
     // if drop() was called by a thread that delivers responses
     std::atomic<bool> on_response_thread{ false };
+    // if drop() was called by the thread that waits for the timers
+    std::atomic<bool> on_timer_thread{ false };
 };
 
 static void
@@ -3822,6 +3937,32 @@ TEST_F(IssueTest, last_copy_can_be_dropped_on_a_thread_of_the_client)
                       copy->drop();
                   },
                   [](const boost::exception_ptr&) {}));
+          } },
+        // The timer thread runs no task, but it destroys the handler of a
+        // cancelled timer, and with it the last copy of the task.
+        { "timer thread",
+          [](copy_ptr copy) {
+              spi::ClientContext context(*copy->client);
+              auto& service = context.get_client_execution_service();
+              // Set before the cancel, read when the task is destroyed
+              auto timer_executor =
+                std::make_shared<boost::asio::any_io_executor>();
+              std::shared_ptr<void> held_by_task(
+                nullptr, [copy, timer_executor](void*) {
+                    auto timer_thread =
+                      timer_executor
+                        ->target<boost::asio::io_context::executor_type>();
+                    copy->on_timer_thread =
+                      timer_thread && timer_thread->running_in_this_thread();
+                    copy->drop();
+                });
+              auto timer =
+                service.schedule_with_repetition([held_by_task]() {},
+                                                 std::chrono::hours(1),
+                                                 std::chrono::hours(1));
+              *timer_executor = timer->get_executor();
+              held_by_task.reset();
+              service.cancel(timer);
           } }
     };
 
@@ -3839,6 +3980,7 @@ TEST_F(IssueTest, last_copy_can_be_dropped_on_a_thread_of_the_client)
         thread.second(copy);
         ASSERT_NO_FATAL_FAILURE(assert_client_goes_away(copy));
         ASSERT_EQ(is_for_response_thread, copy->on_response_thread);
+        ASSERT_EQ(thread.first == "timer thread", copy->on_timer_thread);
     }
 }
 
@@ -4170,6 +4312,74 @@ TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
       [&ran]() { ran = true; }, std::chrono::milliseconds(1));
 
     ASSERT_TRUE(ran);
+}
+
+TEST_F(IssueTest, repeating_task_runs_on_the_internal_executor_until_cancelled)
+{
+    HazelcastServer server(default_server_factory());
+    client_config config;
+    // One thread, so that the test knows the thread of the internal executor
+    // and when it has finished a run
+    config.set_property(client_properties::INTERNAL_EXECUTOR_POOL_SIZE, "1");
+    auto hz = new_client(std::move(config)).get();
+    auto& service = spi::ClientContext(hz).get_client_execution_service();
+
+    struct task_state
+    {
+        std::thread::id internal_thread;
+        boost::latch thread_known{ 1 };
+        std::atomic<int> runs{ 0 };
+        std::atomic<int> runs_on_other_threads{ 0 };
+        boost::latch in_third_run{ 1 };
+        boost::latch cancelled{ 1 };
+        boost::latch third_run_ended{ 1 };
+    };
+    auto state = std::make_shared<task_state>();
+    service.execute([state]() {
+        state->internal_thread = std::this_thread::get_id();
+        state->thread_known.count_down();
+    });
+    ASSERT_OPEN_EVENTUALLY(state->thread_known);
+
+    auto timer = service.schedule_with_repetition(
+      [state]() {
+          if (std::this_thread::get_id() != state->internal_thread) {
+              ++state->runs_on_other_threads;
+          }
+          if (++state->runs == 3) {
+              state->in_third_run.count_down();
+              // so that cancel() returns while this run is under way
+              state->cancelled.wait_for(boost::chrono::seconds(120));
+          }
+      },
+      std::chrono::milliseconds(1),
+      std::chrono::milliseconds(1));
+    ASSERT_OPEN_EVENTUALLY(state->in_third_run);
+    service.cancel(timer);
+    state->cancelled.count_down();
+    // The thread gets to this after the run has ended and the task has decided
+    // whether it arms its timer again. The shutdown must not decide that.
+    service.execute([state]() { state->third_run_ended.count_down(); });
+    ASSERT_OPEN_EVENTUALLY(state->third_run_ended);
+    // Waits for a timer that is armed, and for its task
+    hz.shutdown().get();
+
+    ASSERT_EQ(3, state->runs.load());
+    ASSERT_EQ(0, state->runs_on_other_threads.load());
+}
+
+TEST_F(IssueTest, shutdown_waits_for_delayed_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto ran = std::make_shared<std::atomic<bool>>(false);
+    // Long enough to be still waiting when the execution service shuts down
+    spi::ClientContext(hz).get_client_execution_service().schedule(
+      [ran]() { *ran = true; }, std::chrono::seconds(2));
+
+    hz.shutdown().get();
+
+    ASSERT_TRUE(*ran);
 }
 
 /// get_map() and the like of an object that the client has already

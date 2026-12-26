@@ -199,8 +199,6 @@ ClientConnectionManagerImpl::start()
 
     executor_.reset(
       new hazelcast::util::hz_thread_pool(EXECUTOR_CORE_POOL_SIZE));
-    connect_to_members_timer_ =
-      boost::asio::steady_timer(executor_->get_executor());
 
     heartbeat_.start();
 
@@ -222,15 +220,14 @@ ClientConnectionManagerImpl::schedule_connect_to_all_members()
         return;
     }
 
-    connect_to_members_timer_->expires_after(boost::asio::chrono::seconds(1));
-    connect_to_members_timer_->async_wait([=](boost::system::error_code ec) {
-        if (ec == boost::asio::error::operation_aborted) {
-            return;
-        }
-        connect_to_all_members();
-
-        schedule_connect_to_all_members();
-    });
+    // The check runs on the internal executor and hands the connection attempts
+    // to executor_. It can wait for a lifecycle listener of the application,
+    // which runs under client_state_mutex_, and then holds one internal thread.
+    connect_to_members_timer_ =
+      client_.get_client_execution_service().schedule_with_repetition(
+        [this]() { connect_to_all_members(); },
+        std::chrono::seconds(1),
+        std::chrono::seconds(1));
 }
 
 void
@@ -241,9 +238,15 @@ ClientConnectionManagerImpl::shutdown()
         return;
     }
 
-    if (connect_to_members_timer_) {
+    {
         std::lock_guard<std::mutex> guard(connect_to_members_timer_mutex_);
-        connect_to_members_timer_->cancel();
+        if (connect_to_members_timer_) {
+            client_.get_client_execution_service().cancel(
+              connect_to_members_timer_);
+            // The timer needs the execution service, which can be destroyed
+            // before this
+            connect_to_members_timer_.reset();
+        }
     }
 
     heartbeat_.shutdown();
@@ -532,7 +535,7 @@ ClientConnectionManagerImpl::submit_connect_to_cluster_task()
         return;
     }
 
-    boost::asio::post(executor_->get_executor(), [=]() {
+    boost::executors::work task([=]() {
         try {
             do_connect_to_cluster();
 
@@ -556,6 +559,7 @@ ClientConnectionManagerImpl::submit_connect_to_cluster_task()
                          e.what()));
         }
     });
+    executor_->try_submit(task);
 }
 
 void
@@ -588,8 +592,8 @@ ClientConnectionManagerImpl::connect_to_all_members()
             // submit a task for this address only if there is no other pending
             // connection attempt for it
             member member_to_connect = m;
-            boost::asio::post(
-              executor_->get_executor(), [member_to_connect, this]() {
+            boost::executors::work task(
+              [member_to_connect, this]() {
                   try {
                       if (!client_.get_lifecycle_service().is_running()) {
                           return;
@@ -608,6 +612,7 @@ ClientConnectionManagerImpl::connect_to_all_members()
                                .str());
                   }
               });
+            executor_->try_submit(task);
         }
     }
 }
@@ -860,10 +865,10 @@ ClientConnectionManagerImpl::initialize_client_on_cluster(
 
                 auto self = shared_from_this();
 
-                boost::asio::post(
-                  executor_->get_executor(), [self, target_cluster_id]() {
-                      self->initialize_client_on_cluster(target_cluster_id);
-                  });
+                boost::executors::work task([self, target_cluster_id]() {
+                    self->initialize_client_on_cluster(target_cluster_id);
+                });
+                executor_->try_submit(task);
             }
         }
     }
@@ -938,10 +943,10 @@ ClientConnectionManagerImpl::on_authenticated(
                 // regardless the cluster id is changed or not.
                 client_state_ = client_state::CONNECTED_TO_CLUSTER;
                 auto self = shared_from_this();
-                boost::asio::post(
-                  executor_->get_executor(), [self, new_cluster_id]() {
-                      self->initialize_client_on_cluster(new_cluster_id);
-                  });
+                boost::executors::work task([self, new_cluster_id]() {
+                    self->initialize_client_on_cluster(new_cluster_id);
+                });
+                executor_->try_submit(task);
             } else {
                 established_initial_cluster_connection = true;
                 client_state_ = client_state::INITIALIZED_ON_CLUSTER;
@@ -1895,13 +1900,13 @@ HeartbeatManager::shutdown()
 {
     if (timer_) {
         client_.get_client_execution_service().cancel(timer_);
-        // Release the timer while the execution service's thread pool is still
-        // alive. The timer holds an executor reference into that pool; if we
-        // defer releasing it to the HeartbeatManager destructor the pool will
-        // already have been destroyed (execution_service_ is a member of
-        // hazelcast_client_instance_impl declared before connection_manager_,
-        // so it is destroyed first), causing a use-after-free in the timer
-        // destructor.
+        // Release the timer while the execution service's timer thread is still
+        // alive. The timer holds an executor reference into the context of that
+        // thread; if we defer releasing it to the HeartbeatManager destructor
+        // the context will already have been destroyed (execution_service_ is a
+        // member of hazelcast_client_instance_impl declared after
+        // connection_manager_, so it is destroyed first), causing a
+        // use-after-free in the timer destructor.
         timer_.reset();
     }
 }
