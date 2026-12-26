@@ -4756,12 +4756,22 @@ TEST(HzThreadPoolTest,
       std::chrono::steady_clock::now() + std::chrono::seconds(120);
     while (all_ran && !one_thread_left &&
            std::chrono::steady_clock::now() < deadline) {
+        // All threads wait, so the one that ran the last work began last.
+        // No thread starts meanwhile: the count that is the same before and
+        // after is the count in between.
+        bool all_wait = holds_in_two_minutes([&]() {
+            auto count = pool.thread_count();
+            return pool.waiting_thread_count() == count &&
+                   pool.thread_count() == count;
+        });
         // shared: the thread may still use it when the round ends
         auto ran = std::make_shared<boost::latch>(1);
         pool.submit([ran]() { ran->count_down(); });
-        all_ran = opens_in_two_minutes(*ran);
+        all_ran = all_wait && opens_in_two_minutes(*ran);
         // Asked right after work ran: the work goes on, and its thread lives
         one_thread_left = pool.thread_count() == 1;
+        // The rhythm of the work, far below the idle time. Nothing depends on
+        // what the threads get done in it.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     pool.close();
@@ -5008,6 +5018,235 @@ TEST(HzThreadPoolTest, work_left_by_a_close_from_the_pool_is_not_dropped)
     }
 
     ASSERT_TRUE(ran);
+}
+
+static std::system_error
+no_thread_for_the_test()
+{
+    return std::system_error(
+      std::make_error_code(std::errc::resource_unavailable_try_again));
+}
+
+// The work that got no thread is what the only thread waits for. No more work
+// comes and no thread finishes, so nothing but the owner's timer can help.
+TEST(HzThreadPoolTest,
+     a_thread_is_started_for_stranded_work_while_the_others_are_blocked)
+{
+    // shared: after a failure the blocked thread still uses them
+    auto first_inside = std::make_shared<boost::latch>(1);
+    auto second_ran = std::make_shared<boost::latch>(1);
+    auto first_saw_the_second = std::make_shared<boost::latch>(1);
+    std::atomic<int> calls{ 0 };
+    util::hz_thread_pool pool(
+      2, std::chrono::seconds(600), [&calls](std::function<void()> run) {
+          if (++calls == 2) {
+              throw no_thread_for_the_test();
+          }
+          return std::thread(std::move(run));
+      });
+    pool.submit([first_inside, second_ran, first_saw_the_second]() {
+        first_inside->count_down();
+        if (opens_in_two_minutes(*second_ran)) {
+            first_saw_the_second->count_down();
+        }
+    });
+    ASSERT_TRUE(opens_in_two_minutes(*first_inside));
+    pool.submit([second_ran]() { second_ran->count_down(); });
+    ASSERT_EQ(1U, pool.failed_starts());
+    ASSERT_EQ(1U, pool.thread_count());
+    ASSERT_EQ(1U, pool.get_frequent_work_state().waiting);
+
+    pool.start_thread_if_stranded();
+
+    ASSERT_TRUE(opens_in_two_minutes(*second_ran));
+    ASSERT_TRUE(opens_in_two_minutes(*first_saw_the_second));
+    ASSERT_EQ(3, calls.load());
+    // Nothing is stranded any more
+    pool.start_thread_if_stranded();
+    ASSERT_EQ(3, calls.load());
+}
+
+// While a start is under way, frequent work is left to the thread that is to
+// come. If it does not come, a thread that began to wait meanwhile gets it.
+TEST(HzThreadPoolTest,
+     a_failed_start_wakes_a_waiting_thread_for_the_work_left_to_it)
+{
+    boost::latch first_inside(1);
+    boost::latch go(1);
+    boost::latch left_ran(1);
+    std::atomic<int> calls{ 0 };
+    std::atomic<bool> a_thread_waited{ false };
+    util::hz_thread_pool* the_pool = nullptr;
+    util::hz_thread_pool pool(
+      2, std::chrono::seconds(600), [&](std::function<void()> run) {
+          if (++calls != 2) {
+              return std::thread(std::move(run));
+          }
+          // The first thread finishes all there is and begins to wait
+          go.count_down();
+          a_thread_waited = holds_in_two_minutes(
+            [&]() { return the_pool->waiting_thread_count() == 1; });
+          // This start is on the way, so nobody is woken for this
+          the_pool->submit_frequent([&left_ran]() { left_ran.count_down(); });
+          throw no_thread_for_the_test();
+      });
+    the_pool = &pool;
+    pool.submit([&]() {
+        first_inside.count_down();
+        go.wait();
+    });
+    ASSERT_TRUE(opens_in_two_minutes(first_inside));
+
+    // The only thread is busy, so this starts the second, which fails
+    pool.submit([]() {});
+
+    ASSERT_TRUE(a_thread_waited);
+    ASSERT_TRUE(opens_in_two_minutes(left_ran));
+    ASSERT_EQ(1U, pool.failed_starts());
+    ASSERT_EQ(2, calls.load());
+    ASSERT_EQ(1U, pool.thread_count());
+}
+
+// With a short idle time a thread can end before the one who started it has
+// stored it. It must be joined all the same, and close() beside such a start
+// must not return before the start is over.
+TEST(HzThreadPoolTest, a_thread_that_ends_before_its_start_is_over_is_joined)
+{
+    boost::latch thread_ended(1);
+    std::atomic<bool> ran{ false };
+    std::atomic<bool> ended_in_time{ false };
+    std::atomic<bool> closing_in_time{ false };
+    std::atomic<bool> start_is_over{ false };
+    util::hz_thread_pool* the_pool = nullptr;
+    util::hz_thread_pool pool(
+      2, std::chrono::milliseconds(1), [&](std::function<void()> run) {
+          std::thread thread(std::move(run));
+          ended_in_time = holds_in_two_minutes(
+            [&]() { return the_pool->thread_count() == 0; });
+          thread_ended.count_down();
+          closing_in_time =
+            holds_in_two_minutes([&]() { return the_pool->closed(); });
+          // close() had its chance to return too early
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          start_is_over = true;
+          return thread;
+      });
+    the_pool = &pool;
+    // The start runs on the thread that hands the work over
+    std::thread submitter([&]() { pool.submit([&ran]() { ran = true; }); });
+    bool ended = opens_in_two_minutes(thread_ended);
+
+    pool.close();
+    bool start_was_over = start_is_over;
+    submitter.join();
+
+    ASSERT_TRUE(ended);
+    ASSERT_TRUE(ended_in_time);
+    ASSERT_TRUE(closing_in_time);
+    ASSERT_TRUE(ran);
+    ASSERT_TRUE(start_was_over);
+    ASSERT_EQ(0U, pool.thread_count());
+    // An unjoined thread would end the process when the pool is destroyed
+}
+
+// The thread that takes work starts another for what is left. If that fails,
+// it takes the rest itself after its work.
+TEST(HzThreadPoolTest, a_start_that_fails_in_a_thread_of_the_pool_loses_no_work)
+{
+    boost::latch gate(1);
+    boost::latch done(2);
+    std::atomic<int> calls{ 0 };
+    std::atomic<bool> failed_in_the_pool{ false };
+    util::hz_thread_pool* the_pool = nullptr;
+    util::hz_thread_pool pool(
+      2, std::chrono::seconds(600), [&](std::function<void()> run) {
+          if (++calls == 2) {
+              failed_in_the_pool = the_pool->running_in_this_thread();
+              throw no_thread_for_the_test();
+          }
+          // Holds the thread back before it gets to the pool
+          return std::thread([&gate, run]() {
+              gate.wait();
+              run();
+          });
+      });
+    the_pool = &pool;
+    pool.submit_frequent([&done]() { done.count_down(); });
+    // The thread for the first is on its way, so this hand-over starts none
+    pool.submit_frequent([&done]() { done.count_down(); });
+    int calls_of_the_hand_overs = calls;
+
+    gate.count_down();
+
+    ASSERT_EQ(1, calls_of_the_hand_overs);
+    ASSERT_TRUE(opens_in_two_minutes(done));
+    ASSERT_TRUE(failed_in_the_pool);
+    ASSERT_EQ(1U, pool.failed_starts());
+    ASSERT_EQ(2, calls.load());
+    ASSERT_EQ(1U, pool.thread_count());
+}
+
+// close() waits for a start that is under way. If it fails, the pool has no
+// thread for the work, and close() runs it.
+TEST(HzThreadPoolTest, close_runs_the_work_of_a_start_that_fails_beside_it)
+{
+    boost::latch in_starter(1);
+    std::atomic<bool> closing_in_time{ false };
+    std::thread::id ran_on;
+    util::hz_thread_pool* the_pool = nullptr;
+    util::hz_thread_pool pool(
+      2, std::chrono::seconds(600), [&](std::function<void()>) -> std::thread {
+          in_starter.count_down();
+          closing_in_time =
+            holds_in_two_minutes([&]() { return the_pool->closed(); });
+          throw no_thread_for_the_test();
+      });
+    the_pool = &pool;
+    // The start runs on the thread that hands the work over
+    std::thread submitter([&]() {
+        pool.submit([&ran_on]() { ran_on = std::this_thread::get_id(); });
+    });
+    bool started = opens_in_two_minutes(in_starter);
+
+    pool.close();
+    submitter.join();
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(closing_in_time);
+    ASSERT_EQ(std::this_thread::get_id(), ran_on);
+    ASSERT_EQ(1U, pool.failed_starts());
+    ASSERT_EQ(0U, pool.get_frequent_work_state().waiting);
+}
+
+TEST(HzThreadPoolTest, a_starter_that_returns_no_thread_has_failed)
+{
+    std::atomic<int> calls{ 0 };
+    boost::latch ran(1);
+    util::hz_thread_pool pool(
+      2, std::chrono::seconds(600), [&calls](std::function<void()> run) {
+          return ++calls == 1 ? std::thread() : std::thread(std::move(run));
+      });
+
+    pool.submit([&ran]() { ran.count_down(); });
+
+    ASSERT_EQ(1U, pool.failed_starts());
+    ASSERT_EQ(0U, pool.thread_count());
+    pool.start_thread_if_stranded();
+    ASSERT_TRUE(opens_in_two_minutes(ran));
+    ASSERT_EQ(2, calls.load());
+}
+
+TEST(HzThreadPoolTest, a_maximum_of_no_thread_and_an_idle_time_below_zero)
+{
+    boost::latch ran(1);
+    util::hz_thread_pool pool(0, std::chrono::milliseconds::min());
+
+    pool.submit([&ran]() { ran.count_down(); });
+
+    ASSERT_TRUE(opens_in_two_minutes(ran));
+    // Its idle time is over at once
+    ASSERT_TRUE(
+      holds_in_two_minutes([&]() { return pool.thread_count() == 0; }));
 }
 
 TEST(HzThreadPoolTest, tells_whether_the_calling_thread_is_its_own)

@@ -27,7 +27,10 @@ namespace hazelcast {
 namespace util {
 /// Closures run on threads of the pool one at a time, in the order in which
 /// they were handed over. A queue with work occupies at most one thread.
-/// Must outlive the pool's close(): its work refers to it.
+/// Its work refers to it, so it must live until the threads of the pool have
+/// ended: until the pool's destructor, or the first close() of the pool if
+/// that comes from outside the pool. A close() by work of the pool, and any
+/// later close(), return while work of the queue may still run.
 class serial_queue
 {
 public:
@@ -38,8 +41,8 @@ public:
     }
 
     /// On a closed pool the closure is dropped, with all that still wait. But
-    /// what was handed over while the pool still ran the queue is run: the
-    /// pool's close() waits for it.
+    /// what was handed over while the pool still ran the queue is run: a
+    /// closed pool finishes the work that it has.
     void submit(boost::executors::work&& closure)
     {
         {
@@ -111,9 +114,8 @@ private:
             if (hand_over()) {
                 return;
             }
-            // The pool is closed. Its close() waits for this thread, so the
-            // thread goes on, or work that was handed over in time would be
-            // lost.
+            // The pool is closed. It lets this thread finish, so the thread
+            // goes on, or work that was handed over in time would be lost.
             lock.lock();
         }
     }
