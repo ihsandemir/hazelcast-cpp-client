@@ -1361,7 +1361,8 @@ ClientResponseHandler::shutdown()
             q->thread.join();
         }
     }
-    // The queues stay: a reading thread that still runs may add to them
+    // The queues stay. The client has joined its reading threads by now, but
+    // a caller without that order, such as a test, may still add to them.
 }
 
 void
@@ -1417,6 +1418,7 @@ ClientResponseHandler::log_failed_start()
           next, now + std::chrono::nanoseconds(between_logs).count())) {
         return;
     }
+    // A test reads the start of this text
     HZ_LOG(logger_,
            severe,
            "Could not start a response thread: the thread that reads the "
@@ -1670,6 +1672,7 @@ ClientResponseHandler::process_response(const ResponseEntry& entry,
         auto invocation =
           invocation_service_.get_invocation(entry.correlation_id);
         if (!invocation) {
+            // A test reads the start of this text and the number
             HZ_LOG(
               logger_,
               warning,

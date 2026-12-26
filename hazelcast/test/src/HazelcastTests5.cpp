@@ -10165,6 +10165,8 @@ TEST_F(response_delivery_test, changes_once_a_second_at_most)
     ASSERT_GE(20, changes_);
 }
 
+// These tests see in the log which thread has processed a response
+#ifndef HZ_LOGGING_DISABLED
 /**
  * A response handler beside the one of a client. It gets responses that no
  * call waits for, and logs each of them on the thread that processes it.
@@ -10427,6 +10429,59 @@ TEST_F(response_threads_test,
     }
 }
 
+TEST_F(response_threads_test, shutdown_waits_for_a_start_that_has_begun)
+{
+    // The first start waits until the test lets it go on. The later ones fail:
+    // with them the test asks whether the handler still runs.
+    start_handler(2, false, [this](std::function<void()> run) {
+        if (++starter_calls_ > 1) {
+            throw no_thread();
+        }
+        in_starter_.count_down();
+        release_.wait();
+        return std::thread(std::move(run));
+    });
+    std::thread reader([this]() { enqueue({ 1, 2 }); });
+    const auto reader_id = reader.get_id();
+    const bool is_in_starter =
+      in_starter_.wait_for(boost::chrono::seconds(120)) ==
+      boost::cv_status::no_timeout;
+    std::atomic<bool> is_shut_down{ false };
+    std::thread stopper([&]() {
+        handler_->shutdown();
+        is_shut_down = true;
+    });
+    // These responses go to the second queue, since the first one has some
+    // waiting. A handler that runs tries to start the thread of that queue,
+    // and this thread processes them when it fails. Once shutdown() has
+    // begun, the starter is not called any more.
+    int calls = 0;
+    for (int response = 100; calls != starter_calls_; response += 2) {
+        calls = starter_calls_;
+        enqueue({ response, response + 1 });
+        std::this_thread::yield();
+    }
+    // It cannot go on before the thread of the first queue is there to join
+    const bool waited_for_the_start = !is_shut_down;
+    release_.count_down();
+    reader.join();
+    stopper.join();
+
+    ASSERT_TRUE(is_in_starter);
+    ASSERT_TRUE(waited_for_the_start);
+    // The thread that was started after shutdown() had begun has processed
+    // what its queue had
+    const auto all = processed();
+    const auto threads = processed_by();
+    ASSERT_LE(2U, all.size());
+    ASSERT_EQ((numbers{ 1, 2 }), numbers(all.end() - 2, all.end()));
+    const auto started = threads.back();
+    ASSERT_NE(reader_id, started);
+    ASSERT_NE(std::this_thread::get_id(), started);
+    ASSERT_EQ(started, threads[threads.size() - 2]);
+    ASSERT_EQ(1U, handler_->started_thread_count());
+}
+
 TEST_F(response_threads_test,
        the_reading_thread_processes_the_responses_if_no_thread_can_start)
 {
@@ -10502,6 +10557,7 @@ TEST_F(response_threads_test,
     ASSERT_EQ(1U, handler_->started_thread_count());
     ASSERT_EQ(2, starter_calls_.load());
 }
+#endif // HZ_LOGGING_DISABLED
 
 #if defined(BOOST_ASIO_HAS_TIMERFD)
 TEST(write_pause_test, goes_on_after_each_pause)
