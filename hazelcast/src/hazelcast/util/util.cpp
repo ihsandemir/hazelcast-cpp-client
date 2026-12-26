@@ -1940,9 +1940,31 @@ ByteBuffer::safe_increment_position(size_t t)
 }
 
 namespace {
-/// The pool whose thread this is. Not a member of the pool: a class that is
-/// exported cannot have a thread_local one (MSVC).
-thread_local const hz_thread_pool* pool_of_this_thread = nullptr;
+/// How the pool counts one of its threads
+enum class block : char
+{
+    /// Not as blocked
+    none,
+    /// As blocked until the scope ends that began it
+    until_scope_ends,
+    /// As blocked until the work of the thread has returned
+    until_work_returns,
+    /// Not at all: the thread takes no work any more. The thread_local
+    /// objects of the application, which are destroyed after that, may still
+    /// wait for something.
+    thread_is_over
+};
+
+struct state_of_thread
+{
+    /// The pool whose thread this is
+    hz_thread_pool* pool;
+    block blocked;
+};
+
+/// Not a member of the pool: a class that is exported cannot have a
+/// thread_local one (MSVC).
+thread_local state_of_thread this_thread{ nullptr, block::none };
 
 /// For the work that the pool runs: on its threads, and in close() what got
 /// no thread. An exception that leaves such a closure ends the process.
@@ -1987,19 +2009,28 @@ struct hz_thread_pool::worker
 };
 
 // No work is lost, because this holds whenever the mutex is free: while work
-// is in the queue and the pool is not closed, a thread is on its way to the
-// queue (on_the_way_), or no thread waits. With no thread waiting each thread
-// is awake and looks at the queue before it waits; and the pool has its
-// maximum of threads then, unless a start has failed. The comments below say
-// how each step keeps that.
+// is in the queue and the pool is not closed, one of these is true.
+// - A thread is on its way to the queue (on_the_way_).
+// - As many threads as the maximum run, or more (running_count()). Each looks
+//   at the queue again when its work has returned. If one blocks before that,
+//   begin_block() gets another in its place.
+// - No thread waits, and the pool has all threads that it may have, or a start
+//   has failed. Each thread looks at the queue when its work has returned.
+// A pool without extra threads counts no thread as blocked. While one of its
+// threads waits, fewer than the maximum run, so of the second only the case is
+// left that all threads are awake. The comments below say how each step keeps
+// that.
 
 constexpr std::chrono::milliseconds hz_thread_pool::DEFAULT_IDLE_TIME;
+constexpr size_t hz_thread_pool::MAX_EXTRA_THREADS;
 
 hz_thread_pool::hz_thread_pool(size_t max_threads,
                                std::chrono::milliseconds idle_time,
-                               thread_starter starter)
+                               thread_starter starter,
+                               size_t max_extra_threads)
   // With none no work would ever run
   : max_threads_(std::max<size_t>(max_threads, 1))
+  , max_extra_threads_(max_extra_threads)
   // Longer than a year is for ever, and a time_point must not overflow
   , idle_time_(std::min<std::chrono::milliseconds>(
       std::max<std::chrono::milliseconds>(idle_time,
@@ -2008,7 +2039,7 @@ hz_thread_pool::hz_thread_pool(size_t max_threads,
   , starter_(starter ? std::move(starter) : thread_starter(start_std_thread))
 {
     // So that a thread which begins to wait needs no memory
-    waiting_.reserve(max_threads_);
+    waiting_.reserve(max_threads_ + max_extra_threads_);
 }
 
 hz_thread_pool::~hz_thread_pool()
@@ -2130,16 +2161,100 @@ hz_thread_pool::try_submit_frequent(boost::executors::work& closure)
     return true;
 }
 
+size_t
+hz_thread_pool::running_count() const
+{
+    return thread_count_ - blocked_ - waiting_.size();
+}
+
+bool
+hz_thread_pool::may_start_thread() const
+{
+    return running_count() < max_threads_ &&
+           thread_count_ < max_threads_ + max_extra_threads_;
+}
+
 void
 hz_thread_pool::get_thread(std::unique_lock<std::mutex>& lock)
 {
-    if (!waiting_.empty()) {
+    // Without extra threads the first is so whenever a thread waits
+    if (running_count() < max_threads_ && !waiting_.empty()) {
         wake_thread(lock);
-    } else if (thread_count_ < max_threads_) {
+    } else if (may_start_thread()) {
         start_thread(lock);
     } else {
-        // All threads are awake: each looks at the queue before it waits
+        // Enough threads run, or all are awake: each of them looks at the
+        // queue before it waits
         lock.unlock();
+    }
+}
+
+void
+hz_thread_pool::begin_block()
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    ++blocked_;
+    // Also if the pool is closed: close() waits for this thread, and this
+    // thread may wait for what is in the queue
+    if (!queue_.empty() && on_the_way_ == 0) {
+        get_thread(lock);
+    }
+}
+
+void
+hz_thread_pool::end_block()
+{
+    // More threads than the maximum may run now. The next that finishes its
+    // work takes no more, see run_thread.
+    std::lock_guard<std::mutex> lock(mutex_);
+    --blocked_;
+}
+
+hz_thread_pool*
+hz_thread_pool::of_this_thread()
+{
+    return this_thread.pool;
+}
+
+hz_thread_pool::blocking_scope::blocking_scope(hz_thread_pool* pool_or_null)
+  : pool_(nullptr)
+{
+    if (pool_or_null == nullptr || pool_or_null->max_extra_threads_ == 0) {
+        return;
+    }
+    auto& here = this_thread;
+    if (here.pool != pool_or_null || here.blocked != block::none) {
+        return;
+    }
+    here.blocked = block::until_scope_ends;
+    pool_ = pool_or_null;
+    pool_->begin_block();
+}
+
+hz_thread_pool::blocking_scope::~blocking_scope()
+{
+    if (pool_ == nullptr) {
+        return;
+    }
+    auto& here = this_thread;
+    if (here.blocked == block::until_scope_ends) {
+        here.blocked = block::none;
+        pool_->end_block();
+    }
+}
+
+void
+hz_thread_pool::block_until_work_returns()
+{
+    auto& here = this_thread;
+    if (max_extra_threads_ == 0 || here.pool != this ||
+        here.blocked == block::thread_is_over) {
+        return;
+    }
+    const bool is_counted = here.blocked != block::none;
+    here.blocked = block::until_work_returns;
+    if (!is_counted) {
+        begin_block();
     }
 }
 
@@ -2202,7 +2317,7 @@ hz_thread_pool::start_thread(std::unique_lock<std::mutex>& lock)
         thread_ended_.notify_all();
     }
     if (!is_started && !queue_.empty() && on_the_way_ == 0 &&
-        !waiting_.empty()) {
+        !waiting_.empty() && running_count() < max_threads_) {
         // Work was left to the thread that did not come, and a thread has
         // begun to wait since
         wake_thread(lock);
@@ -2221,7 +2336,7 @@ hz_thread_pool::start_thread_if_stranded()
     // its work or more work comes: after a failed start only. The threads
     // that exist may block for long, even on this work.
     const bool is_stranded = !queue_.empty() && on_the_way_ == 0 &&
-                             waiting_.empty() && thread_count_ < max_threads_;
+                             waiting_.empty() && may_start_thread();
     if (!is_stranded || closed_) {
         return;
     }
@@ -2231,7 +2346,8 @@ hz_thread_pool::start_thread_if_stranded()
 void
 hz_thread_pool::run_thread(const std::shared_ptr<worker>& self)
 {
-    pool_of_this_thread = this;
+    auto& here = this_thread;
+    here.pool = this;
     std::unique_lock<std::mutex> lock(mutex_);
     // It has arrived
     --on_the_way_;
@@ -2240,8 +2356,15 @@ hz_thread_pool::run_thread(const std::shared_ptr<worker>& self)
     // It looks at the queue before it waits, also after its idle time: work
     // that was left to a thread on its way is taken by any thread that is
     // awake, without a system call
-    while (!queue_.empty() || !(closed_ || is_idle)) {
-        if (queue_.empty()) {
+    for (;;) {
+        // After the end of a block more threads than the maximum can run.
+        // This one leaves the work to the others then: as many as the maximum
+        // run without it, and each looks at the queue again.
+        const bool is_left_to_others = running_count() > max_threads_;
+        if (queue_.empty() || is_left_to_others) {
+            if (closed_ || is_idle) {
+                break;
+            }
             is_idle = !wait_for_work(lock, self);
             continue;
         }
@@ -2260,12 +2383,18 @@ hz_thread_pool::run_thread(const std::shared_ptr<worker>& self)
             // And it ends without the mutex: its end may use the pool
         }
         lock.lock();
+        if (here.blocked != block::none) {
+            here.blocked = block::none;
+            --blocked_;
+        }
     }
 
-    // The queue is empty, this thread is not in waiting_, and with the same
-    // hold of the mutex it is no longer counted: work that comes from now on
-    // finds no thread waiting and gets another one
+    // The queue is empty or left to others, this thread is not in waiting_,
+    // and with the same hold of the mutex it is no longer counted: work that
+    // comes from now on finds no thread waiting and gets another one, unless
+    // enough others run
     --thread_count_;
+    here.blocked = block::thread_is_over;
     self->has_ended = true;
     // Who ends joins those that ended before, so there is never more than one
     // left for close()
@@ -2286,9 +2415,9 @@ bool
 hz_thread_pool::wait_for_work(std::unique_lock<std::mutex>& lock,
                               const std::shared_ptr<worker>& self)
 {
-    // The caller found the queue empty and has held the mutex since. So who
-    // hands work over from now on finds this thread here, or leaves the work
-    // to one that is on its way.
+    // The caller found the queue empty, or left it to others, and has held the
+    // mutex since. So who hands work over or blocks from now on finds this
+    // thread here, or leaves the work to one that is on its way.
     waiting_.push_back(self);
     const auto deadline = std::chrono::steady_clock::now() + idle_time_;
     bool timed_out = false;
@@ -2372,7 +2501,7 @@ hz_thread_pool::try_executing_one()
 bool
 hz_thread_pool::running_in_this_thread() const
 {
-    return pool_of_this_thread == this;
+    return this_thread.pool == this;
 }
 
 std::chrono::milliseconds
@@ -2386,6 +2515,19 @@ hz_thread_pool::thread_count() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     return thread_count_;
+}
+
+size_t
+hz_thread_pool::blocked_count() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return blocked_;
+}
+
+size_t
+hz_thread_pool::max_extra_threads() const
+{
+    return max_extra_threads_;
 }
 
 size_t
