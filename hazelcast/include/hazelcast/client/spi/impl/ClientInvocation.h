@@ -201,10 +201,20 @@ public:
                  : std::chrono::steady_clock::now();
     }
 
+    /**
+     * Returns after the request was given to a connection for the first time,
+     * or after the call failed before that. Looks once per retry pause. Does
+     * not return for a call whose invoke() threw.
+     */
     void wait_invoked() const;
 
     /// @see invocation_result::is_costly_to_set
     bool is_costly_to_deliver() const { return is_costly_to_deliver_; }
+
+    /**
+     * The request was given to a connection.
+     */
+    void set_invoked();
 
     void set_send_connection(
       const std::shared_ptr<connection::Connection>& send_connection);

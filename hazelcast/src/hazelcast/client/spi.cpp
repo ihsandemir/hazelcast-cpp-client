@@ -1146,6 +1146,7 @@ ClientInvocationServiceImpl::send(
     }
 
     write_to_connection(connection, invocation, std::move(message));
+    invocation->set_invoked();
     return true;
 }
 
@@ -2420,7 +2421,6 @@ ClientInvocation::ClientInvocation(
     // As set_send_connection(nullptr), without its barriers: no other thread
     // has the invocation yet
     send_connection_.store(NO_CONNECTION, std::memory_order_relaxed);
-    invoked_or_exception_set_.store(true, std::memory_order_relaxed);
 }
 
 ClientInvocation::~ClientInvocation()
@@ -2486,6 +2486,8 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
               replication.get();
               self->start_invocation();
           } catch (...) {
+              // The request will not be sent: nobody should wait for that
+              self->set_invoked();
               if (auto result = self->result_.lock()) {
                   result->set_exception(boost::current_exception(), true);
               }
@@ -2951,6 +2953,13 @@ ClientInvocation::wait_invoked() const
 }
 
 void
+ClientInvocation::set_invoked()
+{
+    // No barrier: every call comes here
+    invoked_or_exception_set_.store(true, std::memory_order_release);
+}
+
+void
 ClientInvocation::set_send_connection(
   const std::shared_ptr<connection::Connection>& conn)
 {
@@ -2959,9 +2968,6 @@ ClientInvocation::set_send_connection(
     // The barrier of this store is what makes the check of the connection,
     // which follows it in send, see a close that missed this invocation
     send_connection_.store(conn ? conn.get() : NO_CONNECTION);
-    if (!invoked_or_exception_set_.load(std::memory_order_relaxed)) {
-        invoked_or_exception_set_.store(true);
-    }
 }
 
 void
