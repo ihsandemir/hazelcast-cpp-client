@@ -144,9 +144,25 @@ ClientConnectionManagerImpl::start()
 
     socket_interceptor_ = client_.get_client_config().get_socket_interceptor();
 
+    // What the thread of a context does, be it for reading or for writing
+    auto run = [this](boost::asio::io_context& context) {
+        try {
+            context.run();
+        } catch (const std::exception& e) {
+            HZ_LOG(logger_,
+                   severe,
+                   boost::str(
+                     boost::format("IO thread terminated with exception: %1%") %
+                     e.what()));
+        } catch (...) {
+            HZ_LOG(
+              logger_, severe, "IO thread terminated with unknown exception");
+        }
+    };
+
     // The second half of the contexts runs the writes, as the output threads of
     // the Java client do: a busy connection reads on one thread and writes on
-    // another.
+    // another. The thread of such a context starts with its first connection.
     for (int i = 0; i < 2 * io_thread_count; ++i) {
         auto ctx =
           std::unique_ptr<boost::asio::io_context>(new boost::asio::io_context);
@@ -162,22 +178,9 @@ ClientConnectionManagerImpl::start()
         }
         auto raw_ctx = ctx.get();
         io_contexts_.push_back(std::move(ctx));
-        io_threads_.emplace_back([raw_ctx, this]() {
-            try {
-                raw_ctx->run();
-            } catch (const std::exception& e) {
-                HZ_LOG(
-                  logger_,
-                  severe,
-                  boost::str(
-                    boost::format("IO thread terminated with exception: %1%") %
-                    e.what()));
-            } catch (...) {
-                HZ_LOG(logger_,
-                       severe,
-                       "IO thread terminated with unknown exception");
-            }
-        });
+        if (i < io_thread_count) {
+            io_threads_.emplace_back([run, raw_ctx]() { run(*raw_ctx); });
+        }
     }
 
     std::vector<boost::asio::io_context*> write_contexts;
@@ -194,8 +197,12 @@ ClientConnectionManagerImpl::start()
         connections_per_thread = write_threads::CONNECTIONS_PER_THREAD_WITH_TLS;
     }
 #endif // HZ_BUILD_WITH_SSL
-    write_threads_.reset(
-      new write_threads(std::move(write_contexts), connections_per_thread));
+    write_threads_.reset(new write_threads(
+      std::move(write_contexts),
+      connections_per_thread,
+      [run](boost::asio::io_context& context) {
+          return std::thread([run, &context]() { run(context); });
+      }));
 
     auto& execution_service = client_.get_client_execution_service();
     executor_.reset(new hazelcast::util::hz_thread_pool(
@@ -270,6 +277,12 @@ ClientConnectionManagerImpl::shutdown()
     // release the guards so that the io threads can stop gracefully
     for (auto& guard : io_guards_) {
         guard.reset();
+    }
+    // None if start() did not get that far. Before the reading threads are
+    // joined: an attempt to connect that is still under way then fails, where
+    // it would get a write thread that has ended.
+    if (write_threads_) {
+        write_threads_->join();
     }
     for (auto& thread : io_threads_) {
         if (thread.joinable()) {
@@ -1151,6 +1164,12 @@ ClientConnectionManagerImpl::client_initialized_on_cluster() const
     return client_state_ == client_state::INITIALIZED_ON_CLUSTER;
 }
 
+size_t
+ClientConnectionManagerImpl::started_write_thread_count() const
+{
+    return write_threads_ ? write_threads_->started_count() : 0;
+}
+
 bool
 ClientConnectionManagerImpl::running_in_this_thread() const
 {
@@ -2006,26 +2025,90 @@ constexpr std::size_t write_threads::CONNECTIONS_PER_THREAD;
 constexpr std::size_t write_threads::CONNECTIONS_PER_THREAD_WITH_TLS;
 
 write_threads::write_threads(std::vector<boost::asio::io_context*> contexts,
-                             std::size_t connections_per_thread)
+                             std::size_t connections_per_thread,
+                             thread_starter start)
   : contexts_(std::move(contexts))
   , connections_per_thread_(connections_per_thread)
+  , start_(std::move(start))
   , connections_(contexts_.size(), 0)
+  , threads_(contexts_.size())
 {
+}
+
+std::size_t
+write_threads::started_count() const
+{
+    return started_.load();
+}
+
+void
+write_threads::join()
+{
+    std::vector<std::thread> started;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        is_joined_ = true;
+        for (auto& thread : threads_) {
+            if (thread.joinable()) {
+                started.push_back(std::move(thread));
+            }
+        }
+    }
+    // Without the mutex: a thread that drops the last pointer to a connection
+    // gives its place back
+    for (auto& thread : started) {
+        thread.join();
+    }
+}
+
+std::size_t
+write_threads::next(bool with_thread_only) const
+{
+    const auto none = connections_.size();
+    auto fewest = none;
+    for (std::size_t index = 0; index < connections_.size(); ++index) {
+        if (with_thread_only && !threads_[index].joinable()) {
+            continue;
+        }
+        if (connections_[index] < connections_per_thread_) {
+            return index;
+        }
+        if (fewest == none || connections_[index] < connections_[fewest]) {
+            fewest = index;
+        }
+    }
+    return fewest;
 }
 
 std::size_t
 write_threads::take()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto chosen = std::find_if(
-      connections_.begin(), connections_.end(), [this](std::size_t n) {
-          return n < connections_per_thread_;
-      });
-    if (chosen == connections_.end()) {
-        chosen = std::min_element(connections_.begin(), connections_.end());
+    auto chosen = next(false);
+    if (start_ && !threads_[chosen].joinable()) {
+        if (!is_joined_) {
+            try {
+                threads_[chosen] = start_(*contexts_[chosen]);
+            } catch (...) {
+                // The limit of threads of the process or its container, or
+                // no memory
+            }
+        }
+        if (threads_[chosen].joinable()) {
+            ++started_;
+        } else {
+            // More connections for a thread that runs. The next connection
+            // tries the start again.
+            chosen = next(true);
+            if (chosen == connections_.size()) {
+                BOOST_THROW_EXCEPTION(exception::io(
+                  "write_threads::take",
+                  "Could not start a thread that writes to a member"));
+            }
+        }
     }
-    ++*chosen;
-    return static_cast<std::size_t>(chosen - connections_.begin());
+    ++connections_[chosen];
+    return chosen;
 }
 
 void

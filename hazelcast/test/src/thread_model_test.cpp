@@ -37,6 +37,7 @@
 
 #include <hazelcast/client/client_config.h>
 #include <hazelcast/client/client_properties.h>
+#include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
 #include <hazelcast/client/hazelcast_client.h>
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/spi/ClientContext.h>
@@ -599,6 +600,25 @@ TEST_F(client_thread_count_test, threads_come_back_after_a_burst_and_go_again)
       << threads << " threads after the burst";
 }
 #endif // __linux__
+
+// Three reading threads, and as many write threads at most. The connection
+// to the one member needs one of them: a write thread gets three connections
+// before the next one starts.
+TEST_F(client_thread_count_test, a_client_of_one_member_starts_one_write_thread)
+{
+    HazelcastServer server(default_server_factory());
+    auto config = get_config();
+    config.set_property(client_properties::IO_THREAD_COUNT, "3");
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(get_test_name()).get();
+    map->put(1, 2).get();
+    ASSERT_EQ(2, (map->get<int, int>(1).get().value_or(0)));
+
+    ASSERT_EQ(1U,
+              spi::ClientContext(client)
+                .get_connection_manager()
+                .started_write_thread_count());
+}
 
 TEST_F(client_thread_count_test, the_idle_time_of_the_pools_is_the_property)
 {
