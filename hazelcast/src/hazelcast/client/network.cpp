@@ -197,8 +197,10 @@ ClientConnectionManagerImpl::start()
     write_threads_.reset(
       new write_threads(std::move(write_contexts), connections_per_thread));
 
-    executor_.reset(
-      new hazelcast::util::hz_thread_pool(EXECUTOR_CORE_POOL_SIZE));
+    auto& execution_service = client_.get_client_execution_service();
+    executor_.reset(new hazelcast::util::hz_thread_pool(
+      EXECUTOR_CORE_POOL_SIZE, execution_service.thread_idle_time()));
+    execution_service.watch(*executor_);
 
     heartbeat_.start();
 
@@ -258,6 +260,10 @@ ClientConnectionManagerImpl::shutdown()
                                      "Hazelcast client is shutting down");
     }
 
+    // None if start() did not get that far
+    if (executor_) {
+        client_.get_client_execution_service().unwatch(*executor_);
+    }
     spi::impl::ClientExecutionServiceImpl::shutdown_thread_pool(
       executor_.get());
 

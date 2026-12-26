@@ -41,8 +41,11 @@ public:
     }
 
     /// On a closed pool the closure is dropped, with all that still wait. But
-    /// what was handed over while the pool still ran the queue is run: a
-    /// closed pool finishes the work that it has.
+    /// what was handed over while the pool still ran the queue is run, if the
+    /// pool was closed with close(): that finishes the work that it has. A
+    /// pool that is destroyed without close() drops the work that no thread
+    /// has started, so a queue that still waits for a thread then never runs
+    /// what it holds.
     void submit(boost::executors::work&& closure)
     {
         {

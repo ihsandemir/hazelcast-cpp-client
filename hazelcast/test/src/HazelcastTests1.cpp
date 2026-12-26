@@ -4520,6 +4520,32 @@ TEST(HzThreadPoolTest, reports_busy_threads_after_a_while_and_not_too_often)
     EXPECT_TRUE(is_due(1, 8, 146));
 }
 
+TEST(HzThreadPoolTest,
+     reports_failed_starts_when_there_are_more_and_not_too_often)
+{
+    using std::chrono::seconds;
+    util::hz_thread_pool::failed_start_check check(seconds(10));
+    // Any time will do
+    const util::hz_thread_pool::failed_start_check::clock::time_point start;
+    auto is_due = [&](uint64_t failed_starts, int second) {
+        return check.is_due(failed_starts, start + seconds(second));
+    };
+
+    // No start has failed
+    EXPECT_FALSE(is_due(0, 0));
+    EXPECT_FALSE(is_due(0, 100));
+    EXPECT_TRUE(is_due(1, 101));
+    // No more than were reported
+    EXPECT_FALSE(is_due(1, 102));
+    EXPECT_FALSE(is_due(1, 200));
+    EXPECT_TRUE(is_due(2, 201));
+    // Too early
+    EXPECT_FALSE(is_due(3, 202));
+    EXPECT_FALSE(is_due(9, 210));
+    EXPECT_TRUE(is_due(9, 211));
+    EXPECT_FALSE(is_due(9, 300));
+}
+
 TEST(HzThreadPoolTest, submit_frequent_on_a_closed_pool_runs_the_work)
 {
     util::hz_thread_pool pool(1);
@@ -5064,6 +5090,41 @@ TEST(HzThreadPoolTest,
     // Nothing is stranded any more
     pool.start_thread_if_stranded();
     ASSERT_EQ(3, calls.load());
+}
+
+// The work waits for a thread that exists, as at any pool whose threads are
+// all busy. That is not what the owner's timer is for.
+TEST(HzThreadPoolTest, no_thread_is_started_for_work_that_waits_at_the_maximum)
+{
+    boost::latch first_inside(1);
+    boost::latch release(1);
+    boost::latch second_ran(1);
+    std::atomic<int> calls{ 0 };
+    util::hz_thread_pool pool(
+      1, std::chrono::seconds(600), [&calls](std::function<void()> run) {
+          ++calls;
+          return std::thread(std::move(run));
+      });
+    // The pool cannot be destroyed while its thread waits
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [&release](void*) { release.try_count_down(); });
+    pool.submit([&]() {
+        first_inside.count_down();
+        release.wait();
+    });
+    ASSERT_TRUE(opens_in_two_minutes(first_inside));
+    pool.submit([&second_ran]() { second_ran.count_down(); });
+    ASSERT_EQ(1U, pool.get_frequent_work_state().waiting);
+
+    pool.start_thread_if_stranded();
+
+    ASSERT_EQ(1, calls.load());
+    ASSERT_EQ(1U, pool.thread_count());
+    ASSERT_EQ(0U, pool.failed_starts());
+    ASSERT_EQ(1U, pool.get_frequent_work_state().waiting);
+    release.count_down();
+    ASSERT_TRUE(opens_in_two_minutes(second_ran));
+    ASSERT_EQ(1, calls.load());
 }
 
 // While a start is under way, frequent work is left to the thread that is to

@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <chrono>
+#include <map>
+#include <memory>
 #include <mutex>
 
 #include <boost/asio/steady_timer.hpp>
@@ -41,7 +44,8 @@ public:
     ClientExecutionServiceImpl(const std::string& name,
                                const client_properties& properties,
                                int32_t user_pool_size,
-                               spi::lifecycle_service& service);
+                               spi::lifecycle_service& service,
+                               logger& lg);
 
     ~ClientExecutionServiceImpl();
 
@@ -108,6 +112,26 @@ public:
 
     bool running_in_this_thread() const;
 
+    /// How long a thread of a pool of the client waits for work before it
+    /// ends
+    std::chrono::milliseconds thread_idle_time() const;
+
+    /**
+     * Has the timer thread look at the pool once a second, until shutdown():
+     * it starts a thread if work waits that a failed start left without one,
+     * and logs that threads could not be started. Nothing else may come to
+     * that work: no more work is handed over, and the threads that the pool
+     * has can all be blocked. unwatch() must be called before the pool is
+     * destroyed.
+     */
+    void watch(util::hz_thread_pool& pool);
+
+    /**
+     * Ends watch(). When it returns, the timer thread does not use the pool
+     * any more. Any thread may call it, also for a pool that is not watched.
+     */
+    void unwatch(util::hz_thread_pool& pool);
+
 private:
     // Guards arming a repeating timer again against cancel() and shutdown().
     // It and the flag come first, so that they outlive the timer thread and the
@@ -125,6 +149,26 @@ private:
     spi::lifecycle_service& lifecycle_service_;
     const client_properties& client_properties_;
     int32_t user_pool_size_;
+    logger& logger_;
+    /// Held while the timer thread uses the watched pools, so that unwatch()
+    /// returns after that. Also for the timer of the watch.
+    std::mutex watch_mutex_;
+    /// With what was reported of each pool
+    std::map<util::hz_thread_pool*, util::hz_thread_pool::failed_start_check>
+      watched_;
+    /// Its handler runs on the timer thread itself: the internal executor is
+    /// one of the pools that may have no thread. None before start() and
+    /// after shutdown().
+    std::unique_ptr<boost::asio::steady_timer> watch_timer_;
+
+    /// To be called with watch_mutex_
+    void arm_watch_timer();
+
+    /// Runs on the timer thread
+    void check_watched_pools();
+
+    /// So that the timer thread can end
+    void stop_watching();
 
     template<typename CompletionToken>
     std::shared_ptr<boost::asio::steady_timer>

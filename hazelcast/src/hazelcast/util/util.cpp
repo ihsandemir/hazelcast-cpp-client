@@ -2344,6 +2344,25 @@ hz_thread_pool::busy_check::is_due(const frequent_work_state& state,
     return true;
 }
 
+hz_thread_pool::failed_start_check::failed_start_check(clock::duration pause)
+  : pause_(pause)
+{
+}
+
+bool
+hz_thread_pool::failed_start_check::is_due(uint64_t failed_starts,
+                                           clock::time_point now)
+{
+    if (failed_starts == reported_ ||
+        (was_reported_ && now - reported_at_ < pause_)) {
+        return false;
+    }
+    was_reported_ = true;
+    reported_ = failed_starts;
+    reported_at_ = now;
+    return true;
+}
+
 bool
 hz_thread_pool::try_executing_one()
 {
