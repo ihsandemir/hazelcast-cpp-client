@@ -49,7 +49,8 @@ public:
     using thread_starter = std::function<std::thread(std::function<void()>)>;
     static constexpr std::chrono::milliseconds DEFAULT_IDLE_TIME{ 60000 };
 
-    /// Starts no thread. Throws if it lacks memory.
+    /// Starts no thread. Throws if it lacks memory. A maximum of 0 counts as
+    /// 1, an idle time below 0 as 0.
     explicit hz_thread_pool(
       size_t max_threads,
       std::chrono::milliseconds idle_time = DEFAULT_IDLE_TIME,
@@ -60,11 +61,25 @@ public:
     ~hz_thread_pool();
 
     /**
-     * Lets the threads finish all work and waits until they have ended. Work
-     * that got no thread, since none could be started, runs on the calling
-     * thread. Called by work of the pool it does not wait for the thread it
-     * is called on: that one finishes what is left when it returns. Calls
-     * after the first return at once.
+     * Lets the threads finish all work. Only the first call does anything.
+     *
+     * If the first call comes from outside the pool, it returns when all
+     * work is finished and all threads have ended. Work that got no thread,
+     * since none could be started, and that no thread is left for, runs on
+     * the calling thread.
+     *
+     * If the first call comes from work of the pool, it waits for the other
+     * threads only, not for the thread it is called on. That thread finishes
+     * what is left after the work has returned, possibly with threads that
+     * it starts, so work may still run and threads may still exist when
+     * close() has returned.
+     *
+     * A later call returns at once: also while the first call still waits,
+     * and also after a first call by work of the pool. So a call tells that
+     * all work is finished and all threads are gone only if it is the first
+     * one and comes from outside the pool. Who needs that and cannot be
+     * sure of both relies on the destructor, which always waits for all
+     * threads.
      */
     void close();
 
@@ -115,8 +130,14 @@ public:
     size_t waiting_thread_count() const;
     /// How often a thread could not be started so far
     uint64_t failed_starts() const;
-    /// Starts a thread if work waits and the pool has none. For the owner's
-    /// timer, after a start has failed.
+    /**
+     * Starts a thread if work waits, no thread is on its way to it, no
+     * thread waits for work and the pool is below its maximum. Only a start
+     * that failed leaves the pool so. Such work would else wait for the next
+     * hand-over or for a thread that finishes its work, and neither comes
+     * if the threads that are left block, for example on this very work.
+     * For the owner's timer. Does nothing on a closed pool.
+     */
     void start_thread_if_stranded();
 
     /**

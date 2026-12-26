@@ -1944,9 +1944,11 @@ namespace {
 /// exported cannot have a thread_local one (MSVC).
 thread_local const hz_thread_pool* pool_of_this_thread = nullptr;
 
-/// An exception that leaves a closure ends the process, whoever runs it.
+/// For the work that the pool runs: on its threads, and in close() what got
+/// no thread. An exception that leaves such a closure ends the process.
 /// Nothing may catch it: who handed the work over counts on its end, as a
-/// serial_queue does.
+/// serial_queue does. Not for submit() and submit_frequent() on a closed
+/// pool: they call the closure as code of the caller, who gets its exception.
 void
 run(boost::executors::work& closure) noexcept
 {
@@ -1996,11 +1998,13 @@ constexpr std::chrono::milliseconds hz_thread_pool::DEFAULT_IDLE_TIME;
 hz_thread_pool::hz_thread_pool(size_t max_threads,
                                std::chrono::milliseconds idle_time,
                                thread_starter starter)
-  : max_threads_(max_threads)
-  // Longer than that is for ever, and a time_point must not overflow
-  , idle_time_(
-      std::min<std::chrono::milliseconds>(idle_time,
-                                          std::chrono::hours(24 * 365)))
+  // With none no work would ever run
+  : max_threads_(std::max<size_t>(max_threads, 1))
+  // Longer than a year is for ever, and a time_point must not overflow
+  , idle_time_(std::min<std::chrono::milliseconds>(
+      std::max<std::chrono::milliseconds>(idle_time,
+                                          std::chrono::milliseconds::zero()),
+      std::chrono::hours(24 * 365)))
   , starter_(starter ? std::move(starter) : thread_starter(start_std_thread))
 {
     // So that a thread which begins to wait needs no memory
@@ -2172,7 +2176,8 @@ hz_thread_pool::start_thread(std::unique_lock<std::mutex>& lock)
     try {
         started = std::make_shared<worker>();
         thread = starter_([this, started]() { run_thread(started); });
-        is_started = true;
+        // A starter that returns no thread has not started one
+        is_started = thread.joinable();
     } catch (...) {
         // The limit of threads of the process or its container, or no
         // memory. The work stays in the queue.
@@ -2212,8 +2217,12 @@ void
 hz_thread_pool::start_thread_if_stranded()
 {
     std::unique_lock<std::mutex> lock(mutex_);
-    // close() runs such work itself
-    if (queue_.empty() || thread_count_ != 0 || closed_) {
+    // Work waits, and nobody will look at the queue unless a thread finishes
+    // its work or more work comes: after a failed start only. The threads
+    // that exist may block for long, even on this work.
+    const bool is_stranded = !queue_.empty() && on_the_way_ == 0 &&
+                             waiting_.empty() && thread_count_ < max_threads_;
+    if (!is_stranded || closed_) {
         return;
     }
     start_thread(lock);
