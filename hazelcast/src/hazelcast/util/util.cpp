@@ -1939,43 +1939,144 @@ ByteBuffer::safe_increment_position(size_t t)
     pos_ += t;
 }
 
-hz_thread_pool::hz_thread_pool()
-  : pool_(new boost::asio::thread_pool())
+namespace {
+/// The pool whose thread this is. Not a member of the pool: a class that is
+/// exported cannot have a thread_local one (MSVC).
+thread_local const hz_thread_pool* pool_of_this_thread = nullptr;
+
+/// For the work that the pool runs: on its threads, and in close() what got
+/// no thread. An exception that leaves such a closure ends the process.
+/// Nothing may catch it: who handed the work over counts on its end, as a
+/// serial_queue does. Not for submit() and submit_frequent() on a closed
+/// pool: they call the closure as code of the caller, who gets its exception.
+void
+run(boost::executors::work& closure) noexcept
 {
+    closure();
 }
 
-hz_thread_pool::hz_thread_pool(size_t num_threads)
-  : pool_(new boost::asio::thread_pool(num_threads))
+std::thread
+start_std_thread(std::function<void()> f)
 {
+    return std::thread(std::move(f));
+}
+} // namespace
+
+struct hz_thread_pool::worker
+{
+    /// Stored with the mutex by the one who started the thread. The thread
+    /// may have ended by then.
+    std::thread thread;
+    /// One for each thread, so that the pool chooses which one it wakes
+    std::condition_variable wake_up;
+    /// Set by the one who took the thread from waiting_
+    bool is_woken{ false };
+    bool has_ended{ false };
+    /// The next in ended_
+    std::shared_ptr<worker> next_ended;
+
+    /// Without the mutex: a thread that has ended may still be on its way
+    /// out.
+    static void join_all(std::shared_ptr<worker> ended)
+    {
+        while (ended) {
+            ended->thread.join();
+            ended = std::move(ended->next_ended);
+        }
+    }
+};
+
+// No work is lost, because this holds whenever the mutex is free: while work
+// is in the queue and the pool is not closed, a thread is on its way to the
+// queue (on_the_way_), or no thread waits. With no thread waiting each thread
+// is awake and looks at the queue before it waits; and the pool has its
+// maximum of threads then, unless a start has failed. The comments below say
+// how each step keeps that.
+
+constexpr std::chrono::milliseconds hz_thread_pool::DEFAULT_IDLE_TIME;
+
+hz_thread_pool::hz_thread_pool(size_t max_threads,
+                               std::chrono::milliseconds idle_time,
+                               thread_starter starter)
+  // With none no work would ever run
+  : max_threads_(std::max<size_t>(max_threads, 1))
+  // Longer than a year is for ever, and a time_point must not overflow
+  , idle_time_(std::min<std::chrono::milliseconds>(
+      std::max<std::chrono::milliseconds>(idle_time,
+                                          std::chrono::milliseconds::zero()),
+      std::chrono::hours(24 * 365)))
+  , starter_(starter ? std::move(starter) : thread_starter(start_std_thread))
+{
+    // So that a thread which begins to wait needs no memory
+    waiting_.reserve(max_threads_);
 }
 
 hz_thread_pool::~hz_thread_pool()
 {
-    // Running work, and queued work while it is dropped, may still use the
-    // members. End both before the members go away.
-    closed_ = true;
+    std::deque<boost::executors::work> dropped;
     {
-        std::lock_guard<std::mutex> lock(frequent_mutex_);
-        is_stopped_ = true;
+        std::lock_guard<std::mutex> lock(mutex_);
+        // After close() the queue is empty, or work of the pool has closed it
+        // and its thread still finishes what close() promised
+        if (!closed_) {
+            closed_ = true;
+            dropped.swap(queue_);
+        }
     }
-    pool_->stop();
-    pool_->join();
-    pool_.reset();
-    // Work which is dropped may submit other work, which then runs right away
-    auto dropped = std::move(frequent_);
+    // Without the mutex and while the members live: the end of a closure may
+    // hand other work over, which then runs right there
     dropped.clear();
+
+    // Running work may still use the members
+    std::unique_lock<std::mutex> lock(mutex_);
+    end_threads(lock, 0);
 }
 
 void
 hz_thread_pool::close()
 {
-    {
-        std::lock_guard<std::shared_timed_mutex> guard(close_mutex_);
-        if (closed_.exchange(true)) {
-            return;
-        }
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (closed_) {
+        return;
     }
-    pool_->join();
+    closed_ = true;
+    end_threads(lock, running_in_this_thread() ? 1 : 0);
+}
+
+void
+hz_thread_pool::end_threads(std::unique_lock<std::mutex>& lock, size_t staying)
+{
+    // A thread that finds the pool closed and the queue empty ends
+    while (!waiting_.empty()) {
+        waiting_.back()->is_woken = true;
+        waiting_.back()->wake_up.notify_one();
+        waiting_.pop_back();
+        ++on_the_way_;
+    }
+    for (;;) {
+        if (thread_count_ == 0 && !queue_.empty()) {
+            // A start has failed, and the pool has no thread for this work.
+            // No other can come any more, so the work runs one at a time
+            // here.
+            {
+                auto next = std::move(queue_.front());
+                queue_.pop_front();
+                ++started_;
+                lock.unlock();
+                run(next);
+            }
+            lock.lock();
+            continue;
+        }
+        // A thread that ended before its start was over is not in ended_ yet
+        if (thread_count_ == staying && starting_ == 0) {
+            break;
+        }
+        thread_ended_.wait(lock);
+    }
+    auto ended = std::move(ended_);
+    lock.unlock();
+    worker::join_all(std::move(ended));
 }
 
 bool
@@ -1995,11 +2096,12 @@ hz_thread_pool::submit(boost::executors::work&& closure)
 bool
 hz_thread_pool::try_submit(boost::executors::work& closure)
 {
-    std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     if (closed_) {
         return false;
     }
-    boost::asio::post(*pool_, std::move(closure));
+    queue_.push_back(std::move(closure));
+    get_thread(lock);
     return true;
 }
 
@@ -2014,41 +2116,203 @@ hz_thread_pool::submit_frequent(boost::executors::work&& closure)
 bool
 hz_thread_pool::try_submit_frequent(boost::executors::work& closure)
 {
-    std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     if (closed_) {
         return false;
     }
-    std::unique_lock<std::mutex> lock(frequent_mutex_);
-    frequent_.push_back(std::move(closure));
-    wake_one_if_needed(lock);
+    queue_.push_back(std::move(closure));
+    if (on_the_way_ != 0) {
+        // That thread looks at the queue, and wakes the next before it runs
+        // what it takes: no system call here
+        return true;
+    }
+    get_thread(lock);
     return true;
 }
 
 void
-hz_thread_pool::wake_one_if_needed(std::unique_lock<std::mutex>& lock)
+hz_thread_pool::get_thread(std::unique_lock<std::mutex>& lock)
 {
-    if (is_waking_ || is_stopped_ || frequent_.empty()) {
+    if (!waiting_.empty()) {
+        wake_thread(lock);
+    } else if (thread_count_ < max_threads_) {
+        start_thread(lock);
+    } else {
+        // All threads are awake: each looks at the queue before it waits
         lock.unlock();
+    }
+}
+
+void
+hz_thread_pool::wake_thread(std::unique_lock<std::mutex>& lock)
+{
+    // No longer in waiting_, so nobody else chooses it, and if its idle time
+    // passes now it sees that it was woken and does not end
+    auto woken = std::move(waiting_.back());
+    waiting_.pop_back();
+    woken->is_woken = true;
+    ++on_the_way_;
+    lock.unlock();
+    // After the mutex, which the thread needs first. It may have gone on
+    // without this by now, and even have ended: the pointer keeps the
+    // condition variable, and a wake-up too many does no harm.
+    woken->wake_up.notify_one();
+}
+
+void
+hz_thread_pool::start_thread(std::unique_lock<std::mutex>& lock)
+{
+    // Counted before it exists: to start it takes about 0.1 ms, too long for
+    // the mutex, and meanwhile nobody may start another for the same work or
+    // above the maximum
+    ++thread_count_;
+    ++on_the_way_;
+    ++starting_;
+    lock.unlock();
+
+    std::shared_ptr<worker> started;
+    std::thread thread;
+    bool is_started = false;
+    try {
+        started = std::make_shared<worker>();
+        thread = starter_([this, started]() { run_thread(started); });
+        // A starter that returns no thread has not started one
+        is_started = thread.joinable();
+    } catch (...) {
+        // The limit of threads of the process or its container, or no
+        // memory. The work stays in the queue.
+    }
+
+    lock.lock();
+    --starting_;
+    if (is_started) {
+        // The thread runs already, and with a short idle time may have ended
+        started->thread = std::move(thread);
+        if (started->has_ended) {
+            started->next_ended = std::move(ended_);
+            ended_ = std::move(started);
+        }
+    } else {
+        --thread_count_;
+        // Taken back, or frequent work would wait for this thread for ever
+        --on_the_way_;
+        ++failed_starts_;
+    }
+    if (closed_) {
+        thread_ended_.notify_all();
+    }
+    if (!is_started && !queue_.empty() && on_the_way_ == 0 &&
+        !waiting_.empty()) {
+        // Work was left to the thread that did not come, and a thread has
+        // begun to wait since
+        wake_thread(lock);
         return;
     }
-    is_waking_ = true;
+    // After a failed start the work waits for the next hand-over, for a
+    // thread that finishes its work, or for start_thread_if_stranded()
     lock.unlock();
-    try {
-        boost::asio::post(*pool_, [this]() { run_frequent(); });
-    } catch (...) {
-        // Or no thread would be woken up any more
-        lock.lock();
-        is_waking_ = false;
-        lock.unlock();
-        throw;
+}
+
+void
+hz_thread_pool::start_thread_if_stranded()
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    // Work waits, and nobody will look at the queue unless a thread finishes
+    // its work or more work comes: after a failed start only. The threads
+    // that exist may block for long, even on this work.
+    const bool is_stranded = !queue_.empty() && on_the_way_ == 0 &&
+                             waiting_.empty() && thread_count_ < max_threads_;
+    if (!is_stranded || closed_) {
+        return;
     }
+    start_thread(lock);
+}
+
+void
+hz_thread_pool::run_thread(const std::shared_ptr<worker>& self)
+{
+    pool_of_this_thread = this;
+    std::unique_lock<std::mutex> lock(mutex_);
+    // It has arrived
+    --on_the_way_;
+    // Whether it waited for the idle time and nobody woke it
+    bool is_idle = false;
+    // It looks at the queue before it waits, also after its idle time: work
+    // that was left to a thread on its way is taken by any thread that is
+    // awake, without a system call
+    while (!queue_.empty() || !(closed_ || is_idle)) {
+        if (queue_.empty()) {
+            is_idle = !wait_for_work(lock, self);
+            continue;
+        }
+        is_idle = false;
+        {
+            auto next = std::move(queue_.front());
+            queue_.pop_front();
+            ++started_;
+            if (!queue_.empty() && on_the_way_ == 0) {
+                // This work may block, so another thread takes what is left
+                get_thread(lock);
+            } else {
+                lock.unlock();
+            }
+            run(next);
+            // And it ends without the mutex: its end may use the pool
+        }
+        lock.lock();
+    }
+
+    // The queue is empty, this thread is not in waiting_, and with the same
+    // hold of the mutex it is no longer counted: work that comes from now on
+    // finds no thread waiting and gets another one
+    --thread_count_;
+    self->has_ended = true;
+    // Who ends joins those that ended before, so there is never more than one
+    // left for close()
+    auto ended_before = std::move(ended_);
+    if (self->thread.joinable()) {
+        ended_ = self;
+    }
+    // Or the one who started this thread has not stored it yet, and puts it
+    // there
+    if (closed_) {
+        thread_ended_.notify_all();
+    }
+    lock.unlock();
+    worker::join_all(std::move(ended_before));
+}
+
+bool
+hz_thread_pool::wait_for_work(std::unique_lock<std::mutex>& lock,
+                              const std::shared_ptr<worker>& self)
+{
+    // The caller found the queue empty and has held the mutex since. So who
+    // hands work over from now on finds this thread here, or leaves the work
+    // to one that is on its way.
+    waiting_.push_back(self);
+    const auto deadline = std::chrono::steady_clock::now() + idle_time_;
+    bool timed_out = false;
+    while (!self->is_woken && !timed_out) {
+        timed_out =
+          self->wake_up.wait_until(lock, deadline) == std::cv_status::timeout;
+    }
+    if (self->is_woken) {
+        // Also if the idle time has passed: who woke this thread counts on it
+        self->is_woken = false;
+        --on_the_way_;
+        return true;
+    }
+    // Nobody chose this thread, so it is still in waiting_, anywhere. The
+    // caller looks at the queue once more before the thread ends.
+    waiting_.erase(std::find(waiting_.begin(), waiting_.end(), self));
+    return false;
 }
 
 hz_thread_pool::frequent_work_state
 hz_thread_pool::get_frequent_work_state()
 {
-    std::lock_guard<std::mutex> lock(frequent_mutex_);
-    return { frequent_.size(), started_ };
+    std::lock_guard<std::mutex> lock(mutex_);
+    return { queue_.size(), started_ };
 }
 
 hz_thread_pool::busy_check::busy_check(clock::duration limit,
@@ -2080,29 +2344,23 @@ hz_thread_pool::busy_check::is_due(const frequent_work_state& state,
     return true;
 }
 
-void
-hz_thread_pool::run_frequent()
+hz_thread_pool::failed_start_check::failed_start_check(clock::duration pause)
+  : pause_(pause)
 {
-    // Other work of the pool, such as delayed work that the timer thread
-    // handed over, gets its turn after this many
-    constexpr int MAX_IN_A_ROW = 64;
+}
 
-    std::unique_lock<std::mutex> lock(frequent_mutex_);
-    is_waking_ = false;
-    for (int i = 0; i < MAX_IN_A_ROW && !frequent_.empty() && !is_stopped_;
-         ++i) {
-        {
-            auto next = std::move(frequent_.front());
-            frequent_.pop_front();
-            ++started_;
-            // This work may block, so another thread takes what is left
-            wake_one_if_needed(lock);
-            next();
-        }
-        lock.lock();
+bool
+hz_thread_pool::failed_start_check::is_due(uint64_t failed_starts,
+                                           clock::time_point now)
+{
+    if (failed_starts == reported_ ||
+        (was_reported_ && now - reported_at_ < pause_)) {
+        return false;
     }
-    // If work is left, another thread is on its way: woken above, or by the one
-    // who submitted it since
+    was_reported_ = true;
+    reported_ = failed_starts;
+    reported_at_ = now;
+    return true;
 }
 
 bool
@@ -2114,7 +2372,34 @@ hz_thread_pool::try_executing_one()
 bool
 hz_thread_pool::running_in_this_thread() const
 {
-    return pool_->get_executor().running_in_this_thread();
+    return pool_of_this_thread == this;
+}
+
+std::chrono::milliseconds
+hz_thread_pool::idle_time() const
+{
+    return idle_time_;
+}
+
+size_t
+hz_thread_pool::thread_count() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return thread_count_;
+}
+
+size_t
+hz_thread_pool::waiting_thread_count() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return waiting_.size();
+}
+
+uint64_t
+hz_thread_pool::failed_starts() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return failed_starts_;
 }
 
 timer_thread::timer_thread()

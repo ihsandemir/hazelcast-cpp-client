@@ -2115,19 +2115,26 @@ ClientExecutionServiceImpl::ClientExecutionServiceImpl(
   const std::string& name,
   const client_properties& properties,
   int32_t user_pool_size,
-  spi::lifecycle_service& service)
+  spi::lifecycle_service& service,
+  logger& lg)
   : lifecycle_service_(service)
   , client_properties_(properties)
   , user_pool_size_(user_pool_size)
+  , logger_(lg)
 {
     (void)name;
 }
 
 ClientExecutionServiceImpl::~ClientExecutionServiceImpl()
 {
-    // A future may keep it longer than this. Without its threads: one of them
-    // could drop the last reference then, and would have to join itself.
-    shutdown_thread_pool(user_executor_.get());
+    // For a service that is destroyed without shutdown(), and does nothing
+    // after one. The timer thread ends only when no task arms its timer again
+    // and no pool is watched. The tasks end before the members are destroyed:
+    // they hold timers, which must not outlive the context of that thread.
+    // A future may keep the user executor longer than this. Without its
+    // threads: one of them could drop the last reference then, and would have
+    // to join itself.
+    shutdown();
 }
 
 int32_t
@@ -2157,12 +2164,14 @@ ClientExecutionServiceImpl::start()
 
     timers_.reset(new hazelcast::util::timer_thread());
 
+    const auto idle_time = thread_idle_time();
     internal_executor_.reset(
-      new hazelcast::util::hz_thread_pool(internalPoolSize));
+      new hazelcast::util::hz_thread_pool(internalPoolSize, idle_time));
 
     const auto user_pool_size =
       find_user_pool_size(user_pool_size_, util::get_available_core_count());
-    user_executor_.reset(new hazelcast::util::hz_thread_pool(user_pool_size));
+    user_executor_.reset(
+      new hazelcast::util::hz_thread_pool(user_pool_size, idle_time));
 
     int schemaReplicationPoolSize = client_properties_.get_integer(
       client_properties_.get_schema_replication_pool_size());
@@ -2171,8 +2180,22 @@ ClientExecutionServiceImpl::start()
           client_properties::SCHEMA_REPLICATION_POOL_SIZE_DEFAULT);
     }
 
-    schema_replication_executor_.reset(
-      new hazelcast::util::hz_thread_pool(schemaReplicationPoolSize));
+    schema_replication_executor_.reset(new hazelcast::util::hz_thread_pool(
+      schemaReplicationPoolSize, idle_time));
+
+    watch(*internal_executor_);
+    watch(*user_executor_);
+    watch(*schema_replication_executor_);
+    // Held for all of it, as for the timers that repeat: shutdown() comes
+    // either before this, and then nothing is armed, or after it, and then it
+    // ends the timer.
+    std::lock_guard<std::mutex> timers_guard(timers_mutex_);
+    if (timers_closed_) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(watch_mutex_);
+    watch_timer_.reset(new boost::asio::steady_timer(timers_->context()));
+    arm_watch_timer();
 }
 
 void
@@ -2184,6 +2207,7 @@ ClientExecutionServiceImpl::shutdown()
             std::lock_guard<std::mutex> guard(timers_mutex_);
             timers_closed_ = true;
         }
+        stop_watching();
         // Before the pools: they get the delayed work that is still waiting
         timers_->close();
     }
@@ -2217,6 +2241,98 @@ ClientExecutionServiceImpl::running_in_this_thread() const
     // The shutdown waits for the timer thread too
     return timers_ &&
            timers_->context().get_executor().running_in_this_thread();
+}
+
+std::chrono::milliseconds
+ClientExecutionServiceImpl::thread_idle_time() const
+{
+    const auto& property = client_properties_.get_thread_idle_millis();
+    auto millis = client_properties_.get_long(property);
+    if (millis < 0) {
+        millis = util::IOUtil::to_value<int64_t>(property.get_default_value());
+    }
+    return std::chrono::milliseconds(millis);
+}
+
+void
+ClientExecutionServiceImpl::watch(util::hz_thread_pool& pool)
+{
+    // A pool is not told of more often than this
+    constexpr std::chrono::seconds report_pause{ 10 };
+
+    std::lock_guard<std::mutex> guard(watch_mutex_);
+    watched_.emplace(&pool,
+                     util::hz_thread_pool::failed_start_check(report_pause));
+}
+
+void
+ClientExecutionServiceImpl::unwatch(util::hz_thread_pool& pool)
+{
+    // The timer thread holds the mutex for as long as it uses the pools, and
+    // waits for no other thread meanwhile
+    std::lock_guard<std::mutex> guard(watch_mutex_);
+    watched_.erase(&pool);
+}
+
+void
+ClientExecutionServiceImpl::arm_watch_timer()
+{
+    watch_timer_->expires_after(std::chrono::seconds(1));
+    // Holds no reference to the client: shutdown() ends the timer
+    watch_timer_->async_wait([this](boost::system::error_code ec) {
+        if (!ec) {
+            check_watched_pools();
+        }
+    });
+}
+
+void
+ClientExecutionServiceImpl::check_watched_pools()
+{
+    std::vector<uint64_t> to_report;
+    {
+        std::lock_guard<std::mutex> guard(watch_mutex_);
+        if (!watch_timer_) {
+            // shutdown() came between the end of the wait and this
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& watched : watched_) {
+            // Does nothing unless a start has failed, so an idle client gets
+            // no thread from this
+            watched.first->start_thread_if_stranded();
+            const auto failed_starts = watched.first->failed_starts();
+            if (watched.second.is_due(failed_starts, now)) {
+                to_report.push_back(failed_starts);
+            }
+        }
+        arm_watch_timer();
+    }
+    // Without the mutex: the log handler is code of the application, and
+    // unwatch() must not wait for it
+    for (auto failed_starts : to_report) {
+        // For a build without logging, where HZ_LOG is empty
+        (void)failed_starts;
+        (void)logger_;
+        HZ_LOG(logger_,
+               severe,
+               boost::str(
+                 boost::format(
+                   "Could not start a thread of the client, work waits (%1% "
+                   "failures so far). The process or its container may have "
+                   "reached its limit of threads.") %
+                 failed_starts));
+    }
+}
+
+void
+ClientExecutionServiceImpl::stop_watching()
+{
+    std::lock_guard<std::mutex> guard(watch_mutex_);
+    watched_.clear();
+    // Ends the wait. A handler that runs after this finds no timer and arms
+    // none, so the timer thread can end.
+    watch_timer_.reset();
 }
 
 void
@@ -4049,17 +4165,27 @@ listener_service_impl::running_in_this_thread() const
 void
 listener_service_impl::shutdown()
 {
-    ClientExecutionServiceImpl::shutdown_thread_pool(event_executor_.get());
-    ClientExecutionServiceImpl::shutdown_thread_pool(
-      registration_executor_.get());
+    auto& execution_service = client_context_.get_client_execution_service();
+    for (auto* pool : { event_executor_.get(), registration_executor_.get() }) {
+        // None if the client did not get as far as start()
+        if (pool) {
+            execution_service.unwatch(*pool);
+        }
+        ClientExecutionServiceImpl::shutdown_thread_pool(pool);
+    }
 }
 
 void
 listener_service_impl::start()
 {
+    auto& execution_service = client_context_.get_client_execution_service();
+    const auto idle_time = execution_service.thread_idle_time();
     event_executor_.reset(
-      new hazelcast::util::hz_thread_pool(number_of_event_threads_));
-    registration_executor_.reset(new hazelcast::util::hz_thread_pool(1));
+      new hazelcast::util::hz_thread_pool(number_of_event_threads_, idle_time));
+    registration_executor_.reset(
+      new hazelcast::util::hz_thread_pool(1, idle_time));
+    execution_service.watch(*event_executor_);
+    execution_service.watch(*registration_executor_);
 
     event_queues_.reserve(number_of_event_threads_);
     for (int i = 0; i < number_of_event_threads_; ++i) {

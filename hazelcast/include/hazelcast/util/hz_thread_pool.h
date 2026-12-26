@@ -17,27 +17,72 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
+#include <thread>
+#include <vector>
 
-#include <boost/asio/thread_pool.hpp>
 #include <boost/thread/executors/work.hpp>
 
 #include "hazelcast/util/export.h"
 
 namespace hazelcast {
 namespace util {
+/**
+ * Runs closures on threads of its own, in the order in which they came. It
+ * has no thread before the first work. It starts one when work waits and no
+ * thread waits for work, up to its maximum, and a thread that found no work
+ * for the idle time ends.
+ *
+ * Must not be destroyed by one of its threads.
+ */
 class HAZELCAST_API hz_thread_pool
 {
 public:
-    explicit hz_thread_pool();
+    /// Makes a thread that runs the function; throws std::system_error if it
+    /// cannot. A returned thread that is not joinable counts as a failed
+    /// start too, and the function must then not run. Several threads may
+    /// call it at once.
+    using thread_starter = std::function<std::thread(std::function<void()>)>;
+    static constexpr std::chrono::milliseconds DEFAULT_IDLE_TIME{ 60000 };
 
-    explicit hz_thread_pool(size_t num_threads);
+    /// Starts no thread. Throws if it lacks memory. A maximum of 0 counts as
+    /// 1, an idle time below 0 as 0.
+    explicit hz_thread_pool(
+      size_t max_threads,
+      std::chrono::milliseconds idle_time = DEFAULT_IDLE_TIME,
+      thread_starter starter = {});
 
+    /// Drops the work that no thread has started, unless close() was called
+    /// before, and waits for the rest
     ~hz_thread_pool();
 
+    /**
+     * Lets the threads finish all work. Only the first call does anything.
+     *
+     * If the first call comes from outside the pool, it returns when all
+     * work is finished and all threads have ended. Work that got no thread,
+     * since none could be started, and that no thread is left for, runs on
+     * the calling thread.
+     *
+     * If the first call comes from work of the pool, it waits for the other
+     * threads only, not for the thread it is called on. That thread finishes
+     * what is left after the work has returned, possibly with threads that
+     * it starts, so work may still run and threads may still exist when
+     * close() has returned.
+     *
+     * A later call returns at once: also while the first call still waits,
+     * and also after a first call by work of the pool. So a call tells that
+     * all work is finished and all threads are gone only if it is the first
+     * one and comes from outside the pool. Who needs that and cannot be
+     * sure of both relies on the destructor, which always waits for all
+     * threads.
+     */
     void close();
 
     bool closed();
@@ -46,16 +91,16 @@ public:
     void submit(boost::executors::work&& closure);
 
     /// As submit, but does nothing if the pool is closed: the closure is
-    /// neither run nor moved from
+    /// neither run nor moved from. Does not throw if no thread can be
+    /// started: the work then waits for one.
     /// @return false if it is closed
     bool try_submit(boost::executors::work& closure);
 
     /**
-     * Like submit(), for work that comes often and is mostly short. The thread
-     * that submits it wakes at most one thread of the pool. That one wakes the
-     * next before it runs anything, and goes on while there is such work.
-     * So this work keeps its order among itself, but not the one with other
-     * work of the pool.
+     * Like submit(), for work that comes often and is mostly short. While a
+     * thread is on its way to the work, handing more over wakes or starts no
+     * other one: that thread wakes the next before it runs anything, and so
+     * on while there is work.
      */
     void submit_frequent(boost::executors::work&& closure);
 
@@ -71,13 +116,33 @@ public:
         uint64_t started;
     };
 
-    /// If work waits and none is started, all threads are busy
+    /// If work waits and none is started, all threads are busy. Counts all
+    /// work of the pool.
     frequent_work_state get_frequent_work_state();
 
     bool try_executing_one();
 
     /** If the calling thread is one of this pool. */
     bool running_in_this_thread() const;
+
+    /// How long a thread waits for work before it ends
+    std::chrono::milliseconds idle_time() const;
+    /// Threads that exist now
+    size_t thread_count() const;
+    /// Threads that wait for work now. A thread that has run its work is not
+    /// one of them before it has looked for more.
+    size_t waiting_thread_count() const;
+    /// How often a thread could not be started so far
+    uint64_t failed_starts() const;
+    /**
+     * Starts a thread if work waits, no thread is on its way to it, no
+     * thread waits for work and the pool is below its maximum. Only a start
+     * that failed leaves the pool so. Such work would else wait for the next
+     * hand-over or for a thread that finishes its work, and neither comes
+     * if the threads that are left block, for example on this very work.
+     * For the owner's timer. Does nothing on a closed pool.
+     */
+    void start_thread_if_stranded();
 
     /**
      * Finds out that all threads of a pool have been busy for long while
@@ -110,28 +175,92 @@ public:
         bool was_reported_{ false };
     };
 
+    /**
+     * Tells the owner of a pool when to report that threads could not be
+     * started: when their number has moved since the last report, but not
+     * more often than the pause allows.
+     */
+    class HAZELCAST_API failed_start_check
+    {
+    public:
+        using clock = std::chrono::steady_clock;
+
+        /// @param pause the time between two reports at least
+        explicit failed_start_check(clock::duration pause);
+
+        /// To be called again and again, by one thread at a time
+        /// @param failed_starts what failed_starts() of the pool says
+        /// @return whether it is to be reported now
+        bool is_due(uint64_t failed_starts, clock::time_point now);
+
+    private:
+        const clock::duration pause_;
+        /// The number of the last report
+        uint64_t reported_{ 0 };
+        clock::time_point reported_at_;
+        bool was_reported_{ false };
+    };
+
 private:
-    /// Runs frequent work on a thread of the pool
-    void run_frequent();
+    /// What the pool keeps of one of its threads
+    struct worker;
 
-    /// @param lock holds frequent_mutex_; released when the function returns
-    void wake_one_if_needed(std::unique_lock<std::mutex>& lock);
+    /// The function of a thread
+    void run_thread(const std::shared_ptr<worker>& self);
 
-    std::unique_ptr<boost::asio::thread_pool> pool_;
+    /// @param lock holds mutex_
+    /// @return false if the idle time passed and nobody woke the thread
+    bool wait_for_work(std::unique_lock<std::mutex>& lock,
+                       const std::shared_ptr<worker>& self);
+
+    /// For work that waits: wakes the thread that began to wait last, or
+    /// starts one if none waits and the pool is below its maximum.
+    /// @param lock holds mutex_; released when the function returns
+    void get_thread(std::unique_lock<std::mutex>& lock);
+
+    /// @param lock holds mutex_, and a thread waits; released when the
+    /// function returns
+    void wake_thread(std::unique_lock<std::mutex>& lock);
+
+    /// Does not throw: a thread that cannot be started is counted.
+    /// @param lock holds mutex_; released when the function returns
+    void start_thread(std::unique_lock<std::mutex>& lock);
+
+    /// Waits until the threads have ended and joins them. To be called when
+    /// closed_ is set.
+    /// @param lock holds mutex_; released when the function returns
+    /// @param staying 1 if the calling thread is one of the pool, which
+    /// cannot wait for its own end
+    void end_threads(std::unique_lock<std::mutex>& lock, size_t staying);
+
+    const size_t max_threads_;
+    const std::chrono::milliseconds idle_time_;
+    const thread_starter starter_;
+
+    /// For all that follows
+    mutable std::mutex mutex_;
+    /// Written with the mutex, so no work is handed over beside close()
     std::atomic<bool> closed_{ false };
-    // a closed pool never runs new work, so handing it over must not race
-    // close()
-    std::shared_timed_mutex close_mutex_;
-
-    std::mutex frequent_mutex_;
-    std::deque<boost::executors::work> frequent_;
-    /// Whether a thread was woken up and did not get to the work yet. It wakes
-    /// the next one before it runs anything, so more work needs no other
-    /// wake-up
-    bool is_waking_{ false };
+    std::deque<boost::executors::work> queue_;
+    /// How much work threads have taken from the queue
     uint64_t started_{ 0 };
-    /// Whether the work that is left is dropped
-    bool is_stopped_{ false };
+    /// Threads that were counted to be started and have not ended
+    size_t thread_count_{ 0 };
+    /// Threads that were woken or are being started, and have not looked at
+    /// the queue yet. Each of them does, and takes care of the work it
+    /// leaves there.
+    size_t on_the_way_{ 0 };
+    /// Starts that are under way: their std::thread is not stored yet
+    size_t starting_{ 0 };
+    uint64_t failed_starts_{ 0 };
+    /// The threads that wait, the one that began last at the back. That one
+    /// is woken first, so that the others can reach their idle time while
+    /// little work comes.
+    std::vector<std::shared_ptr<worker>> waiting_;
+    /// Threads that have ended and are not joined yet, linked
+    std::shared_ptr<worker> ended_;
+    /// For close(): a thread has ended, or a start is over
+    std::condition_variable thread_ended_;
 };
 } // namespace util
 } // namespace hazelcast

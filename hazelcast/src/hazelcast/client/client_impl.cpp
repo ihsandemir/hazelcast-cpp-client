@@ -401,7 +401,8 @@ hazelcast_client_instance_impl::init_execution_service()
       instance_name_,
       client_properties_,
       client_config_.get_executor_pool_size(),
-      lifecycle_service_);
+      lifecycle_service_,
+      *logger_);
 }
 
 void
@@ -1071,6 +1072,10 @@ const std::string client_properties::SCHEMA_REPLICATION_POOL_SIZE =
   "hazelcast.client.schema.replication.pool.size";
 const std::string client_properties::SCHEMA_REPLICATION_POOL_SIZE_DEFAULT = "3";
 
+const std::string client_properties::THREAD_IDLE_MILLIS =
+  "hazelcast.client.internal.thread.idle.millis";
+const std::string client_properties::THREAD_IDLE_MILLIS_DEFAULT = "60000";
+
 const std::string client_properties::SHUFFLE_MEMBER_LIST =
   "hazelcast.client.shuffle.member.list";
 const std::string client_properties::SHUFFLE_MEMBER_LIST_DEFAULT = "true";
@@ -1146,6 +1151,7 @@ client_properties::client_properties(
   , response_thread_count_(RESPONSE_THREAD_COUNT, RESPONSE_THREAD_COUNT_DEFAULT)
   , schema_replication_pool_size_(SCHEMA_REPLICATION_POOL_SIZE,
                                   SCHEMA_REPLICATION_POOL_SIZE_DEFAULT)
+  , thread_idle_millis_(THREAD_IDLE_MILLIS, THREAD_IDLE_MILLIS_DEFAULT)
   , shuffle_member_list_(SHUFFLE_MEMBER_LIST, SHUFFLE_MEMBER_LIST_DEFAULT)
   , max_concurrent_invocations_(MAX_CONCURRENT_INVOCATIONS,
                                 MAX_CONCURRENT_INVOCATIONS_DEFAULT)
@@ -1224,6 +1230,12 @@ const client_property&
 client_properties::get_schema_replication_pool_size() const
 {
     return schema_replication_pool_size_;
+}
+
+const client_property&
+client_properties::get_thread_idle_millis() const
+{
+    return thread_idle_millis_;
 }
 
 const client_property&

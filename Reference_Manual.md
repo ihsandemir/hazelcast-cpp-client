@@ -1096,7 +1096,7 @@ The above is about the futures that the client returns. The future that `then()`
 
 #### Continuations that block
 
-The user executor has two threads for each processor that your application may use and at least eight, or as many as you set with `client_config::set_executor_pool_size()`. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
+The user executor has at most two threads for each processor that your application may use, or eight if that is more. If you set a number with `client_config::set_executor_pool_size()`, it has at most that many. A thread starts when there is work for it, and ends after a minute without work. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
 
 A continuation can call the client and wait for the result with `get()`, also behind one `then()`. That needs no thread of the user executor. The following can need one, so do not wait for it in a continuation without a thread of its own:
 
@@ -2838,6 +2838,8 @@ The client reads from its connections, writes to them and processes the response
 On Linux, the client counts the cores that it may use from the CPU affinity and the CPU quota (cgroup) of the process when it starts, so a container with a limit of two cores counts as two cores. When it starts, the client logs how many IO threads it has and from which numbers it chose that.
 
 Continuations that you attach to a future never run on the IO threads or the response threads, see [Continuations](#711-continuations).
+
+Most continuations, and the listeners of data structures, run on threads of the client's pools. Such a thread starts when work needs it, and ends after a minute without work. So the first callback after a pause waits for the start of a thread. The `thread_local` data of a callback ends with its thread, and a later callback can run on a thread with another id. On Linux, a new thread takes the CPU affinity, the scheduling class and the signal mask of the thread that needed it. That can be a thread of your application, for example one that calls `then()` on a result that is already there.
 
 **TLS and large values:** With TLS, the thread that writes for a connection also encrypts, and the IO thread that reads also decrypts. With large values and many calling threads, one IO thread can then be what limits the client. In our measurements on 8 CPU cores with TLS, 128 threads and values of 10 KB, three IO threads gave 41 to 62% more throughput than the one thread of the default. If your application sends or reads large values over TLS and may use at most 8 cores, measure it with `hazelcast.client.io.thread.count` set to 3:
 
