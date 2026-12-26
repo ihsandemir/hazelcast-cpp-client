@@ -235,6 +235,7 @@ ProxyManager::clear()
     {
         std::lock_guard<std::recursive_mutex> guard(lock_);
         proxies.swap(proxies_);
+        shut_down_ = true;
         ready_proxies_.clear();
     }
     // Without the lock, which a creation that fails needs
@@ -267,6 +268,8 @@ ProxyManager::release_proxies()
         std::lock_guard<std::recursive_mutex> guard(lock_);
         released.swap(shut_down_proxies_);
     }
+    // No proxy is removed any more that would free what clear() left
+    ready_proxies_.free_removed();
 }
 
 std::shared_ptr<util::hz_thread_pool>
@@ -479,6 +482,14 @@ invocation_anchors::guard_of_this_thread() const
 }
 
 void
+invocation_anchors::wait_for_readers()
+{
+    for (auto& stripe : stripes_) {
+        stripe->guard.wait_until_unused();
+    }
+}
+
+void
 invocation_anchors::close_guards()
 {
     for (auto& stripe : stripes_) {
@@ -559,6 +570,16 @@ ClientContext::get_schema_service()
     return hazelcast_client_.schema_service_;
 }
 
+client_holder::client_holder(ClientContext& context)
+  : context_(context)
+{
+}
+
+client_holder::client_holder(const client_holder& other)
+  : context_(other.context_)
+  , client_(context_.get_hazelcast_client_implementation())
+{
+}
 /**
  * Calls the lifecycle listeners on a thread of its own: the events in the
  * order in which they were fired, one listener at a time, with no lock held.
@@ -889,7 +910,8 @@ lifecycle_service::shutdown()
     shutdown_thread_ = std::this_thread::get_id();
     logger& lg = client_context_.get_logger();
     // Every step runs, also when a step before it has thrown: the later steps
-    // stop and join the threads of the client.
+    // stop and join the threads of the client and release what holds it. The
+    // objects of the client hold it, so it would never be freed.
     auto step = [&lg](const std::function<void()>& run) {
         try {
             run();
@@ -923,8 +945,14 @@ lifecycle_service::shutdown()
     // shutdown
     step([&]() { listener_thread_->finish(); });
     step([&]() { ctx.get_client_execution_service().shutdown(); });
-    // The threads which run what follows a call have ended
+    // The threads of the client which run what follows a call have ended. One
+    // of the application may still do that, for a call that it waits for. It
+    // may use an object that nothing but the client holds.
+    step([&]() { ctx.get_invocation_anchors()->wait_for_readers(); });
     step([&]() { ctx.get_proxy_manager().release_proxies(); });
+    // What the client still keeps of its objects would keep the client
+    step([&]() { client->release_cp_locks(); });
+    step([&]() { ctx.get_client_listener_service().release_listeners(); });
     step([&]() { ctx.get_serialization_service().dispose(); });
     shutdown_thread_ = std::thread::id();
     shutdown_completed_latch_.count_down();
@@ -1092,7 +1120,8 @@ DefaultObjectNamespace::operator==(const DefaultObjectNamespace& rhs) const
 ClientProxy::ClientProxy(const std::string& name,
                          const std::string& service_name,
                          ClientContext& context)
-  : name_(name)
+  : client_(context.get_hazelcast_client_implementation())
+  , name_(name)
   , service_name_(service_name)
   , context_(context)
 {
@@ -4328,6 +4357,14 @@ listener_service_impl::shutdown()
     ClientExecutionServiceImpl::shutdown_thread_pool(event_executor_.get());
     ClientExecutionServiceImpl::shutdown_thread_pool(
       registration_executor_.get());
+}
+
+void
+listener_service_impl::release_listeners()
+{
+    for (auto& registration : registrations_.values()) {
+        registration->handler.reset();
+    }
 }
 
 void

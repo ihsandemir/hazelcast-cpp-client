@@ -49,6 +49,12 @@ public:
     void close()
     {
         closed_.store(true);
+        wait_until_unused();
+    }
+
+    /// Waits for a moment when no thread is inside. Others may enter later.
+    void wait_until_unused() const
+    {
         while (inside_.load() != 0) {
             std::this_thread::yield();
         }

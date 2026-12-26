@@ -77,6 +77,12 @@ public:
     /// Shares the count of the anchor of this thread
     std::shared_ptr<util::lifetime_guard> guard_of_this_thread() const;
 
+    /**
+     * Waits for the threads of the application which run what the outcome of a
+     * call needs, @see invocation_state. Later ones are not kept from it.
+     */
+    void wait_for_readers();
+
     /// Closes the guard of every anchor, @see util::lifetime_guard::close
     void close_guards();
 

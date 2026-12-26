@@ -620,16 +620,7 @@ removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
         }
         // All of them were removed before this point, which is what the
         // search for open sections needs
-        std::size_t handed_over_count = 0;
-        for (auto* each =
-               handed_over_.exchange(nullptr, std::memory_order_seq_cst);
-             each;) {
-            auto* next = each->next_removed_;
-            each->next_removed_ = added_;
-            added_ = each;
-            each = next;
-            ++handed_over_count;
-        }
+        const std::size_t handed_over_count = take_handed_over();
         unchecked_ += handed_over_count;
 
         if (has_many_objects) {
@@ -653,6 +644,42 @@ removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
     }
     // Without the mutex: a destructor may take long
     free_all(freed);
+}
+
+void
+removed_objects::free_all_removed()
+{
+    for (;;) {
+        object* freed = nullptr;
+        bool is_in_use = false;
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            take_handed_over();
+            find_unused();
+            std::swap(freed, unused_);
+            is_in_use = added_ || waiting_;
+        }
+        free_all(freed);
+        if (!is_in_use) {
+            return;
+        }
+        std::this_thread::yield();
+    }
+}
+
+std::size_t
+removed_objects::take_handed_over()
+{
+    std::size_t count = 0;
+    for (auto* each = handed_over_.exchange(nullptr, std::memory_order_seq_cst);
+         each;) {
+        auto* next = each->next_removed_;
+        each->next_removed_ = added_;
+        added_ = each;
+        each = next;
+        ++count;
+    }
+    return count;
 }
 
 void

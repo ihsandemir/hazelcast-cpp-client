@@ -23,6 +23,7 @@
 
 #include "hazelcast/util/SynchronizedMap.h"
 #include "hazelcast/client/proxy/ProxyImpl.h"
+#include "hazelcast/client/spi/ClientContext.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
 
 namespace hazelcast {
@@ -1370,10 +1371,20 @@ public:
         auto proxy_name = without_default_group_name(name);
         auto object_name = object_name_for_proxy(proxy_name);
         auto decoder = [=](client::protocol::ClientMessage& response) {
-            return create<T>(
-              std::move(*response.get_first_var_sized_field<raft_group_id>()),
-              proxy_name,
-              object_name);
+            try {
+                return create<T>(
+                  std::move(
+                    *response.get_first_var_sized_field<raft_group_id>()),
+                  proxy_name,
+                  object_name);
+            } catch (const std::bad_weak_ptr&) {
+                // The object would hold the client, whose last owner has just
+                // dropped it. The guard only delays the end of the client.
+                BOOST_THROW_EXCEPTION(
+                  client::exception::hazelcast_client_not_active(
+                    "raft_proxy_factory::create_proxy",
+                    "The client was destroyed before the value was read"));
+            }
         };
         // Runs in the get of the future, or on an executor thread before a
         // continuation. For a semaphore it waits for another request. It does
@@ -1385,6 +1396,21 @@ public:
         request_group_id(proxy_name, object_name, result);
         return client::spi::impl::future_of(std::move(result));
     }
+
+    /**
+     * Gives the lock of the name. The factory keeps it for the next call,
+     * unless the client is shut down.
+     */
+    std::shared_ptr<fenced_lock> create_fenced_lock(
+      raft_group_id&& group_id,
+      const std::string& proxy_name,
+      const std::string& object_name);
+
+    /**
+     * Releases the locks at the end of the shutdown. A lock holds the client,
+     * which is freed when the application has dropped the lock too.
+     */
+    void release_locks();
 
 private:
     client::spi::ClientContext& context_;
@@ -1408,11 +1434,6 @@ private:
         return std::make_shared<T>(
           proxy_name, context_, std::move(group_id), object_name);
     }
-
-    std::shared_ptr<fenced_lock> create_fenced_lock(
-      raft_group_id&& group_id,
-      const std::string& proxy_name,
-      const std::string& object_name);
 
     template<typename T,
              typename = typename std::enable_if<

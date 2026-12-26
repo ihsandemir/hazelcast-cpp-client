@@ -234,6 +234,13 @@ public:
         }
     }
 
+    /**
+     * Frees all that was removed. Waits for the threads which may still read
+     * it. For the end of a map whose values must not stay until another entry
+     * is removed.
+     */
+    void free_removed() { removed_.free_all_removed(); }
+
     std::size_t size() const { return size_.load(std::memory_order_relaxed); }
 
     /**

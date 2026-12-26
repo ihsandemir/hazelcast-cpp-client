@@ -110,7 +110,11 @@ public:
                   })
             .share();
 
-        proxies_.insert({ ns, proxy_future });
+        // A proxy holds the client. One that is created after clear() is
+        // not kept, since nothing would release it.
+        if (!shut_down_) {
+            proxies_.insert({ ns, proxy_future });
+        }
         return convert_to_concrete_proxy_future<T>(proxy_future);
     }
 
@@ -359,6 +363,8 @@ private:
     proxy_map shut_down_proxies_;
     /// @see ready_proxy
     const std::shared_ptr<std::atomic<std::size_t>> cached_futures_;
+    /// If clear() has run. Guarded by lock_.
+    bool shut_down_{ false };
 };
 } // namespace spi
 } // namespace client

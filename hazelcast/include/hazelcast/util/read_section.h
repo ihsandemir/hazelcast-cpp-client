@@ -98,6 +98,13 @@ public:
      */
     void add(std::unique_ptr<object> removed, bool has_many_objects = false);
 
+    /**
+     * Frees all that was given to add before. Waits for the end of the sections
+     * which were open when that was removed, so the calling thread must not be
+     * in one.
+     */
+    void free_all_removed();
+
 private:
     /// A call of add looks at this many readers on average
     static constexpr std::size_t READERS_PER_REMOVAL = 4;
@@ -109,6 +116,9 @@ private:
      * else from being freed for as long as it takes.
      */
     static constexpr int FREED_PER_REMOVAL = 8;
+
+    /// @return how many objects add was given since the last call
+    std::size_t take_handed_over();
 
     /// Moves what no section can use any more to unused_
     void find_unused();
