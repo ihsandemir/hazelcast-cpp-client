@@ -636,6 +636,55 @@ TEST_F(client_thread_count_test, shutdown_from_a_continuation_on_a_pool_thread)
     ASSERT_EQ(0U, pool.thread_count());
 }
 
+// The shutdown ends the event threads too, but the one that runs the listener
+// cannot wait for its own end.
+TEST_F(client_thread_count_test, shutdown_from_a_listener_on_an_event_thread)
+{
+    HazelcastServer server(default_server_factory());
+    for (const bool with_client : { true, false }) {
+        boost::latch returned(1);
+        boost::future<void> shut_down;
+        bool on_client_thread = false;
+        auto client = new_client(config_with_short_idle_time()).get();
+        spi::ClientContext context(client);
+        auto map = client.get_map(get_test_name()).get();
+        auto on_added = [&](entry_event&&) {
+            on_client_thread =
+              client.get_lifecycle_service().running_in_this_thread() &&
+              !user_executor(client).running_in_this_thread();
+            if (with_client) {
+                // Another thread shuts down, and waits for this one
+                shut_down = client.shutdown();
+            } else {
+                client.get_lifecycle_service().shutdown();
+            }
+            returned.count_down();
+        };
+        map
+          ->add_entry_listener(entry_listener().on_added(std::move(on_added)),
+                               false)
+          .get();
+
+        // A key of its own, so that it is added. The client may shut down
+        // before the response comes.
+        auto put = map->put(with_client ? 1 : 2, 1);
+
+        ASSERT_TRUE(opens_eventually(returned)) << "client: " << with_client;
+        if (with_client) {
+            ASSERT_EQ(boost::future_status::ready,
+                      shut_down.wait_for(boost::chrono::seconds(120)));
+        }
+        ASSERT_TRUE(on_client_thread) << "client: " << with_client;
+        ASSERT_FALSE(client.get_lifecycle_service().is_running());
+        // The shutdown closes this one last. It logs what is thrown, such as
+        // by a thread that joins itself, and does not get that far then.
+        ASSERT_TRUE(context.get_client_execution_service()
+                      .get_schema_replication_executor()
+                      .closed())
+          << "client: " << with_client;
+    }
+}
+
 TEST_F(client_thread_count_test,
        a_blocked_continuation_for_each_thread_but_one_leaves_the_client_working)
 {
@@ -848,6 +897,46 @@ TEST_F(client_pool_watch_test,
                                                 context.get_lifecycle_service(),
                                                 context.get_logger());
     service->start();
+    auto destroyed = std::make_shared<boost::latch>(1);
+
+    // On a thread that the test can leave behind if it never ends
+    std::thread([service, destroyed]() {
+        delete service;
+        destroyed->count_down();
+    }).detach();
+
+    ASSERT_TRUE(opens_eventually(*destroyed));
+}
+
+// As above, for a task that repeats and that nobody cancelled. It runs when the
+// destructor begins, and ends while the destructor waits for it.
+TEST_F(client_pool_watch_test,
+       a_service_that_is_destroyed_without_shutdown_ends_a_repeating_task)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context(client);
+    auto* service =
+      new spi::impl::ClientExecutionServiceImpl("second",
+                                                context.get_client_properties(),
+                                                1,
+                                                context.get_lifecycle_service(),
+                                                context.get_logger());
+    service->start();
+    // shared: after a failure the task still uses them
+    auto runs = std::make_shared<std::atomic<int>>(0);
+    auto in_third_run = std::make_shared<boost::latch>(1);
+    service->schedule_with_repetition(
+      [runs, in_third_run]() {
+          if (++*runs == 3) {
+              in_third_run->count_down();
+              // Too short a time could hide a defect, but not fail the test
+              std::this_thread::sleep_for(std::chrono::milliseconds(500));
+          }
+      },
+      std::chrono::milliseconds(1),
+      std::chrono::milliseconds(1));
+    ASSERT_TRUE(opens_eventually(*in_third_run));
     auto destroyed = std::make_shared<boost::latch>(1);
 
     // On a thread that the test can leave behind if it never ends

@@ -371,6 +371,10 @@ public:
      * boost::shared_future or unwrap() the pool can run it as well: do not rely
      * on the thread.
      *
+     * The thread_local data of a continuation ends with its thread. On Linux, a
+     * new thread takes the CPU affinity, the scheduling class and the signal
+     * mask of the thread that needed it, which can be one of the application.
+     *
      * \param executorPoolSize pool size
      * \return configured client_config for chaining
      */

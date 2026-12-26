@@ -2127,13 +2127,14 @@ ClientExecutionServiceImpl::ClientExecutionServiceImpl(
 
 ClientExecutionServiceImpl::~ClientExecutionServiceImpl()
 {
-    // For a service that is destroyed without shutdown(): the timer thread
-    // ends only when the members are destroyed, and must find no pool to look
-    // at and no timer to arm until then.
-    stop_watching();
-    // A future may keep it longer than this. Without its threads: one of them
-    // could drop the last reference then, and would have to join itself.
-    shutdown_thread_pool(user_executor_.get());
+    // For a service that is destroyed without shutdown(), and does nothing
+    // after one. The timer thread ends only when no task arms its timer again
+    // and no pool is watched. The tasks end before the members are destroyed:
+    // they hold timers, which must not outlive the context of that thread.
+    // A future may keep the user executor longer than this. Without its
+    // threads: one of them could drop the last reference then, and would have
+    // to join itself.
+    shutdown();
 }
 
 int32_t
@@ -2310,6 +2311,9 @@ ClientExecutionServiceImpl::check_watched_pools()
     // Without the mutex: the log handler is code of the application, and
     // unwatch() must not wait for it
     for (auto failed_starts : to_report) {
+        // For a build without logging, where HZ_LOG is empty
+        (void)failed_starts;
+        (void)logger_;
         HZ_LOG(logger_,
                severe,
                boost::str(
