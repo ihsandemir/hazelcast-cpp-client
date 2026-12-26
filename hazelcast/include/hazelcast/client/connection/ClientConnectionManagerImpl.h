@@ -179,6 +179,9 @@ public:
 
     bool running_in_this_thread() const;
 
+    /// The write threads that were started, for tests
+    size_t started_write_thread_count() const;
+
     enum class client_state
     {
         /**

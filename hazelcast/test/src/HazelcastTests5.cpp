@@ -10099,6 +10099,330 @@ TEST_F(write_threads_test, counts_right_when_many_open_and_close_at_once)
 }
 
 /**
+ * Write threads that start the threads of their contexts, as those of a
+ * client do.
+ */
+class write_threads_start_test : public write_threads_test
+{
+protected:
+    using write_threads = internal::socket::write_threads;
+
+    write_threads_start_test()
+    {
+        for (auto& context : contexts_) {
+            guards_.emplace_back(boost::asio::make_work_guard(context));
+        }
+    }
+
+    void TearDown() override
+    {
+        places_.clear();
+        // As a client ends them
+        guards_.clear();
+        writers_.join();
+    }
+
+    static std::system_error no_thread()
+    {
+        return std::system_error(
+          std::make_error_code(std::errc::resource_unavailable_try_again));
+    }
+
+    /// @return the number of the thread that the next connection gets
+    std::size_t take()
+    {
+        places_.emplace_back(new place(writers_));
+        return thread_of(*places_.back());
+    }
+
+    std::vector<std::size_t> take_many(int count)
+    {
+        std::vector<std::size_t> threads;
+        for (int i = 0; i < count; ++i) {
+            threads.push_back(take());
+        }
+        return threads;
+    }
+
+    /// Whether a thread runs what is posted to the context of the place
+    static bool runs(const place& p)
+    {
+        auto ran = std::make_shared<std::promise<void>>();
+        auto result = ran->get_future();
+        boost::asio::post(p.context(), [ran]() { ran->set_value(); });
+        return result.wait_for(std::chrono::seconds(120)) ==
+               std::future_status::ready;
+    }
+
+    /**
+     * One connection asks for a place and is held in the start of the thread.
+     * Another one asks meanwhile, and then the start goes on.
+     *
+     * @param start_fails whether the start then fails
+     * @param first_got_a_place set if the first connection got its place
+     * @return the place of the other connection; none also if the first one
+     * did not come to the start
+     */
+    std::unique_ptr<place> take_two_during_the_start(bool start_fails,
+                                                     bool& first_got_a_place)
+    {
+        boost::latch in_start(1);
+        boost::latch release(1);
+        before_start_ = [&in_start, &release, start_fails](int start) {
+            if (start == 1) {
+                in_start.count_down();
+                release.wait();
+                if (start_fails) {
+                    throw no_thread();
+                }
+            }
+        };
+        std::unique_ptr<place> first_place;
+        std::thread first([this, &first_place]() {
+            try {
+                first_place.reset(new place(writers_));
+            } catch (exception::io&) {
+            }
+        });
+        const bool is_in_start =
+          in_start.wait_for(boost::chrono::seconds(120)) ==
+          boost::cv_status::no_timeout;
+        std::atomic<bool> other_asks{ false };
+        std::unique_ptr<place> other_place;
+        std::thread other([this, &other_asks, &other_place]() {
+            other_asks = true;
+            try {
+                other_place.reset(new place(writers_));
+            } catch (exception::io&) {
+            }
+        });
+        // It cannot be seen that the other one waits. The outcome is the same
+        // if it asks only after the start.
+        while (!other_asks) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        release.count_down();
+        first.join();
+        other.join();
+        first_got_a_place = static_cast<bool>(first_place);
+        if (first_place) {
+            places_.push_back(std::move(first_place));
+        }
+        if (!is_in_start) {
+            other_place.reset();
+        }
+        return other_place;
+    }
+
+    std::vector<
+      boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>
+      guards_;
+    std::atomic<int> starts_{ 0 };
+    /// Gets the number of the start, from 1. A start fails if it throws.
+    std::function<void(int)> before_start_;
+    write_threads writers_{ pointers(contexts_),
+                            write_threads::CONNECTIONS_PER_THREAD,
+                            [this](boost::asio::io_context& context) {
+                                const int start = ++starts_;
+                                if (before_start_) {
+                                    before_start_(start);
+                                }
+                                return std::thread(
+                                  [&context]() { context.run(); });
+                            } };
+};
+
+TEST_F(write_threads_start_test,
+       starts_the_thread_of_a_context_when_it_is_first_taken)
+{
+    ASSERT_EQ(0U, writers_.started_count());
+
+    ASSERT_EQ(0U, take());
+    ASSERT_EQ(1U, writers_.started_count());
+    ASSERT_EQ(0U, take());
+    ASSERT_EQ(0U, take());
+    ASSERT_EQ(1U, writers_.started_count());
+    ASSERT_EQ(1U, take());
+    ASSERT_EQ(2U, writers_.started_count());
+
+    ASSERT_EQ(2, starts_.load());
+    ASSERT_TRUE(runs(*places_[0]));
+    ASSERT_TRUE(runs(*places_[3]));
+}
+
+TEST_F(write_threads_start_test,
+       gives_the_connections_the_threads_that_it_gave_without_a_starter)
+{
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 1, 2 }),
+              take_many(12));
+    // As in fills_the_thread_with_the_fewest_when_all_are_full
+    places_[7].reset();
+    places_[8].reset();
+    ASSERT_EQ((std::vector<std::size_t>{ 2, 2, 0, 1, 2 }), take_many(5));
+    ASSERT_EQ(3U, writers_.started_count());
+    ASSERT_EQ(3, starts_.load());
+}
+
+TEST_F(write_threads_start_test, keeps_a_thread_that_has_no_connection_left)
+{
+    take();
+    places_.clear();
+
+    ASSERT_EQ(0U, take());
+    ASSERT_EQ(1U, writers_.started_count());
+    ASSERT_EQ(1, starts_.load());
+    ASSERT_TRUE(runs(*places_[0]));
+}
+
+TEST_F(write_threads_start_test,
+       falls_back_to_a_running_thread_if_one_cannot_be_started)
+{
+    before_start_ = [](int start) {
+        if (start >= 2) {
+            throw no_thread();
+        }
+    };
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0 }), take_many(3));
+
+    ASSERT_EQ(0U, take());
+    ASSERT_EQ(0U, take());
+
+    ASSERT_EQ(1U, writers_.started_count());
+    ASSERT_EQ(3, starts_.load());
+    ASSERT_TRUE(runs(*places_[4]));
+}
+
+TEST_F(write_threads_start_test,
+       tries_to_start_the_thread_again_for_the_next_connection)
+{
+    before_start_ = [](int start) {
+        if (start == 2) {
+            throw no_thread();
+        }
+    };
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0, 0 }), take_many(4));
+
+    // The second thread has none yet, the first one has four
+    ASSERT_EQ((std::vector<std::size_t>{ 1, 1, 1, 2 }), take_many(4));
+    ASSERT_EQ(3U, writers_.started_count());
+    ASSERT_TRUE(runs(*places_[4]));
+}
+
+TEST_F(write_threads_start_test,
+       gives_no_place_if_no_thread_runs_and_none_can_be_started)
+{
+    before_start_ = [](int start) {
+        if (start <= 2) {
+            throw no_thread();
+        }
+    };
+
+    for (int i = 0; i < 2; ++i) {
+        try {
+            take();
+            FAIL() << "got a place without a thread";
+        } catch (exception::io& e) {
+            ASSERT_EQ("Could not start a thread that writes to a member",
+                      e.get_message());
+        }
+    }
+    ASSERT_EQ(0U, writers_.started_count());
+
+    // The connections that got none do not count
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0, 1 }), take_many(4));
+}
+
+TEST_F(write_threads_start_test,
+       two_connections_that_ask_at_once_start_one_thread)
+{
+    bool first_got_a_place = false;
+    auto other = take_two_during_the_start(false, first_got_a_place);
+
+    ASSERT_TRUE(first_got_a_place);
+    ASSERT_TRUE(other);
+    ASSERT_EQ(0U, thread_of(*places_[0]));
+    ASSERT_EQ(0U, thread_of(*other));
+    ASSERT_EQ(1U, writers_.started_count());
+    ASSERT_EQ(1, starts_.load());
+    ASSERT_TRUE(runs(*other));
+}
+
+TEST_F(write_threads_start_test,
+       a_connection_that_asks_during_a_start_that_fails_gets_a_thread_that_runs)
+{
+    bool first_got_a_place = true;
+    auto other = take_two_during_the_start(true, first_got_a_place);
+
+    ASSERT_FALSE(first_got_a_place);
+    // It started the thread itself
+    ASSERT_TRUE(other);
+    ASSERT_EQ(0U, thread_of(*other));
+    ASSERT_EQ(1U, writers_.started_count());
+    ASSERT_EQ(2, starts_.load());
+    ASSERT_TRUE(runs(*other));
+}
+
+TEST_F(write_threads_start_test, gives_no_place_and_starts_no_thread_after_join)
+{
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0 }), take_many(3));
+    guards_.clear();
+
+    writers_.join();
+
+    // Neither on a thread that never started nor on the one that has ended
+    ASSERT_THROW(take(), exception::io);
+    places_.clear();
+    ASSERT_THROW(take(), exception::io);
+    ASSERT_EQ(1, starts_.load());
+    ASSERT_EQ(1U, writers_.started_count());
+}
+
+TEST_F(write_threads_start_test,
+       join_while_connections_ask_for_places_joins_what_was_started)
+{
+    for (int round = 0; round < 200; ++round) {
+        std::vector<boost::asio::io_context> contexts(3);
+        std::atomic<int> starts{ 0 };
+        // A thread for each connection. A thread that is left when this is
+        // destroyed ends the process.
+        write_threads writers(
+          pointers(contexts), 1, [&starts](boost::asio::io_context& context) {
+              ++starts;
+              return std::thread([&context]() { context.run(); });
+          });
+        std::vector<std::unique_ptr<place>> places(3);
+        std::atomic<int> asking{ 0 };
+        std::vector<std::thread> connections;
+        for (int i = 0; i < 3; ++i) {
+            connections.emplace_back([&writers, &places, &asking, i]() {
+                ++asking;
+                try {
+                    places[i].reset(new place(writers));
+                } catch (exception::io&) {
+                    // joined already
+                }
+            });
+        }
+        // join() meets the first start, a later one, or none
+        while (asking < round % 4) {
+            std::this_thread::yield();
+        }
+
+        writers.join();
+
+        const int starts_at_join = starts;
+        for (auto& connection : connections) {
+            connection.join();
+        }
+        ASSERT_EQ(starts_at_join, starts.load()) << "round " << round;
+        ASSERT_EQ(static_cast<std::size_t>(starts_at_join),
+                  writers.started_count())
+          << "round " << round;
+    }
+}
+
+/**
  * A thread that reads at a clock of its own.
  */
 class response_delivery_test : public ::testing::Test
