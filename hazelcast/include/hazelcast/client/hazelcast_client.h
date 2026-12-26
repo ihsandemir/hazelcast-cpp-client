@@ -88,7 +88,7 @@ public:
      * otherwise: an SQL statement fails with sql::hazelcast_sql_exception, some
      * calls of the CP subsystem and of a transaction throw another exception,
      * and a call that needs no member succeeds. Until it is destroyed, such an
-     * object keeps memory of the client: about 70 KB and the client
+     * object keeps memory of the client: about 250 KB and the client
      * configuration.
      *
      * A lifecycle or membership listener must not capture an object of the
