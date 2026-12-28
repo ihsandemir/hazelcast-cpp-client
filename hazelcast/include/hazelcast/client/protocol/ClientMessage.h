@@ -321,11 +321,22 @@ public:
     const buffer_type& get_buffer() const { return data_buffer_; }
 
     /**
-     * A value whose bytes are longer than this is sent from where it was
-     * serialized. A copy of a shorter one stays in the block that the thread
-     * has at hand anyway.
+     * A value whose bytes are longer than the first and not longer than the
+     * second is sent from where it was serialized. A copy of a shorter one
+     * stays in the block that the thread has at hand anyway. The bytes of a
+     * longer one are not kept by the thread that frees them, and the order in
+     * which the allocator then gets its blocks back can make it return memory
+     * to the system on every call: with glibc and 100 KB, a put took 17 page
+     * faults instead of 2.
      */
     static constexpr size_t LARGEST_COPIED_VALUE = EXPECTED_DATA_BLOCK_SIZE;
+    static constexpr size_t LARGEST_TAKEN_VALUE = 16 * 1024;
+
+    static bool takes(const serialization::pimpl::data& value)
+    {
+        const auto length = value.to_byte_array().size();
+        return length > LARGEST_COPIED_VALUE && length <= LARGEST_TAKEN_VALUE;
+    }
 
     /**
      * Makes the value the last parameter of a request that was encoded with

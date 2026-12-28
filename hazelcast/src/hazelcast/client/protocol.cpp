@@ -42,6 +42,7 @@ constexpr size_t ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
 constexpr size_t ClientMessage::LARGEST_REUSED_LENGTH;
 constexpr size_t ClientMessage::INLINE_DATA_SIZE;
 constexpr size_t ClientMessage::LARGEST_COPIED_VALUE;
+constexpr size_t ClientMessage::LARGEST_TAKEN_VALUE;
 constexpr size_t ClientMessage::REQUEST_HEADER_LEN;
 
 const ClientMessage::frame_header_type ClientMessage::NULL_FRAME{

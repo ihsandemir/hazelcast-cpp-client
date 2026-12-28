@@ -129,20 +129,8 @@ ClientLockReferenceIdGenerator::get_next_reference_id()
 
 namespace proxy {
 namespace {
-/**
- * @param encode makes the request from its last value
- */
-template<typename Encode>
-protocol::ClientMessage
-with_last_value(serialization::pimpl::data&& value, const Encode& encode)
-{
-    if (value.total_size() <= protocol::ClientMessage::LARGEST_COPIED_VALUE) {
-        return encode(value);
-    }
-    auto request = encode(serialization::pimpl::data());
-    request.take_last_value(std::move(value));
-    return request;
-}
+// Holds the place of a value which the request takes after it is encoded
+const serialization::pimpl::data NO_VALUE;
 } // namespace
 
 MultiMapImpl::MultiMapImpl(const std::string& instance_name,
@@ -1731,11 +1719,17 @@ IMapImpl::put_request(const serialization::pimpl::data& key,
                       serialization::pimpl::data&& value,
                       std::chrono::milliseconds ttl)
 {
-    return with_last_value(
-      std::move(value), [&](const serialization::pimpl::data& v) {
-          return protocol::codec::map_put_encode(
-            get_name(), key, v, util::get_current_thread_id(), ttl.count());
-      });
+    const bool taken = protocol::ClientMessage::takes(value);
+    auto request =
+      protocol::codec::map_put_encode(get_name(),
+                                      key,
+                                      taken ? NO_VALUE : value,
+                                      util::get_current_thread_id(),
+                                      ttl.count());
+    if (taken) {
+        request.take_last_value(std::move(value));
+    }
+    return request;
 }
 
 protocol::ClientMessage
@@ -1853,11 +1847,16 @@ IMapImpl::set(const serialization::pimpl::data& key,
               serialization::pimpl::data&& value,
               std::chrono::milliseconds ttl)
 {
-    auto request = with_last_value(
-      std::move(value), [&](const serialization::pimpl::data& v) {
-          return protocol::codec::map_set_encode(
-            get_name(), key, v, util::get_current_thread_id(), ttl.count());
-      });
+    const bool taken = protocol::ClientMessage::takes(value);
+    auto request =
+      protocol::codec::map_set_encode(get_name(),
+                                      key,
+                                      taken ? NO_VALUE : value,
+                                      util::get_current_thread_id(),
+                                      ttl.count());
+    if (taken) {
+        request.take_last_value(std::move(value));
+    }
     return invoke_write_and_get_future<void>(request, key);
 }
 

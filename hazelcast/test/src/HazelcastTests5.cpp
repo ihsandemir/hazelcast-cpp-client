@@ -1259,10 +1259,11 @@ TEST_P(ClientMapTest, testTryPutRemove)
     imap_->force_unlock("key2").get();
 }
 
-// Longer values are sent from where they were serialized
+// Values of 1 to 16 KB are sent from where they were serialized
 TEST_P(ClientMapTest, put_and_set_values_of_any_length)
 {
-    for (int length : { 0, 1, 1000, 1008, 1009, 1012, 1013, 1100, 200000 }) {
+    for (int length :
+         { 0, 1, 1000, 1008, 1009, 1012, 1013, 16372, 16373, 200000 }) {
         const std::string first(length, 'a');
         const std::string second(length, 'b');
 
