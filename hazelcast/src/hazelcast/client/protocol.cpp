@@ -41,6 +41,7 @@ const std::string ClientTypes::CPP = "CPP";
 constexpr size_t ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
 constexpr size_t ClientMessage::LARGEST_REUSED_LENGTH;
 constexpr size_t ClientMessage::INLINE_DATA_SIZE;
+constexpr size_t ClientMessage::LARGEST_COPIED_VALUE;
 constexpr size_t ClientMessage::REQUEST_HEADER_LEN;
 
 const ClientMessage::frame_header_type ClientMessage::NULL_FRAME{
@@ -112,6 +113,31 @@ ClientMessage::leave_last_buffer_to_thread()
 }
 
 void
+ClientMessage::leave_last_value_to_thread()
+{
+    // The destructor of the data does it
+    serialization::pimpl::data(std::move(last_value_));
+}
+
+void
+ClientMessage::take_last_value(serialization::pimpl::data&& value)
+{
+    const auto& schemas = value.schemas_will_be_replicated();
+    schemas_will_be_replicated_.insert(
+      schemas_will_be_replicated_.end(), schemas.begin(), schemas.end());
+    contains_serialized_data_in_request_ = true;
+    last_value_ = std::move(value).release_bytes();
+
+    auto& last = data_buffer_.back();
+    auto* header = reinterpret_cast<frame_header_type*>(
+      last.data() + last.size() - SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+    assert(header->flags == (IS_NULL_FLAG | IS_FINAL_FLAG));
+    header->frame_len =
+      (int32_t)(SIZE_OF_FRAME_LENGTH_AND_FLAGS + last_value_.size());
+    header->flags = IS_FINAL_FLAG;
+}
+
+void
 ClientMessage::add_buffer(size_t bytes_to_reserve)
 {
     if (data_buffer_.size() == 1 &&
@@ -166,6 +192,7 @@ ClientMessage::clear()
     } else {
         data_buffer_.clear();
     }
+    last_value_.clear();
     buffer_index_ = 0;
     offset_ = 0;
     retryable_ = false;
@@ -365,7 +392,7 @@ ClientMessage::fill_message_from(util::ByteBuffer& byte_buff,
 size_t
 ClientMessage::size() const
 {
-    size_t len = 0;
+    size_t len = last_value_.size();
     for (auto& v : data_buffer_) {
         len += v.size();
     }

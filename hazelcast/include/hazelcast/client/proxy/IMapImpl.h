@@ -136,7 +136,7 @@ protected:
     protocol::ClientMessage get_request(const serialization::pimpl::data& key);
 
     protocol::ClientMessage put_request(const serialization::pimpl::data& key,
-                                        const serialization::pimpl::data& value,
+                                        serialization::pimpl::data&& value,
                                         std::chrono::milliseconds ttl);
 
     protocol::ClientMessage remove_request(
@@ -175,7 +175,7 @@ protected:
                                 const serialization::pimpl::data& new_value);
 
     boost::future<void> set(const serialization::pimpl::data& key,
-                            const serialization::pimpl::data& value,
+                            serialization::pimpl::data&& value,
                             std::chrono::milliseconds ttl);
 
     boost::future<void> lock(const serialization::pimpl::data& key);

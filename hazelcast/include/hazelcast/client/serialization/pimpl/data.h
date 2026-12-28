@@ -77,6 +77,9 @@ public:
 
     const std::vector<byte>& to_byte_array() const;
 
+    /// The bytes themselves, which this object then no longer has
+    std::vector<byte> release_bytes() && { return std::move(data_); }
+
     int32_t get_type() const;
 
     const schemas_t& schemas_will_be_replicated() const;

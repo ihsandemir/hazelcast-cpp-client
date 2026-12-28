@@ -421,6 +421,10 @@ protected:
             for (const auto& data : entry->message->get_buffer()) {
                 batch_buffers_.emplace_back(data.data(), data.size());
             }
+            const auto& value = entry->message->last_value();
+            if (!value.empty()) {
+                batch_buffers_.emplace_back(value.data(), value.size());
+            }
         }
     }
 

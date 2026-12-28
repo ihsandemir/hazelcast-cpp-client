@@ -128,6 +128,23 @@ ClientLockReferenceIdGenerator::get_next_reference_id()
 } // namespace impl
 
 namespace proxy {
+namespace {
+/**
+ * @param encode makes the request from its last value
+ */
+template<typename Encode>
+protocol::ClientMessage
+with_last_value(serialization::pimpl::data&& value, const Encode& encode)
+{
+    if (value.total_size() <= protocol::ClientMessage::LARGEST_COPIED_VALUE) {
+        return encode(value);
+    }
+    auto request = encode(serialization::pimpl::data());
+    request.take_last_value(std::move(value));
+    return request;
+}
+} // namespace
+
 MultiMapImpl::MultiMapImpl(const std::string& instance_name,
                            spi::ClientContext* context)
   : ProxyImpl(multi_map::SERVICE_NAME, instance_name, context)
@@ -1711,11 +1728,14 @@ IMapImpl::get_request(const serialization::pimpl::data& key)
 
 protocol::ClientMessage
 IMapImpl::put_request(const serialization::pimpl::data& key,
-                      const serialization::pimpl::data& value,
+                      serialization::pimpl::data&& value,
                       std::chrono::milliseconds ttl)
 {
-    return protocol::codec::map_put_encode(
-      get_name(), key, value, util::get_current_thread_id(), ttl.count());
+    return with_last_value(
+      std::move(value), [&](const serialization::pimpl::data& v) {
+          return protocol::codec::map_put_encode(
+            get_name(), key, v, util::get_current_thread_id(), ttl.count());
+      });
 }
 
 protocol::ClientMessage
@@ -1830,15 +1850,14 @@ IMapImpl::replace(const serialization::pimpl::data& key,
 
 boost::future<void>
 IMapImpl::set(const serialization::pimpl::data& key,
-              const serialization::pimpl::data& value,
+              serialization::pimpl::data&& value,
               std::chrono::milliseconds ttl)
 {
-    auto request = protocol::codec::map_set_encode(
-      get_name(),
-      key,
-      value,
-      util::get_current_thread_id(),
-      std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
+    auto request = with_last_value(
+      std::move(value), [&](const serialization::pimpl::data& v) {
+          return protocol::codec::map_set_encode(
+            get_name(), key, v, util::get_current_thread_id(), ttl.count());
+      });
     return invoke_write_and_get_future<void>(request, key);
 }
 

@@ -149,8 +149,8 @@ public:
     {
         auto key_data = to_data(key);
         auto value_data = to_data(value);
-        return invoke_change<R>(put_request(key_data, value_data, ttl),
-                                key_data);
+        return invoke_change<R>(
+          put_request(key_data, std::move(value_data), ttl), key_data);
     }
 
     /**
@@ -1360,10 +1360,10 @@ protected:
 
     virtual boost::future<void> set_internal(
       const serialization::pimpl::data& key_data,
-      const serialization::pimpl::data& value_data,
+      serialization::pimpl::data&& value_data,
       std::chrono::milliseconds ttl)
     {
-        return proxy::IMapImpl::set(key_data, value_data, ttl);
+        return proxy::IMapImpl::set(key_data, std::move(value_data), ttl);
     }
 
     virtual boost::future<bool> evict_internal(

@@ -289,6 +289,9 @@ public:
         if (data_buffer_.size() > 1) {
             leave_last_buffer_to_thread();
         }
+        if (!last_value_.empty()) {
+            leave_last_value_to_thread();
+        }
     }
 
     ClientMessage(const ClientMessage&) = default;
@@ -316,6 +319,23 @@ public:
     using buffer_type = boost::container::small_vector<frame_buffer, 1>;
 
     const buffer_type& get_buffer() const { return data_buffer_; }
+
+    /**
+     * A value whose bytes are longer than this is sent from where it was
+     * serialized. A copy of a shorter one stays in the block that the thread
+     * has at hand anyway.
+     */
+    static constexpr size_t LARGEST_COPIED_VALUE = EXPECTED_DATA_BLOCK_SIZE;
+
+    /**
+     * Makes the value the last parameter of a request that was encoded with
+     * an empty value (a null frame) in that place. The request takes the
+     * bytes, they are not copied.
+     */
+    void take_last_value(serialization::pimpl::data&& value);
+
+    /// The bytes which follow those of get_buffer(). Empty in most messages.
+    const std::vector<byte>& last_value() const { return last_value_; }
 
     void wrap_for_read();
 
@@ -385,6 +405,12 @@ public:
      * through its slow path on every call.
      */
     void leave_last_buffer_to_thread();
+
+    /**
+     * The same for the bytes of the last value: they are for the next object
+     * which the thread that frees them serializes.
+     */
+    void leave_last_value_to_thread();
 
     inline byte* rd_ptr(size_t requested_bytes)
     {
@@ -1752,6 +1778,7 @@ private:
     const char* operation_name_{ "" };
 
     buffer_type data_buffer_;
+    std::vector<byte> last_value_;
     size_t buffer_index_{ 0 };
     size_t offset_{ 0 };
     bool contains_serialized_data_in_request_;
