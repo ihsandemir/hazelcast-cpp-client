@@ -1259,6 +1259,20 @@ TEST_P(ClientMapTest, testTryPutRemove)
     imap_->force_unlock("key2").get();
 }
 
+// Longer values are sent from where they were serialized
+TEST_P(ClientMapTest, put_and_set_values_of_any_length)
+{
+    for (int length : { 0, 1, 1000, 1008, 1009, 1012, 1013, 1100, 200000 }) {
+        const std::string first(length, 'a');
+        const std::string second(length, 'b');
+
+        imap_->set(std::string("key"), first).get();
+        ASSERT_EQ(first, (imap_->get<std::string, std::string>("key").get()));
+        ASSERT_EQ(first, imap_->put(std::string("key"), second).get());
+        ASSERT_EQ(second, (imap_->get<std::string, std::string>("key").get()));
+    }
+}
+
 TEST_P(ClientMapTest, testPutTtl)
 {
     validate_expiry_invalidations(imap_, [=]() {

@@ -5438,6 +5438,40 @@ has_its_bytes_inside(const protocol::ClientMessage& msg)
 }
 } // namespace
 
+namespace {
+std::vector<byte>
+bytes_sent(const protocol::ClientMessage& msg)
+{
+    std::vector<byte> bytes;
+    for (const auto& piece : msg.get_buffer()) {
+        bytes.insert(bytes.end(), piece.begin(), piece.end());
+    }
+    bytes.insert(bytes.end(), msg.last_value().begin(), msg.last_value().end());
+    return bytes;
+}
+} // namespace
+
+TEST(ClientMessageTest, a_taken_value_is_sent_as_a_copied_one)
+{
+    const serialization::pimpl::data key(std::vector<byte>(12, 1));
+    serialization::pimpl::data value(std::vector<byte>(3000, 2));
+    const auto* bytes_of_value = value.to_byte_array().data();
+    const auto copied =
+      protocol::codec::map_set_encode("a map", key, value, 5, 6);
+
+    auto taken = protocol::codec::map_set_encode(
+      "a map", key, serialization::pimpl::data(), 5, 6);
+    taken.take_last_value(std::move(value));
+
+    ASSERT_EQ(bytes_of_value, taken.last_value().data());
+    ASSERT_EQ(bytes_sent(copied), bytes_sent(taken));
+    ASSERT_EQ(copied.size(), taken.size());
+
+    // A retry sends a copy
+    const protocol::ClientMessage copy(taken);
+    ASSERT_EQ(bytes_sent(copied), bytes_sent(copy));
+}
+
 // A request with a key and no value needs no block beside its invocation
 TEST(ClientMessageTest, a_short_message_is_kept_in_the_message_itself)
 {
